@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+
+# Build & Release outputs
+dist/
+out/
+release/
+.cache/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+spotify-auth.bin
+yandex-auth.bin
+ai-dj-key.bin
+
+# Local SQLite databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Large bundled binaries (download yt-dlp.exe into resources/bin/ before building)
+resources/bin/*.exe
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

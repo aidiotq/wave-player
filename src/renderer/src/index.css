@@ -1,0 +1,170 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background: #09090b;
+    color: #ffffff;
+    font-family: 'Plus Jakarta Sans', Inter, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  }
+}
+
+/* Thin rounded semi-transparent scrollbars (6px) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 9999px;
+  transition: background-color 0.2s ease;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+/* High-contrast seekbar & volume sliders */
+input[type='range'].wave-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type='range'].wave-slider::-webkit-slider-runnable-track {
+  background: transparent;
+  height: 100%;
+}
+input[type='range'].wave-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.85), 0 0 8px rgba(0, 245, 212, 0.55);
+  margin-top: -4px;
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.slider-group:hover input[type='range'].wave-slider::-webkit-slider-thumb,
+input[type='range'].wave-slider:active::-webkit-slider-thumb,
+input[type='range'].wave-slider:focus-visible::-webkit-slider-thumb {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Vertical EQ sliders with bright contrast */
+input[type='range'].eq-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 6px;
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 9999px;
+  cursor: pointer;
+}
+input[type='range'].eq-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #00f5d4;
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 8px rgba(0, 245, 212, 0.7);
+}
+
+/* Frameless window drag zones */
+.drag-region {
+  -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Mini 3-bar active track equalizer animation */
+@keyframes eq-bounce-1 {
+  0%, 100% { height: 4px; }
+  45% { height: 14px; }
+}
+@keyframes eq-bounce-2 {
+  0%, 100% { height: 13px; }
+  50% { height: 5px; }
+}
+@keyframes eq-bounce-3 {
+  0%, 100% { height: 7px; }
+  35% { height: 15px; }
+  75% { height: 4px; }
+}
+.eq-bar-1 {
+  animation: eq-bounce-1 0.85s ease-in-out infinite;
+}
+.eq-bar-2 {
+  animation: eq-bounce-2 0.7s ease-in-out infinite;
+}
+.eq-bar-3 {
+  animation: eq-bounce-3 0.95s ease-in-out infinite;
+}
+
+/* Pulsing gradient orb animations for My Wave Hero */
+@keyframes orb-pulse {
+  0%, 100% {
+    transform: scale(1);
+    filter: saturate(1.15);
+  }
+  50% {
+    transform: scale(1.07);
+    filter: saturate(1.4);
+  }
+}
+@keyframes orb-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+@keyframes orb-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.wave-orb-pulse {
+  animation: orb-pulse 4s ease-in-out infinite;
+}
+.wave-orb-pulse-fast {
+  animation: orb-pulse 1.9s ease-in-out infinite;
+}
+.wave-orb-spin {
+  animation: orb-spin 14s linear infinite;
+}
+.wave-orb-ring {
+  animation: orb-ring 2.8s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+}
+
+/* Neon pulsing border for active AI DJ button */
+@keyframes dj-neon-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(0, 245, 212, 0.75), 0 0 14px rgba(0, 245, 212, 0.45), 0 0 26px rgba(30, 215, 96, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(0, 245, 212, 1), 0 0 22px rgba(0, 245, 212, 0.75), 0 0 38px rgba(30, 215, 96, 0.45);
+  }
+}
+.ai-dj-pulse {
+  animation: dj-neon-pulse 2s ease-in-out infinite;
+}

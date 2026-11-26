@@ -159,15 +159,25 @@ async function fetchSpotifyApiAll(
       /* playlist title optional */
     }
 
-    let nextUrl: string | null = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100`
+    let nextUrl: string | null = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/items?limit=100`
     let firstRaw: unknown = null
     while (nextUrl) {
-      const page = await fetchJson(nextUrl)
+      let page: any
+      try {
+        page = await fetchJson(nextUrl)
+      } catch (e) {
+        if (nextUrl.includes('/items?')) {
+          nextUrl = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100`
+          page = await fetchJson(nextUrl)
+        } else {
+          throw e
+        }
+      }
       if (firstRaw === null) firstRaw = page
       for (const entry of page?.items ?? []) {
-        if (!entry || entry.track === null || entry.track === undefined || entry.is_local === true) continue
-        const t = entry.track
-        if (t.is_local === true || !t.name) continue
+        if (!entry || entry.is_local === true) continue
+        const t = entry.item ?? entry.track
+        if (!t || t.is_local === true || (t.type && t.type !== 'track') || !t.name) continue
         const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
         items.push({ artist, title: String(t.name), album: t.album?.name })
       }

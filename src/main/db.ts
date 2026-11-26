@@ -88,9 +88,30 @@ export function toTrack(r: any): Track {
     bpm: r.bpm ? Math.round(r.bpm) : undefined,
     source: r.source,
     ref: r.ref,
+    spotifyId: r.source === 'spotify' ? r.ref : undefined,
     liked: !!r.liked,
     cached: !!r.cached_path
   }
+}
+
+export function addPreferenceWeight(kind: string, key: string, delta: number): void {
+  const clean = key.trim()
+  if (!clean) return
+  db()
+    .prepare(
+      `INSERT INTO user_preferences(kind,key,weight) VALUES(?,?,MAX(-20,MIN(100,?)))
+       ON CONFLICT(kind,key) DO UPDATE SET weight=MAX(-20,MIN(100,weight+?))`
+    )
+    .run(kind, clean, delta, delta)
+}
+
+export function splitArtistNames(artist: string): string[] {
+  if (!artist) return []
+  const parts = artist
+    .split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.toLowerCase() !== 'unknown artist')
+  return [...new Set(parts)]
 }
 
 export function upsertTracks(tracks: Track[]): void {

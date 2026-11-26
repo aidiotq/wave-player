@@ -1,5 +1,5 @@
 import type { MoodKind, SuperWaveMix, Track, WaveOptions, WaveSource } from '../shared/types'
-import { db, getSettings, hydrateTracks, toTrack, upsertTracks } from './db'
+import { addPreferenceWeight, db, getSettings, hydrateTracks, splitArtistNames, toTrack, upsertTracks } from './db'
 import * as dz from './deezer'
 import { fetchSpotifyWaveTracks, getSpotifyStatus } from './spotifyAuth'
 import { fetchYandexWaveTracks, getYandexToken } from './yandexAuth'
@@ -8,13 +8,7 @@ type Ev = 'finish' | 'skip' | 'like'
 const DELTA: Record<Ev, number> = { finish: 2, like: 5, skip: -3 }
 
 export function addWeight(kind: string, key: string, delta: number): void {
-  if (!key) return
-  db()
-    .prepare(
-      `INSERT INTO user_preferences(kind,key,weight) VALUES(?,?,MAX(-20,MIN(100,?)))
-       ON CONFLICT(kind,key) DO UPDATE SET weight=MAX(-20,MIN(100,weight+?))`
-    )
-    .run(kind, key, delta, delta)
+  addPreferenceWeight(kind, key, delta)
 }
 
 /** Reinforcement: update genre/artist weights (and similar artists on positive events). */
@@ -32,10 +26,15 @@ export async function applyEvent(track: Track, ev: Ev): Promise<void> {
     /* ignore */
   }
   addWeight('genre', track.genre, delta)
-  addWeight('artist', track.artist, delta)
+  const artistNames = splitArtistNames(track.artist)
+  if (artistNames.length) {
+    for (const name of artistNames) addWeight('artist', name, delta)
+  } else {
+    addWeight('artist', track.artist, delta)
+  }
   if (delta > 0) {
     try {
-      const id = track.artistId ?? (await dz.artistIdByName(track.artist))
+      const id = track.artistId ?? (await dz.artistIdByName(artistNames[0] || track.artist))
       if (id) for (const a of (await dz.related(id)).slice(0, 3)) addWeight('artist', a.name, ev === 'like' ? 2 : 1)
     } catch {
       /* ignore */
@@ -225,6 +224,44 @@ export async function waveNext(
       if (out.length >= count) return out
     } catch {
       /* fallback to autonomous Deezer wave */
+    }
+  }
+
+  // When only Spotify is connected in auto mode, blend Spotify recommendations + autonomous Deezer wave (both driven by user_preferences!)
+  if (source === 'auto' && hasSpotify && !hasYandex) {
+    const spNeed = Math.max(2, Math.round(count * 0.5))
+    const dzNeed = Math.max(0, count - spNeed)
+    const [sTracks, lTracks] = await Promise.all([
+      fetchSpotifyWaveTracks(spNeed + 2, [...skip]).catch(() => [] as Track[]),
+      dzNeed > 0 ? waveNext(dzNeed, [...skip], 'autonomous').catch(() => [] as Track[]) : Promise.resolve([])
+    ])
+    const buckets = [sTracks.slice(0, spNeed), lTracks.slice(0, dzNeed)]
+    let added = true
+    while (out.length < count && added) {
+      added = false
+      for (const b of buckets) {
+        const t = b.shift()
+        if (t && !skip.has(t.id)) {
+          skip.add(t.id)
+          out.push(t)
+          added = true
+          if (out.length >= count) break
+        }
+      }
+    }
+    if (out.length >= count) return hydrateTracks(out)
+  }
+
+  // Ensure liked tracks in SQLite (including Spotify likes) always contribute +5 artist weights if user_preferences is empty
+  const existingPosArtists = positive('artist')
+  if (!existingPosArtists.length) {
+    const likedRows = db()
+      .prepare('SELECT artist FROM tracks WHERE liked=1 AND artist!="" LIMIT 100')
+      .all() as { artist: string }[]
+    for (const row of likedRows) {
+      for (const name of splitArtistNames(row.artist)) {
+        addWeight('artist', name, 5)
+      }
     }
   }
 

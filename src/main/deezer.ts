@@ -102,11 +102,19 @@ export async function genreArtists(id: number): Promise<{ id: number; name: stri
 
 const artistIds = new Map<string, number | null>()
 export async function artistIdByName(name: string): Promise<number | null> {
-  if (!name) return null
-  if (artistIds.has(name)) return artistIds.get(name) ?? null
-  const r = await dz(`/search/artist?q=${encodeURIComponent(name)}&limit=1`)
-  const id = r.data?.[0]?.id ?? null
-  artistIds.set(name, id)
+  const clean = name.trim()
+  if (!clean) return null
+  if (artistIds.has(clean)) return artistIds.get(clean) ?? null
+  const r = await dz(`/search/artist?q=${encodeURIComponent(clean)}&limit=1`)
+  let id: number | null = r.data?.[0]?.id ?? null
+  if (!id && /[,&]|\s(?:feat|ft)\.?\s/i.test(clean)) {
+    const primary = clean.split(/[,&]|\s(?:feat|ft)\.?\s/i)[0].trim()
+    if (primary && primary !== clean) {
+      const r2 = await dz(`/search/artist?q=${encodeURIComponent(primary)}&limit=1`)
+      id = r2.data?.[0]?.id ?? null
+    }
+  }
+  artistIds.set(clean, id)
   return id
 }
 

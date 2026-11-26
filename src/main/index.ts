@@ -35,6 +35,8 @@ import { fetchLyrics } from './lyrics'
 import { generateDjSpeech } from './aiDj'
 import {
   createSpotifyPlaylistWithTracks,
+  fetchSpotifyLikedTracks,
+  fetchSpotifyPlaylistTracks,
   getSpotifyStatus,
   initSpotifyAuth,
   listUserSpotifyPlaylists,
@@ -42,7 +44,8 @@ import {
   logoutSpotify,
   onSpotifyStatusChange,
   stopSpotifyServer,
-  syncSpotifyLike
+  syncSpotifyLike,
+  syncSpotifyLikeBatch
 } from './spotifyAuth'
 import {
   cancelOfflineBatch,
@@ -314,7 +317,8 @@ function registerIpc(): void {
         if (ymId) await syncYandexLike(ymId, !!next)
       })()
     }
-    if (t.source === 'spotify' || (crossSync && getSpotifyStatus().connected)) {
+    // Always sync like/unlike to Spotify when user is signed in to Spotify (uses spotifyId or searches track+artist)
+    if (getSpotifyStatus().connected) {
       void syncSpotifyLike(t, !!next)
     }
     return !!next
@@ -322,6 +326,7 @@ function registerIpc(): void {
   h('likeAll', (tracks: Track[]) => {
     const ymIds = tracks.filter((t) => t.source === 'yandex').map((t) => t.ref)
     if (ymIds.length) void syncYandexLikeBatch(ymIds)
+    if (getSpotifyStatus().connected) void syncSpotifyLikeBatch(tracks)
     return likeTracksBatch(tracks)
   })
   h('record', async (id: string, listened: number, duration: number, event: PlayEvent) => {
@@ -478,9 +483,16 @@ function registerIpc(): void {
     }
   })
   h('spotifyStatus', () => getSpotifyStatus())
-  h('spotifyLogin', () => loginSpotify())
+  h('spotifyLogin', async () => {
+    const st = await loginSpotify()
+    // Automatically sync user's Spotify Liked Songs into local SQLite & boost user_preferences (+5 per artist)
+    void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Background likes sync failed:', e))
+    return st
+  })
   h('spotifyLogout', () => logoutSpotify())
   h('spotifyPlaylists', () => listUserSpotifyPlaylists())
+  h('spotifyPlaylistTracks', (id: string) => fetchSpotifyPlaylistTracks(id))
+  h('spotifySyncLikes', () => fetchSpotifyLikedTracks(true))
   h('spotifyImportPlaylist', (id: string, title: string) =>
     importSpotifyPersonalPlaylist(id, title, (p) => win?.webContents.send('import:progress', p))
   )
@@ -524,6 +536,9 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     db()
     initSpotifyAuth()
+    if (getSpotifyStatus().connected) {
+      void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Startup likes sync failed:', e))
+    }
     initYandexAuth()
     onSpotifyStatusChange((s) => win?.webContents.send('spotify:auth', s))
     onYandexStatusChange((s) => win?.webContents.send('yandex:auth', s))

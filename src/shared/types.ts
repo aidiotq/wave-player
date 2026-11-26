@@ -12,6 +12,7 @@ export interface Track {
   source: 'local' | 'deezer' | 'youtube' | 'yandex' | 'spotify'
   /** local: file path, deezer: track id, youtube: video id, yandex: track id, spotify: track id */
   ref: string
+  spotifyId?: string
   liked?: boolean
   cached?: boolean
 }
@@ -249,6 +250,8 @@ export interface Api {
   spotifyLogin(): Promise<SpotifyStatus>
   spotifyLogout(): Promise<void>
   spotifyPlaylists(): Promise<SpotifyPlaylistItem[]>
+  spotifyPlaylistTracks(id: string): Promise<Track[]>
+  spotifySyncLikes(): Promise<Track[]>
   spotifyImportPlaylist(id: string, title: string): Promise<ImportResult>
   yandexStatus(): Promise<YandexStatus>
   yandexLogin(): Promise<YandexStatus>

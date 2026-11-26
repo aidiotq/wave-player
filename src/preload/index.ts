@@ -67,6 +67,8 @@ const api = {
   spotifyLogin: inv('spotifyLogin'),
   spotifyLogout: inv('spotifyLogout'),
   spotifyPlaylists: inv('spotifyPlaylists'),
+  spotifyPlaylistTracks: inv('spotifyPlaylistTracks'),
+  spotifySyncLikes: inv('spotifySyncLikes'),
   spotifyImportPlaylist: inv('spotifyImportPlaylist'),
   yandexStatus: inv('yandexStatus'),
   yandexLogin: inv('yandexLogin'),

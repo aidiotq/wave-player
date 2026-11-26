@@ -386,8 +386,10 @@ export function LibraryView() {
     localPlaylists,
     yandexPlaylists,
     spotifyPlaylists,
+    spotify,
     yandex,
     refreshPlaylists,
+    syncSpotifyLikes,
     syncYandexLikes,
     playList,
     likeAll,
@@ -398,7 +400,7 @@ export function LibraryView() {
     void window.api.library().then(setAll)
     void refreshPlaylists()
   }
-  useEffect(reload, [liked, cached, yandex.connected])
+  useEffect(reload, [liked, cached, yandex.connected, spotify.connected])
   useEffect(() => window.api.onScanProgress(setScan), [])
 
   const list = all.filter((t) =>
@@ -438,14 +440,20 @@ export function LibraryView() {
       setLoadingPl(false)
     }
   }
-  const openSpotifyPlaylist = async (pl: SpotifyPlaylistItem): Promise<void> => {
+  const openSpotifyPlaylist = async (pl: SpotifyPlaylistItem, autoPlay = false): Promise<void> => {
     setLoadingPl(true)
-    notify(`Загружаю плейлист Spotify: ${pl.title}…`)
     try {
-      const res = await window.api.spotifyImportPlaylist(pl.id, pl.title)
-      await refreshPlaylists()
-      setOpenPl({ title: res.playlist.title, source: 'spotify', localId: res.playlist.id, tracks: res.tracks })
-      notify(`Загружено ${res.matched} из ${res.total} треков`)
+      const tracks = await window.api.spotifyPlaylistTracks(pl.id)
+      setOpenPl({ title: pl.title, source: 'spotify', isLikes: pl.isLiked, tracks })
+      if (pl.isLiked) {
+        const f = await window.api.flags()
+        useStore.setState({ liked: new Set(f.liked), cached: new Set(f.cached) })
+      }
+      if (!tracks.length) {
+        notify('В плейлисте Spotify нет доступных треков (см. консоль для ответа API)')
+      } else if (autoPlay) {
+        playList(tracks, 0)
+      }
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Ошибка загрузки плейлиста Spotify')
     } finally {
@@ -472,6 +480,14 @@ export function LibraryView() {
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <h1 className="text-3xl font-extrabold tracking-tight text-white">Моя медиатека</h1>
         <div className="flex items-center gap-2 flex-wrap">
+          {spotify.connected && (
+            <button
+              onClick={() => void syncSpotifyLikes()}
+              className="flex items-center gap-2 bg-[#1DB954]/15 hover:bg-[#1DB954]/25 text-[#1ED760] border border-[#1DB954]/30 font-semibold rounded-full px-4 py-2 text-sm active:scale-95 transition-all"
+            >
+              <RefreshCw size={15} /> Синхронизировать Spotify
+            </button>
+          )}
           {yandex.connected && (
             <button
               onClick={() => void syncYandexLikes()}
@@ -550,8 +566,8 @@ export function LibraryView() {
                       </div>
                     ) : undefined
                   }
-                  onOpen={() => void openSpotifyPlaylist(pl)}
-                  onPlay={() => void openSpotifyPlaylist(pl)}
+                  onOpen={() => void openSpotifyPlaylist(pl, false)}
+                  onPlay={() => void openSpotifyPlaylist(pl, true)}
                 />
               ))}
 

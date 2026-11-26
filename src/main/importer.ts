@@ -5,7 +5,12 @@ import { hydrateTracks, saveLocalPlaylist } from './db'
 import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { isYandexInput, parseYandexPlaylist } from './yandex'
-import { fetchAllSpotifyLikedTracks, getSpotifyAccessToken } from './spotifyAuth'
+import {
+  fetchSpotifyLikedTracks,
+  fetchSpotifyPlaylistTracks,
+  getSpotifyStatus,
+  spotifyFetch
+} from './spotifyAuth'
 
 interface RawItem {
   artist: string
@@ -128,36 +133,51 @@ async function getSpotifyWebToken(embedHtml?: string): Promise<string | null> {
 async function fetchSpotifyApiAll(
   kind: string,
   id: string,
-  token: string
+  token?: string
 ): Promise<{ title?: string; items: RawItem[] }> {
-  const headers = { Authorization: `Bearer ${token}` }
+  const fetchJson = async (url: string): Promise<any> => {
+    if (!token) {
+      const r = await spotifyFetch(url, {}, 20000)
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '')
+        console.error(`[Spotify Importer] GET ${url} failed (HTTP ${r.status}):`, txt)
+        throw new Error(`HTTP ${r.status}`)
+      }
+      return r.json()
+    }
+    return JSON.parse(await fetchText(url, { Authorization: `Bearer ${token}` }))
+  }
+
   const items: RawItem[] = []
   let title: string | undefined
 
   if (kind === 'playlist') {
-    const metaTxt = await fetchText(
-      `https://api.spotify.com/v1/playlists/${id}?fields=name,tracks(items(track(name,artists(name),album(name))),next)`,
-      headers
-    )
-    const meta = JSON.parse(metaTxt)
-    if (meta?.name) title = String(meta.name)
-    let page = meta?.tracks
-    while (page) {
-      for (const entry of page.items ?? []) {
-        const t = entry?.track
-        if (!t?.name) continue
+    try {
+      const meta = await fetchJson(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=name`)
+      if (meta?.name) title = String(meta.name)
+    } catch {
+      /* playlist title optional */
+    }
+
+    let nextUrl: string | null = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100`
+    let firstRaw: unknown = null
+    while (nextUrl) {
+      const page = await fetchJson(nextUrl)
+      if (firstRaw === null) firstRaw = page
+      for (const entry of page?.items ?? []) {
+        if (!entry || entry.track === null || entry.track === undefined || entry.is_local === true) continue
+        const t = entry.track
+        if (t.is_local === true || !t.name) continue
         const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
         items.push({ artist, title: String(t.name), album: t.album?.name })
       }
-      if (typeof page.next === 'string' && page.next) {
-        page = JSON.parse(await fetchText(page.next, headers))
-      } else {
-        page = null
-      }
+      nextUrl = typeof page?.next === 'string' && page.next ? page.next : null
+    }
+    if (!items.length) {
+      console.warn(`[Spotify Importer] Playlist ${id} returned 0 items. Raw API response:`, JSON.stringify(firstRaw))
     }
   } else if (kind === 'album') {
-    const metaTxt = await fetchText(`https://api.spotify.com/v1/albums/${id}`, headers)
-    const meta = JSON.parse(metaTxt)
+    const meta = await fetchJson(`https://api.spotify.com/v1/albums/${encodeURIComponent(id)}`)
     if (meta?.name) title = String(meta.name)
     let page = meta?.tracks
     while (page) {
@@ -167,13 +187,13 @@ async function fetchSpotifyApiAll(
         items.push({ artist, title: String(t.name), album: title })
       }
       if (typeof page.next === 'string' && page.next) {
-        page = JSON.parse(await fetchText(page.next, headers))
+        page = await fetchJson(page.next)
       } else {
         page = null
       }
     }
   } else if (kind === 'track') {
-    const t = JSON.parse(await fetchText(`https://api.spotify.com/v1/tracks/${id}`, headers))
+    const t = await fetchJson(`https://api.spotify.com/v1/tracks/${encodeURIComponent(id)}`)
     if (t?.name) {
       title = String(t.name)
       const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
@@ -192,16 +212,15 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
   let embedHtml = ''
 
   if (id) {
-    // 0. If user signed in via Spotify OAuth PKCE, use their official access token first (supports private & full playlists!)
-    try {
-      const oauthToken = await getSpotifyAccessToken()
-      if (oauthToken) {
-        const apiRes = await fetchSpotifyApiAll(kind, id, oauthToken)
+    // 0. If user signed in via Spotify OAuth PKCE, use spotifyFetch (with automatic 401 refresh & retry!)
+    if (getSpotifyStatus().connected) {
+      try {
+        const apiRes = await fetchSpotifyApiAll(kind, id)
         if (apiRes.title) title = apiRes.title
         if (apiRes.items.length) return { title, items: apiRes.items }
+      } catch (e) {
+        console.warn('[Spotify Importer] OAuth API fetch failed, falling back to embed:', e)
       }
-    } catch {
-      /* fallback to embed / anonymous token */
     }
 
     // 1. Fetch embed page first (gives us both session accessToken and fallback trackList)
@@ -501,24 +520,17 @@ export async function importSpotifyPersonalPlaylist(
   onProgress: (p: ImportProgress) => void
 ): Promise<ImportResult> {
   onProgress({ stage: 'parsing', done: 0, total: 0, found: 0, title })
-  const token = await getSpotifyAccessToken()
-  if (!token) throw new Error('Сначала войдите в аккаунт Spotify.')
+  if (!getSpotifyStatus().connected) throw new Error('Сначала войдите в аккаунт Spotify.')
 
-  let items: RawItem[] = []
-  let finalTitle = title || 'Плейлист Spotify'
-  let sourceUrl = `spotify:playlist:${id}`
+  const finalTitle = title || (id === 'liked' ? 'Любимые треки Spotify' : 'Плейлист Spotify')
+  const sourceUrl = id === 'liked' ? 'spotify:collection:tracks' : `https://open.spotify.com/playlist/${id}`
 
-  if (id === 'liked') {
-    items = await fetchAllSpotifyLikedTracks()
-    finalTitle = title || 'Любимые треки Spotify'
-    sourceUrl = 'spotify:collection:tracks'
-  } else {
-    const res = await fetchSpotifyApiAll('playlist', id, token)
-    items = res.items
-    if (res.title) finalTitle = res.title
-    sourceUrl = `https://open.spotify.com/playlist/${id}`
+  const tracks = id === 'liked' ? await fetchSpotifyLikedTracks(true) : await fetchSpotifyPlaylistTracks(id)
+  if (!tracks.length) {
+    throw new Error('В выбранном плейлисте Spotify нет доступных треков (подробности в консоли).')
   }
 
-  if (!items.length) throw new Error('В выбранном плейлисте Spotify нет треков.')
-  return matchAndSave(finalTitle, items, sourceUrl, onProgress)
+  const playlist = saveLocalPlaylist(finalTitle, tracks, sourceUrl)
+  onProgress({ stage: 'done', done: tracks.length, total: tracks.length, found: tracks.length, title: finalTitle })
+  return { playlist, total: tracks.length, matched: tracks.length, tracks }
 }

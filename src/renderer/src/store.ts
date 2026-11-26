@@ -99,6 +99,7 @@ interface State {
   transferPlaylistTo(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<void>
   loginSpotify(): Promise<void>
   logoutSpotify(): Promise<void>
+  syncSpotifyLikes(): Promise<void>
   loginYandex(): Promise<void>
   logoutYandex(): Promise<void>
   syncYandexLikes(): Promise<void>
@@ -499,6 +500,10 @@ export const useStore = create<State>((set, get) => {
         set({ spotify })
         void get().refreshPlaylists()
         get().notify(`Вход в Spotify выполнен: ${spotify.profile?.name ?? 'OK'}`)
+        // Refresh liked flags after initial background Spotify likes sync finishes
+        setTimeout(() => {
+          void window.api.flags().then((f) => set({ liked: new Set(f.liked), cached: new Set(f.cached) }))
+        }, 3500)
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Не удалось войти в Spotify')
       } finally {
@@ -510,6 +515,20 @@ export const useStore = create<State>((set, get) => {
       await window.api.spotifyLogout()
       set({ spotify: { connected: false }, spotifyPlaylists: [] })
       get().notify('Вы вышли из Spotify')
+    },
+
+    syncSpotifyLikes: async () => {
+      if (!get().spotify.connected) return
+      get().notify('Синхронизирую «Любимые треки» из Spotify…')
+      try {
+        const tracks = await window.api.spotifySyncLikes()
+        const f = await window.api.flags()
+        set({ liked: new Set(f.liked), cached: new Set(f.cached) })
+        await get().refreshPlaylists()
+        get().notify(`Синхронизировано ${tracks.length} любимых треков из Spotify (учтено в «Моей волне»)`)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Ошибка синхронизации Spotify')
+      }
     },
 
     loginYandex: async () => {

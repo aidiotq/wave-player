@@ -1,11 +1,34 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, protocol, shell, Tray } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  protocol,
+  screen,
+  shell,
+  Tray
+} from 'electron'
 import { createReadStream, existsSync, statSync } from 'fs'
-import { basename, extname, join } from 'path'
+import { extname, join } from 'path'
 import { Readable } from 'stream'
+import { pathToFileURL } from 'url'
+import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '../config/supabase'
 import type {
   AppSettings,
   AudioQuality,
+  BlacklistEntityType,
+  CloudBookmarkInput,
+  CloudIntegrationRecord,
+  DiscordPresencePayload,
   DjSpeechRequest,
+  IntegrationProvider,
+  JamTrackMeta,
+  MiniPlayerCommand,
+  MiniPlayerState,
   MoodKind,
   PlayEvent,
   SuperWaveMix,
@@ -14,14 +37,23 @@ import type {
   WaveSource
 } from '../shared/types'
 import {
+  addTrackBookmark,
+  addWaveBlacklist,
   db,
   deleteLocalPlaylist,
+  deleteTrackBookmark,
   getLocalPlaylistTracks,
+  getLocalTasteSummary,
   getSettings,
   getTrack,
   hydrateTracks,
   likeTracksBatch,
+  listAllTrackBookmarks,
   listLocalPlaylists,
+  listTrackBookmarks,
+  listWaveBlacklist,
+  mergeCloudBookmarks,
+  removeWaveBlacklist,
   toTrack,
   updateSettings,
   upsertTracks
@@ -30,34 +62,96 @@ import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { scanFolder, coversDir } from './scanner'
 import { applyEvent, moodMix, waveNext } from './recommend'
+import { parseWavePrompt } from './wavePrompt'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
-import { fetchLyrics } from './lyrics'
+import { fetchLyrics, searchByLyrics } from './lyrics'
 import { generateDjSpeech } from './aiDj'
 import {
   createSpotifyPlaylistWithTracks,
   fetchSpotifyLikedTracks,
   fetchSpotifyPlaylistTracks,
   getSpotifyStatus,
+  getStoredSpotifyCredentials,
   initSpotifyAuth,
   listUserSpotifyPlaylists,
   loginSpotify,
   logoutSpotify,
   onSpotifyStatusChange,
+  restoreSpotifyCredentials,
+  searchSpotifyTrackId,
   stopSpotifyServer,
   syncSpotifyLike,
   syncSpotifyLikeBatch
 } from './spotifyAuth'
 import {
-  cancelOfflineBatch,
+  fetchSoundCloudLikes,
+  fetchSoundCloudPlaylistTracks,
+  fetchSoundCloudStreamResponse,
+  fetchSoundCloudWaveTracks,
+  getSoundCloudStatus,
+  getSoundCloudToken,
+  getStoredSoundCloudCredentials,
+  initSoundCloudAuth,
+  invalidateSoundCloudUrl,
+  listSoundCloudPlaylists,
+  loginSoundCloud,
+  loginSoundCloudWithToken,
+  logoutSoundCloud,
+  onSoundCloudStatusChange,
+  resolveSoundCloudStream,
+  restoreSoundCloudCredentials,
+  searchSoundCloudTrack,
+  syncSoundCloudLike,
+  syncSoundCloudLikeBatch
+} from './soundcloudAuth'
+import {
+  cancelOfflineDownloadBatch,
+  clearOfflineCache,
+  deleteOfflineTrack,
+  downloadPlaylistOfflineBatch,
+  downloadTrackOffline,
+  findOfflineTrack,
+  findOfflineTrackByMeta,
+  getOfflineCacheStats,
+  getOfflineFlags,
+  initOfflineCache,
+  legacyCacheDir,
+  listOfflineTracks,
+  offlineCacheDir,
+  offlineCoversDir
+} from './offlineCache'
+import {
+  isAllowedAudioFile,
+  isAllowedImageFile,
+  isPathInsideDir,
+  openSafeExternalUrl,
+  resolveSafeChildPath
+} from './security'
+import {
+  destroyDiscordRpc,
+  getDiscordRpcStatus,
+  initDiscordRpc,
+  onDiscordRpcStatusChange,
+  refreshDiscordRpcSettings,
+  updateDiscordPresence
+} from './discordRpc'
+import {
+  checkForUpdates,
+  downloadUpdate,
+  getUpdateStatus,
+  initAutoUpdater,
+  installUpdate,
+  onUpdateStatusChange
+} from './updater'
+import {
   createYandexPlaylistWithTracks,
-  downloadTracksOfflineBatch,
-  downloadYandexToCache,
   fetchYandexLikes,
   fetchYandexPlaylistTracks,
   fetchYandexStreamResponse,
   fetchYandexWaveTracks,
   getYandexStatus,
   getYandexToken,
+  getStoredYandexCredentials,
   initYandexAuth,
   invalidateYandexUrl,
   listYandexPlaylists,
@@ -65,12 +159,14 @@ import {
   logoutYandex,
   onYandexStatusChange,
   resolveYandexStreamUrl,
+  restoreYandexCredentials,
   searchYandexTrack,
   syncYandexLike,
   syncYandexLikeBatch
 } from './yandexAuth'
 
 app.commandLine.appendSwitch('disable-features', 'MediaSessionService,HardwareMediaKeyHandling')
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -80,9 +176,111 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 let win: BrowserWindow | null = null
+let miniWin: BrowserWindow | null = null
 let tray: Tray | null = null
 let isQuitting = false
-let prevBounds: Electron.Rectangle | null = null
+let lastMiniState: MiniPlayerState | null = null
+let miniBounds: { x: number; y: number } | null = null
+let waveSupabaseAccessToken: string | null = null
+
+const ALLOWED_EXTERNAL_HOSTS = [
+  't.me',
+  'telegram.me',
+  'boosty.to',
+  'donationalerts.com',
+  'ko-fi.com',
+  'github.com',
+  'discord.com',
+  'soundcloud.com'
+] as const
+
+function lockWindowNavigation(bw: BrowserWindow): void {
+  const allowedDevOrigin = process.env['ELECTRON_RENDERER_URL']
+    ? new URL(process.env['ELECTRON_RENDERER_URL']).origin
+    : null
+  const allowedProdUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+
+  bw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  bw.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      if (allowedDevOrigin) {
+        if (new URL(targetUrl).origin === allowedDevOrigin) return
+      } else if (targetUrl === allowedProdUrl || targetUrl.startsWith(`${allowedProdUrl}?`) || targetUrl.startsWith(`${allowedProdUrl}#`)) {
+        return
+      }
+    } catch {
+      /* block malformed URL */
+    }
+    event.preventDefault()
+  })
+}
+
+/**
+ * Prevents the renderer process from injecting arbitrary `source: 'local'` filesystem paths into SQLite.
+ * Only local tracks already indexed by the Main Process scanner are allowed to pass through.
+ */
+function sanitizeRendererTracks(tracks: Track[]): Track[] {
+  const safe: Track[] = []
+  for (const t of Array.isArray(tracks) ? tracks : []) {
+    if (!t || typeof t !== 'object' || typeof t.id !== 'string' || !t.id.trim()) continue
+    if (t.source === 'local') {
+      const existing = getTrack(t.id)
+      if (!existing || existing.source !== 'local') continue
+      safe.push({ ...t, source: 'local', ref: existing.ref })
+      continue
+    }
+    safe.push(t)
+  }
+  return safe
+}
+
+async function assertTelegramAccessUnlocked(): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Для подключения музыкальных сервисов требуется настроенный Wave Cloud (Supabase)')
+  }
+  const token = waveSupabaseAccessToken?.trim()
+  if (!token) {
+    throw new Error('Сначала войдите в аккаунт Wave Player и подтвердите подписку на Telegram-канал @aidiotq')
+  }
+
+  // 1. Verify authentic Supabase JWT session via /auth/v1/user
+  const userRes = await net.fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      apikey: SUPABASE_ANON_KEY
+    },
+    signal: AbortSignal.timeout(10000)
+  })
+  if (!userRes.ok) {
+    if (userRes.status === 401 || userRes.status === 403) waveSupabaseAccessToken = null
+    throw new Error('Сессия Wave Player недействительна — войдите в аккаунт снова')
+  }
+  const userJson = (await userRes.json()) as { id?: string }
+  const userId = userJson?.id?.trim()
+  if (!userId) {
+    throw new Error('Не удалось подтвердить пользователя Wave Player')
+  }
+
+  // 2. Verify server-controlled profiles.tg_subscribed === true directly from Supabase
+  const profRes = await net.fetch(
+    `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=tg_subscribed`,
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: SUPABASE_ANON_KEY,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(10000)
+    }
+  )
+  if (!profRes.ok) {
+    throw new Error('Не удалось проверить статус подписки на @aidiotq — проверьте подключение к сети')
+  }
+  const rows = (await profRes.json()) as { tg_subscribed?: boolean }[]
+  if (rows?.[0]?.tg_subscribed !== true) {
+    throw new Error('Подписка на Telegram-канал @aidiotq не подтверждена. Пройдите проверку через @wavesecur_bot')
+  }
+}
 
 function iconPath(): string | undefined {
   const p = app.isPackaged
@@ -91,11 +289,115 @@ function iconPath(): string | undefined {
   return existsSync(p) ? p : undefined
 }
 
+function closeMiniPlayer(restoreMain = true): void {
+  const mw = miniWin
+  miniWin = null
+  if (mw && !mw.isDestroyed()) {
+    mw.removeAllListeners('closed')
+    mw.close()
+  }
+  win?.webContents.send('mini:open', false)
+  if (restoreMain) showMainWindow()
+}
+
 function showMainWindow(): void {
+  if (miniWin && !miniWin.isDestroyed()) {
+    const mw = miniWin
+    miniWin = null
+    mw.removeAllListeners('closed')
+    mw.close()
+    win?.webContents.send('mini:open', false)
+  }
   if (!win) return
   if (win.isMinimized()) win.restore()
   win.show()
   win.focus()
+}
+
+function openMiniPlayer(): void {
+  if (miniWin && !miniWin.isDestroyed()) {
+    miniWin.show()
+    miniWin.focus()
+    win?.hide()
+    win?.webContents.send('mini:open', true)
+    return
+  }
+
+  const wa = screen.getPrimaryDisplay().workArea
+  const width = 328
+  const height = 116
+  const x = miniBounds?.x ?? Math.max(wa.x + 12, wa.x + wa.width - width - 20)
+  const y = miniBounds?.y ?? Math.max(wa.y + 12, wa.y + wa.height - height - 20)
+
+  miniWin = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    minWidth: width,
+    maxWidth: width,
+    minHeight: height,
+    maxHeight: height,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    alwaysOnTop: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    autoHideMenuBar: true,
+    icon: iconPath(),
+    title: 'Wave Player Mini',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      backgroundThrottling: false
+    }
+  })
+
+  miniWin.setMenuBarVisibility(false)
+  lockWindowNavigation(miniWin)
+  miniWin.setAlwaysOnTop(true, 'floating')
+  try {
+    miniWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  } catch {
+    /* ignore on unsupported OS */
+  }
+
+  miniWin.on('move', () => {
+    if (miniWin && !miniWin.isDestroyed()) {
+      const b = miniWin.getBounds()
+      miniBounds = { x: b.x, y: b.y }
+    }
+  })
+  miniWin.webContents.on('did-finish-load', () => {
+    if (lastMiniState && miniWin && !miniWin.isDestroyed()) {
+      miniWin.webContents.send('mini:state', lastMiniState)
+    }
+  })
+  miniWin.on('closed', () => {
+    miniWin = null
+    win?.webContents.send('mini:open', false)
+    if (!isQuitting && win && !win.isDestroyed() && !win.isVisible()) {
+      showMainWindow()
+    }
+  })
+
+  if (process.env['ELECTRON_RENDERER_URL']) {
+    const base = process.env['ELECTRON_RENDERER_URL']
+    const sep = base.includes('?') ? '&' : '?'
+    void miniWin.loadURL(`${base}${sep}mini=1`)
+  } else {
+    void miniWin.loadFile(join(__dirname, '../renderer/index.html'), { query: { mini: '1' } })
+  }
+
+  win?.hide()
+  win?.webContents.send('mini:open', true)
 }
 
 function createTray(): void {
@@ -106,6 +408,7 @@ function createTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: 'Показать окно', click: () => showMainWindow() },
+      { label: 'Мини-плеер поверх окон', click: () => openMiniPlayer() },
       { type: 'separator' },
       { label: 'Пауза / Воспроизвести', click: () => win?.webContents.send('media', 'play-pause') },
       { label: 'Следующий трек', click: () => win?.webContents.send('media', 'next') },
@@ -135,9 +438,17 @@ function createWindow(): void {
     autoHideMenuBar: true,
     icon: iconPath(),
     title: 'Wave Player',
-    webPreferences: { preload: join(__dirname, '../preload/index.js') }
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      backgroundThrottling: false
+    }
   })
   win.setMenuBarVisibility(false)
+  lockWindowNavigation(win)
   win.on('maximize', () => win?.webContents.send('win:maximized', true))
   win.on('unmaximize', () => win?.webContents.send('win:maximized', false))
   win.on('close', (e) => {
@@ -219,13 +530,43 @@ function registerProtocol(): void {
     const u = new URL(req.url)
     try {
       if (u.hostname === 'cover') {
-        return serveFile(join(coversDir(), basename(decodeURIComponent(u.pathname))), req)
+        const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
+        const safeCover = resolveSafeChildPath(coversDir(), rawName)
+        if (!safeCover || !isAllowedImageFile(safeCover)) return new Response('forbidden', { status: 403 })
+        return serveFile(safeCover, req)
+      }
+      if (u.hostname === 'offline-cover') {
+        const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
+        const safeCover = resolveSafeChildPath(offlineCoversDir(), rawName)
+        if (!safeCover || !isAllowedImageFile(safeCover)) return new Response('forbidden', { status: 403 })
+        return serveFile(safeCover, req)
       }
       const id = decodeURIComponent(u.pathname.slice(1))
+      // Instant offline playback priority: check offline_tracks on disk BEFORE any network call!
+      const offlineHit = findOfflineTrack(id)
+      if (
+        offlineHit &&
+        isAllowedAudioFile(offlineHit.filePath) &&
+        (isPathInsideDir(offlineHit.filePath, offlineCacheDir()) ||
+          isPathInsideDir(offlineHit.filePath, legacyCacheDir())) &&
+        existsSync(offlineHit.filePath)
+      ) {
+        return serveFile(offlineHit.filePath, req)
+      }
       const t = getTrack(id)
       if (!t) return new Response('not found', { status: 404 })
-      if (t.cachedPath && existsSync(t.cachedPath)) return serveFile(t.cachedPath, req)
-      if (t.source === 'local') return serveFile(t.ref, req)
+      if (
+        t.cachedPath &&
+        isAllowedAudioFile(t.cachedPath) &&
+        (isPathInsideDir(t.cachedPath, offlineCacheDir()) || isPathInsideDir(t.cachedPath, legacyCacheDir())) &&
+        existsSync(t.cachedPath)
+      ) {
+        return serveFile(t.cachedPath, req)
+      }
+      if (t.source === 'local') {
+        if (!isAllowedAudioFile(t.ref)) return new Response('forbidden', { status: 403 })
+        return serveFile(t.ref, req)
+      }
 
       const rangeHdr = req.headers.get('range') ?? 'bytes=0-'
       const quality = getSettings().yandexQuality
@@ -243,7 +584,19 @@ function registerProtocol(): void {
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
       }
 
-      // 2. Spotify track: try second connected service (Yandex Music 320 kbps) first, then yt-dlp
+      // 1b. Primary SoundCloud stream (progressive MP3 / HLS MPEG — works both with OAuth & public client_id) with fallback to yt-dlp
+      if (t.source === 'soundcloud') {
+        try {
+          const r = await fetchSoundCloudStreamResponse(t.ref, rangeHdr)
+          if (r.ok || r.status === 206) return withCors(r)
+          invalidateSoundCloudUrl(t.ref)
+        } catch {
+          invalidateSoundCloudUrl(t.ref)
+        }
+        win?.webContents.send('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
+      }
+
+      // 2. Spotify track: try connected Yandex Music (320 kbps) or SoundCloud first, then yt-dlp
       if (t.source === 'spotify') {
         if (getYandexToken()) {
           try {
@@ -252,6 +605,20 @@ function registerProtocol(): void {
               const r = await fetchYandexStreamResponse(alt.id, rangeHdr, quality)
               if (r.ok || r.status === 206) {
                 win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'yandex' })
+                return withCors(r)
+              }
+            }
+          } catch {
+            /* proceed to next service */
+          }
+        }
+        if (getSoundCloudToken()) {
+          try {
+            const scAlt = await searchSoundCloudTrack(t.artist, t.title)
+            if (scAlt) {
+              const r = await fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr)
+              if (r.ok || r.status === 206) {
+                win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'soundcloud' })
                 return withCors(r)
               }
             }
@@ -269,9 +636,13 @@ function registerProtocol(): void {
         return new Response('upstream error', { status: 502 })
       }
       return withCors(r)
-    } catch (e) {
-      yt.invalidateUrl(decodeURIComponent(u.pathname.slice(1)))
-      return new Response(String(e), { status: 502 })
+    } catch {
+      try {
+        yt.invalidateUrl(decodeURIComponent(u.pathname.slice(1)))
+      } catch {
+        /* ignore malformed URI */
+      }
+      return new Response('stream error', { status: 502 })
     }
   })
 }
@@ -288,7 +659,7 @@ function registerIpc(): void {
   h('chart', async () => hydrateTracks(await dz.chart()))
   h('chartPlaylists', () => dz.chartPlaylists())
   h('playlistTracks', async (id: number) => hydrateTracks(await dz.playlistTracks(id)))
-  h('upsert', (t: Track[]) => upsertTracks(t))
+  h('upsert', (t: Track[]) => upsertTracks(sanitizeRendererTracks(t)))
   h('library', () =>
     db()
       .prepare(
@@ -297,37 +668,51 @@ function registerIpc(): void {
       .all()
       .map(toTrack)
   )
-  h('flags', () => ({
-    liked: (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id),
-    cached: (db().prepare('SELECT id FROM tracks WHERE cached_path IS NOT NULL').all() as { id: string }[]).map(
-      (r) => r.id
-    )
-  }))
+  h('flags', () => {
+    const off = getOfflineFlags()
+    return {
+      liked: (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id),
+      cached: off.ids,
+      offlineKeys: off.keys
+    }
+  })
   h('toggleLike', async (t: Track) => {
-    upsertTracks([t])
-    const cur = db().prepare('SELECT liked FROM tracks WHERE id=?').get(t.id) as { liked: number }
+    const safeTrack = sanitizeRendererTracks([t])[0]
+    if (!safeTrack) return false
+    upsertTracks([safeTrack])
+    const cur = db().prepare('SELECT liked FROM tracks WHERE id=?').get(safeTrack.id) as { liked: number }
     const next = cur.liked ? 0 : 1
-    db().prepare('UPDATE tracks SET liked=? WHERE id=?').run(next, t.id)
-    if (next) void applyEvent(getTrack(t.id) ?? t, 'like')
+    db().prepare('UPDATE tracks SET liked=? WHERE id=?').run(next, safeTrack.id)
+    if (next) void applyEvent(getTrack(safeTrack.id) ?? safeTrack, 'like')
     const crossSync = getSettings().crossSyncLikes
     // Always sync native service; if Cross-Sync bridge is enabled, sync to BOTH connected services!
-    if (t.source === 'yandex' || (crossSync && getYandexToken())) {
+    if (safeTrack.source === 'yandex' || (crossSync && getYandexToken())) {
       void (async () => {
-        const ymId = t.source === 'yandex' ? t.ref : (await searchYandexTrack(t.artist, t.title))?.id
+        const ymId =
+          safeTrack.source === 'yandex' ? safeTrack.ref : (await searchYandexTrack(safeTrack.artist, safeTrack.title))?.id
         if (ymId) await syncYandexLike(ymId, !!next)
       })()
     }
     // Always sync like/unlike to Spotify when user is signed in to Spotify (uses spotifyId or searches track+artist)
     if (getSpotifyStatus().connected) {
-      void syncSpotifyLike(t, !!next)
+      void syncSpotifyLike(safeTrack, !!next)
+    }
+    // Sync like/unlike to SoundCloud when track is from SoundCloud or Cross-Sync bridge is enabled
+    if (safeTrack.source === 'soundcloud' || (crossSync && getSoundCloudToken())) {
+      if (getSoundCloudToken()) void syncSoundCloudLike(safeTrack, !!next)
     }
     return !!next
   })
   h('likeAll', (tracks: Track[]) => {
-    const ymIds = tracks.filter((t) => t.source === 'yandex').map((t) => t.ref)
+    const safeTracks = sanitizeRendererTracks(tracks)
+    const ymIds = safeTracks.filter((t) => t.source === 'yandex').map((t) => t.ref)
     if (ymIds.length) void syncYandexLikeBatch(ymIds)
-    if (getSpotifyStatus().connected) void syncSpotifyLikeBatch(tracks)
-    return likeTracksBatch(tracks)
+    if (getSpotifyStatus().connected) void syncSpotifyLikeBatch(safeTracks)
+    if (getSoundCloudToken()) {
+      const scTracks = safeTracks.filter((t) => t.source === 'soundcloud')
+      if (scTracks.length) void syncSoundCloudLikeBatch(scTracks)
+    }
+    return likeTracksBatch(safeTracks)
   })
   h('record', async (id: string, listened: number, duration: number, event: PlayEvent) => {
     db()
@@ -339,17 +724,36 @@ function registerIpc(): void {
   h('waveNext', (count: number, exclude: string[], source?: WaveSource, mix?: SuperWaveMix, opts?: WaveOptions) =>
     waveNext(count, exclude, source, mix, opts)
   )
+  h('parseWavePrompt', (prompt: string) => parseWavePrompt(prompt))
+  h('listWaveBlacklist', () => listWaveBlacklist())
+  h('addWaveBlacklist', (entityType: BlacklistEntityType, entityKey: string, displayName: string) =>
+    addWaveBlacklist(entityType, entityKey, displayName)
+  )
+  h('removeWaveBlacklist', (id: number) => removeWaveBlacklist(id))
   h('djSpeak', (req: DjSpeechRequest) => generateDjSpeech(req))
   h('prefetch', async (t: Track) => {
-    upsertTracks([t])
-    const saved = getTrack(t.id)
+    const safeTrack = sanitizeRendererTracks([t])[0]
+    if (!safeTrack) return false
+    upsertTracks([safeTrack])
+    const saved = getTrack(safeTrack.id)
     if (!saved) return false
-    if (saved.source === 'local' || (saved.cachedPath && existsSync(saved.cachedPath))) return true
+    if (saved.source === 'local' || findOfflineTrack(saved) || (saved.cachedPath && existsSync(saved.cachedPath))) {
+      return true
+    }
     const quality = getSettings().yandexQuality
     try {
       if (saved.source === 'yandex' && getYandexToken()) {
         try {
           await resolveYandexStreamUrl(saved.ref, quality)
+          return true
+        } catch {
+          await yt.resolveStreamUrl(saved)
+          return true
+        }
+      }
+      if (saved.source === 'soundcloud') {
+        try {
+          await resolveSoundCloudStream(saved.ref)
           return true
         } catch {
           await yt.resolveStreamUrl(saved)
@@ -374,13 +778,26 @@ function registerIpc(): void {
     }
   })
   h('getSettings', () => getSettings())
-  h('updateSettings', (patch: Partial<AppSettings>) => updateSettings(patch))
+  h('updateSettings', (patch: Partial<AppSettings>) => {
+    const next = updateSettings(patch)
+    if (patch.discordRpcEnabled !== undefined) {
+      void refreshDiscordRpcSettings()
+    }
+    return next
+  })
   h('downloadPlaylist', (tracks: Track[], title: string, quality: AudioQuality) =>
-    downloadTracksOfflineBatch(tracks, title, quality, yt.downloadToCache, (p) =>
+    downloadPlaylistOfflineBatch(sanitizeRendererTracks(tracks), title, quality, (p) =>
       win?.webContents.send('download:progress', p)
     )
   )
-  h('cancelDownloadPlaylist', () => cancelOfflineBatch())
+  h('cancelDownloadPlaylist', () => cancelOfflineDownloadBatch())
+  h('listOfflineTracks', () => listOfflineTracks())
+  h('deleteOfflineTrack', (trackKeyOrId: string) => deleteOfflineTrack(trackKeyOrId))
+  h('getOfflineCacheStats', () => getOfflineCacheStats())
+  h('clearOfflineCache', () => clearOfflineCache())
+  h('openOfflineCacheFolder', async () => {
+    await shell.openPath(offlineCacheDir())
+  })
   h('transferPlaylist', (target: 'spotify' | 'yandex', title: string, tracks: Track[]) => {
     const send = (p: unknown): void => win?.webContents.send('transfer:progress', p)
     return target === 'spotify'
@@ -405,22 +822,33 @@ function registerIpc(): void {
   h('localPlaylistTracks', (id: number) => getLocalPlaylistTracks(id))
   h('deleteLocalPlaylist', (id: number) => deleteLocalPlaylist(id))
   h('lyrics', (title: string, artist: string, duration: number) => fetchLyrics(title, artist, duration))
+  h('searchByLyrics', (query: string) => searchByLyrics(query))
+  h('listBookmarks', (trackKey: string) => listTrackBookmarks(trackKey))
+  h('listAllBookmarks', () => listAllTrackBookmarks())
+  h('addBookmark', (trackKey: string, timestampSec: number, label: string) =>
+    addTrackBookmark(trackKey, timestampSec, label)
+  )
+  h('deleteBookmark', (id: number) => deleteTrackBookmark(id))
+  h('mergeCloudBookmarks', (items: CloudBookmarkInput[]) => mergeCloudBookmarks(items))
   h('setCompact', (enabled: boolean) => {
-    if (!win) return
-    if (enabled) {
-      if (win.isMaximized()) win.unmaximize()
-      prevBounds = win.getBounds()
-      win.setMinimumSize(300, 110)
-      win.setResizable(false)
-      win.setSize(300, 110)
-      win.setAlwaysOnTop(true, 'floating')
-    } else {
-      win.setAlwaysOnTop(false)
-      win.setResizable(true)
-      win.setMinimumSize(1000, 640)
-      if (prevBounds) win.setBounds(prevBounds)
-      else win.setSize(1320, 840)
+    if (enabled) openMiniPlayer()
+    else closeMiniPlayer(true)
+  })
+  h('openMiniPlayer', () => openMiniPlayer())
+  h('closeMiniPlayer', (restoreMain = true) => closeMiniPlayer(restoreMain))
+  h('miniGetState', () => lastMiniState)
+  ipcMain.on('mini:state', (_e, state: MiniPlayerState) => {
+    lastMiniState = state
+    if (miniWin && !miniWin.isDestroyed()) {
+      miniWin.webContents.send('mini:state', state)
     }
+  })
+  h('miniSendCommand', (cmd: MiniPlayerCommand) => {
+    if (cmd.type === 'restore') {
+      closeMiniPlayer(true)
+      return
+    }
+    win?.webContents.send('mini:command', cmd)
   })
   h('winMinimize', () => win?.minimize())
   h('winToggleMaximize', () => {
@@ -431,15 +859,10 @@ function registerIpc(): void {
   h('winClose', () => win?.close())
   h('winIsMaximized', () => Boolean(win?.isMaximized()))
   h('download', async (t: Track) => {
-    upsertTracks([t])
-    if (t.source === 'yandex' && getYandexToken()) {
-      try {
-        if (await downloadYandexToCache(t, getSettings().yandexQuality)) return true
-      } catch {
-        /* fallback to yt-dlp */
-      }
-    }
-    return yt.downloadToCache(t)
+    const safeTrack = sanitizeRendererTracks([t])[0]
+    if (!safeTrack) return false
+    const res = await downloadTrackOffline(safeTrack, getSettings().yandexQuality)
+    return Boolean(res)
   })
   h('scanFolder', async () => {
     if (!win) return null
@@ -461,29 +884,27 @@ function registerIpc(): void {
   h('prefs', () =>
     db().prepare('SELECT kind,key,weight FROM user_preferences ORDER BY weight DESC LIMIT 40').all()
   )
+  h('tasteSummary', () => getLocalTasteSummary())
   h('resetPrefs', () => {
     db().prepare('DELETE FROM user_preferences').run()
   })
   h('stats', () => {
     const totalTracks = (db().prepare('SELECT COUNT(*) c FROM tracks').get() as { c: number }).c
     const likedCount = (db().prepare('SELECT COUNT(*) c FROM tracks WHERE liked=1').get() as { c: number }).c
-    const cachedCount = (
-      db().prepare('SELECT COUNT(*) c FROM tracks WHERE cached_path IS NOT NULL').get() as { c: number }
-    ).c
+    const cachedCount = getOfflineCacheStats().trackCount
     const localCount = (db().prepare("SELECT COUNT(*) c FROM tracks WHERE source='local'").get() as { c: number }).c
     const historyCount = (db().prepare('SELECT COUNT(*) c FROM play_history').get() as { c: number }).c
     return { totalTracks, likedCount, cachedCount, localCount, historyCount }
   })
   h('openExternal', async (url: string) => {
-    if (
-      typeof url === 'string' &&
-      /^https:\/\/(?:www\.)?(?:t\.me|telegram\.me|boosty\.to|donationalerts\.com|ko-fi\.com)\//i.test(url)
-    ) {
-      await shell.openExternal(url)
-    }
+    await openSafeExternalUrl(url, { allowedHosts: ALLOWED_EXTERNAL_HOSTS, httpsOnly: true })
+  })
+  h('setWaveAuthToken', (token: string | null) => {
+    waveSupabaseAccessToken = typeof token === 'string' && token.trim() ? token.trim() : null
   })
   h('spotifyStatus', () => getSpotifyStatus())
   h('spotifyLogin', async () => {
+    await assertTelegramAccessUnlocked()
     const st = await loginSpotify()
     // Automatically sync user's Spotify Liked Songs into local SQLite & boost user_preferences (+5 per artist)
     void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Background likes sync failed:', e))
@@ -498,6 +919,7 @@ function registerIpc(): void {
   )
   h('yandexStatus', () => getYandexStatus())
   h('yandexLogin', async () => {
+    await assertTelegramAccessUnlocked()
     const st = await loginYandex(win)
     // Automatically sync user's "Мне нравится" in background on login
     void fetchYandexLikes(true).catch(() => undefined)
@@ -508,6 +930,204 @@ function registerIpc(): void {
   h('yandexPlaylistTracks', (uid: number, kind: number | 'likes') => fetchYandexPlaylistTracks(uid, kind))
   h('yandexSyncLikes', () => fetchYandexLikes(true))
   h('yandexWave', (exclude: string[]) => fetchYandexWaveTracks(exclude))
+  h('soundcloudStatus', () => getSoundCloudStatus())
+  h('soundcloudLogin', async () => {
+    await assertTelegramAccessUnlocked()
+    const st = await loginSoundCloud(win)
+    void fetchSoundCloudLikes(true).catch(() => undefined)
+    return st
+  })
+  h('soundcloudLoginWithToken', async (token: string) => {
+    await assertTelegramAccessUnlocked()
+    const st = await loginSoundCloudWithToken(token)
+    void fetchSoundCloudLikes(true).catch(() => undefined)
+    return st
+  })
+  h('soundcloudLogout', () => logoutSoundCloud())
+  h('soundcloudPlaylists', () => listSoundCloudPlaylists())
+  h('soundcloudPlaylistTracks', (id: string) => fetchSoundCloudPlaylistTracks(id))
+  h('soundcloudSyncLikes', () => fetchSoundCloudLikes(true))
+  h('soundcloudWave', (exclude: string[]) => fetchSoundCloudWaveTracks(10, exclude))
+  h('exportServiceCredentials', (provider: IntegrationProvider): CloudIntegrationRecord | null => {
+    if (provider === 'spotify') return getStoredSpotifyCredentials()
+    if (provider === 'yandex') return getStoredYandexCredentials()
+    if (provider === 'soundcloud') return getStoredSoundCloudCredentials()
+    return null
+  })
+  h('exportAllServiceCredentials', (): CloudIntegrationRecord[] => {
+    const list: CloudIntegrationRecord[] = []
+    const sp = getStoredSpotifyCredentials()
+    if (sp) list.push(sp)
+    const ym = getStoredYandexCredentials()
+    if (ym) list.push(ym)
+    const sc = getStoredSoundCloudCredentials()
+    if (sc) list.push(sc)
+    return list
+  })
+  h('restoreCloudIntegrations', async (records: CloudIntegrationRecord[]) => {
+    await assertTelegramAccessUnlocked()
+    const byProvider = new Map<IntegrationProvider, CloudIntegrationRecord>()
+    for (const r of Array.isArray(records) ? records : []) {
+      if (r?.provider && r?.accessToken) byProvider.set(r.provider, r)
+    }
+    const spRec = byProvider.get('spotify')
+    if (spRec) {
+      await restoreSpotifyCredentials(spRec).catch(() => undefined)
+      void fetchSpotifyLikedTracks(true).catch(() => undefined)
+    }
+    const ymRec = byProvider.get('yandex')
+    if (ymRec) {
+      await restoreYandexCredentials(ymRec).catch(() => undefined)
+      void fetchYandexLikes(true).catch(() => undefined)
+    }
+    const scRec = byProvider.get('soundcloud')
+    if (scRec) {
+      await restoreSoundCloudCredentials(scRec).catch(() => undefined)
+      void fetchSoundCloudLikes(true).catch(() => undefined)
+    }
+    return {
+      spotify: getSpotifyStatus(),
+      yandex: getYandexStatus(),
+      soundcloud: getSoundCloudStatus()
+    }
+  })
+  h('clearAllServiceSessions', () => {
+    waveSupabaseAccessToken = null
+    logoutSpotify()
+    logoutYandex()
+    logoutSoundCloud()
+  })
+  h('discordUpdatePresence', (payload: DiscordPresencePayload | null) => updateDiscordPresence(payload))
+  h('discordStatus', () => getDiscordRpcStatus())
+  h('checkUpdates', () => checkForUpdates())
+  h('downloadUpdate', () => downloadUpdate())
+  h('installUpdate', () => installUpdate())
+  h('getUpdateStatus', () => getUpdateStatus())
+  h('resolveJamTrack', async (meta: JamTrackMeta): Promise<Track | null> => {
+    const title = (meta.title || '').trim()
+    const artist = (meta.artist || '').trim()
+    if (!title && !artist) return null
+
+    // 0. Check offline_tracks on disk first for 0-network instant playback
+    const offlineHit = findOfflineTrackByMeta(artist, title)
+    if (offlineHit) {
+      const existing = getTrack(offlineHit.trackId)
+      if (existing) return { ...existing, cover: offlineHit.cover || existing.cover, cached: true }
+      const track: Track = {
+        id: offlineHit.trackId,
+        title: offlineHit.title,
+        artist: offlineHit.artist,
+        album: offlineHit.album,
+        duration: offlineHit.duration,
+        cover: offlineHit.cover || meta.cover || '',
+        genre: '',
+        source: offlineHit.source,
+        ref: offlineHit.ref,
+        cached: true
+      }
+      return hydrateTracks([track])[0] ?? track
+    }
+
+    // 1. Check local / cached SQLite library first for zero-latency start
+    const localMatch = db()
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE (source='local' OR cached_path IS NOT NULL)
+           AND LOWER(title)=LOWER(?) AND LOWER(artist)=LOWER(?)
+         LIMIT 1`
+      )
+      .get(title, artist)
+    if (localMatch) return toTrack(localMatch)
+
+    // 2. If guest is logged into Yandex Music -> resolve native 320 kbps Yandex track
+    if (getYandexToken()) {
+      try {
+        const ym = await searchYandexTrack(artist, title)
+        if (ym) {
+          const track: Track = {
+            id: `ym:${ym.id}`,
+            title,
+            artist,
+            album: meta.album ?? '',
+            albumId: ym.albumId,
+            duration: meta.duration ?? 0,
+            cover: meta.cover ?? '',
+            genre: '',
+            source: 'yandex',
+            ref: ym.id
+          }
+          return hydrateTracks([track])[0] ?? track
+        }
+      } catch {
+        /* try next engine */
+      }
+    }
+
+    // 3. If guest is logged into Spotify -> preserve or look up Spotify ID (plays via fallback engine)
+    if (getSpotifyStatus().connected) {
+      try {
+        const spId =
+          meta.spotifyId || (meta.source === 'spotify' ? meta.ref : null) || (await searchSpotifyTrackId(artist, title))
+        if (spId) {
+          const track: Track = {
+            id: `sp:${spId}`,
+            title,
+            artist,
+            album: meta.album ?? '',
+            duration: meta.duration ?? 0,
+            cover: meta.cover ?? '',
+            genre: '',
+            source: 'spotify',
+            ref: spId,
+            spotifyId: spId
+          }
+          return hydrateTracks([track])[0] ?? track
+        }
+      } catch {
+        /* try Deezer / YouTube */
+      }
+    }
+
+    // 3b. If guest is logged into SoundCloud -> search native SoundCloud track
+    if (getSoundCloudToken()) {
+      try {
+        const sc = await searchSoundCloudTrack(artist, title)
+        if (sc) {
+          if (!sc.cover && meta.cover) sc.cover = meta.cover
+          return sc
+        }
+      } catch {
+        /* try Deezer / YouTube */
+      }
+    }
+
+    // 4. Deezer public search (streams via yt-dlp)
+    const q = `${artist} ${title}`.trim()
+    try {
+      const dzRes = await dz.search(q)
+      if (dzRes.length) {
+        const best = dzRes[0]
+        if (!best.cover && meta.cover) best.cover = meta.cover
+        return hydrateTracks([best])[0] ?? best
+      }
+    } catch {
+      /* fallback to YouTube */
+    }
+
+    // 5. Direct YouTube / yt-dlp search fallback
+    try {
+      const ytRes = await yt.searchYoutube(q)
+      if (ytRes.length) {
+        const best = ytRes[0]
+        if (!best.cover && meta.cover) best.cover = meta.cover
+        return hydrateTracks([best])[0] ?? best
+      }
+    } catch {
+      /* no match */
+    }
+
+    return null
+  })
 }
 
 function registerHotkeys(): void {
@@ -532,24 +1152,43 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => showMainWindow())
   app.on('before-quit', () => {
     isQuitting = true
+    if (miniWin && !miniWin.isDestroyed()) {
+      miniWin.removeAllListeners('closed')
+      miniWin.destroy()
+      miniWin = null
+    }
   })
   app.whenReady().then(() => {
     db()
+    initOfflineCache()
     initSpotifyAuth()
     if (getSpotifyStatus().connected) {
       void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Startup likes sync failed:', e))
     }
     initYandexAuth()
+    initSoundCloudAuth()
+    if (getSoundCloudToken()) {
+      void fetchSoundCloudLikes(true).catch(() => undefined)
+    }
+    initDiscordRpc()
+    initAutoUpdater()
     onSpotifyStatusChange((s) => win?.webContents.send('spotify:auth', s))
     onYandexStatusChange((s) => win?.webContents.send('yandex:auth', s))
+    onSoundCloudStatusChange((s) => win?.webContents.send('soundcloud:auth', s))
+    onDiscordRpcStatusChange((s) => win?.webContents.send('discord:status', s))
+    onUpdateStatusChange((s) => win?.webContents.send('update:status', s))
     registerProtocol()
     registerIpc()
     createWindow()
     createTray()
     registerHotkeys()
+    setTimeout(() => {
+      void checkForUpdates()
+    }, 3500)
   })
   app.on('will-quit', () => {
     stopSpotifyServer()
+    void destroyDiscordRpc()
     tray?.destroy()
     tray = null
     globalShortcut.unregisterAll()

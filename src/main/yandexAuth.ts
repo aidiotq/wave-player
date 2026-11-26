@@ -6,6 +6,7 @@ import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import type {
   AudioQuality,
+  CloudIntegrationRecord,
   OfflineDownloadProgress,
   Track,
   TransferProgress,
@@ -16,6 +17,7 @@ import type {
 } from '../shared/types'
 import { db, getTrack, hydrateTracks, upsertTracks } from './db'
 import { coversDir } from './scanner'
+import { resolveSafeChildPath, sanitizeFileBase } from './security'
 
 const YM_CLIENT_ID =
   (import.meta.env.MAIN_VITE_YANDEX_CLIENT_ID as string | undefined) ||
@@ -212,6 +214,41 @@ export function logoutYandex(): void {
   void ymSession().clearStorageData({ storages: ['cookies'] }).catch(() => undefined)
 }
 
+export function getStoredYandexCredentials(): CloudIntegrationRecord | null {
+  if (!auth) return null
+  return {
+    provider: 'yandex',
+    accessToken: auth.accessToken,
+    refreshToken: null,
+    providerUserId: String(auth.uid),
+    providerUsername: auth.profile.name || auth.profile.login,
+    expiresAt: null
+  }
+}
+
+export async function restoreYandexCredentials(rec: CloudIntegrationRecord): Promise<YandexStatus> {
+  const token = rec.accessToken?.trim()
+  if (!token) return getYandexStatus()
+  try {
+    const { uid, profile } = await fetchAccount(token)
+    saveAuth({ accessToken: token, uid, profile })
+  } catch {
+    const uid = Number(rec.providerUserId || 0)
+    if (uid > 0) {
+      saveAuth({
+        accessToken: token,
+        uid,
+        profile: {
+          uid,
+          login: rec.providerUsername || '',
+          name: rec.providerUsername || `User ${uid}`
+        }
+      })
+    }
+  }
+  return getYandexStatus()
+}
+
 function extractTokenFromUrl(urlStr: string): string | null {
   const m = urlStr.match(/(?:[#?&])access_token=([^&]+)/i)
   return m?.[1] ? decodeURIComponent(m[1]) : null
@@ -236,10 +273,13 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
       webPreferences: {
         partition: YM_PARTITION,
         nodeIntegration: false,
-        contextIsolation: true
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true
       }
     })
     win.setMenuBarVisibility(false)
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     loginWin = win
 
     const done = (fn: () => void): void => {
@@ -460,9 +500,10 @@ export async function resolveYandexStreamUrl(trackId: string, quality: AudioQual
 async function cacheTrackCover(t: Track): Promise<string> {
   if (!t.cover || t.cover.startsWith('wave://')) return t.cover
   try {
-    const safe = t.id.replace(/[^\w-]/g, '_')
+    const safe = sanitizeFileBase(t.id, 'cover')
     const name = `${safe}.jpg`
-    const dest = join(coversDir(), name)
+    const dest = resolveSafeChildPath(coversDir(), name)
+    if (!dest) return t.cover
     if (!existsSync(dest)) {
       const r = await ymSession().fetch(t.cover)
       if (r.ok && r.body) {
@@ -477,18 +518,31 @@ async function cacheTrackCover(t: Track): Promise<string> {
   return t.cover
 }
 
-export async function downloadYandexToCache(t: Track, quality: AudioQuality = '320'): Promise<boolean> {
-  upsertTracks([t])
-  const url = await resolveYandexStreamUrl(t.ref, quality)
-  const dir = join(app.getPath('userData'), 'cache')
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  const safe = t.id.replace(/[^\w-]/g, '_')
+export async function downloadYandexTrackToFile(
+  trackRef: string,
+  quality: AudioQuality,
+  destDir: string,
+  safeBase: string
+): Promise<string | null> {
+  if (!auth) return null
+  const url = await resolveYandexStreamUrl(trackRef, quality)
+  if (!existsSync(destDir)) mkdirSync(destDir, { recursive: true })
   const ext = url.includes('/get-aac/') ? 'm4a' : 'mp3'
-  const dest = join(dir, `${safe}.${ext}`)
+  const dest = resolveSafeChildPath(destDir, `${sanitizeFileBase(safeBase, 'ym_track')}.${ext}`)
+  if (!dest) return null
   const r = await ymSession().fetch(url)
-  if (!r.ok || !r.body) return false
+  if (!r.ok || !r.body) return null
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   await pipeline(Readable.fromWeb(r.body as any), createWriteStream(dest))
+  return existsSync(dest) ? dest : null
+}
+
+export async function downloadYandexToCache(t: Track, quality: AudioQuality = '320'): Promise<boolean> {
+  upsertTracks([t])
+  const dir = join(app.getPath('userData'), 'offline_cache')
+  const safe = t.id.replace(/[^\w-]/g, '_')
+  const dest = await downloadYandexTrackToFile(t.ref, quality, dir, safe)
+  if (!dest) return false
   const localCover = await cacheTrackCover(t)
   db().prepare('UPDATE tracks SET cached_path=?, cover=? WHERE id=?').run(dest, localCover, t.id)
   return true

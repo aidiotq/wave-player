@@ -91,6 +91,16 @@ class AdaptivePrefetchManager {
     return this.ready.has(id)
   }
 
+  /** Guarantees a specific upcoming track starts preloading immediately (e.g. >=15s before crossfade). */
+  public ensureTrackReady(track: Track | undefined): void {
+    if (!track || track.source === 'local') return
+    if (this.ready.has(track.id) || this.inFlight.has(track.id)) return
+    if (!this.pendingOrder.some((t) => t.id === track.id)) {
+      this.pendingOrder.unshift(track)
+    }
+    this.pump()
+  }
+
   /** Updates the active prefetch window and immediately frees RAM for played/dropped tracks. */
   public sync(queue: Track[], currentIndex: number, pinned: Iterable<string>): void {
     this.lastQueue = queue
@@ -171,8 +181,8 @@ class AdaptivePrefetchManager {
       const ok = await window.api.prefetch(track)
       if (!ok || ctrl.signal.aborted) return
 
-      // Local files play directly from disk at 0ms — no RAM Blob duplication needed
-      if (track.source === 'local') return
+      // Local & offline-cached files play directly from disk at 0ms — no RAM Blob duplication or network calls needed
+      if (track.source === 'local' || track.cached) return
 
       // Stage 2: buffer audio stream into Blob RAM cache & measure real first-chunk speed
       const startedAt = performance.now()

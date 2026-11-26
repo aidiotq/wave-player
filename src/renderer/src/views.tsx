@@ -1,26 +1,44 @@
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowLeftRight,
+  Ban,
+  CheckCircle2,
+  Clock,
   CloudDownload,
+  Compass,
   Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Flame,
+  FolderOpen,
   FolderPlus,
+  Gamepad2,
+  HardDrive,
   Headphones,
   Heart,
+  KeyRound,
   Link2,
   ListMusic,
   Loader2,
+  Lock,
   LogIn,
   LogOut,
+  Mic2,
   Moon,
+  Music2,
   Pause,
   Play,
+  Quote,
   Radio,
   RefreshCw,
   RotateCcw,
   Search as SearchIcon,
   Settings,
+  ShieldCheck,
+  Shuffle,
   Sliders,
   Sparkles,
   Trash2,
@@ -30,22 +48,28 @@ import {
 } from 'lucide-react'
 import type {
   AudioQuality,
+  AutoGainLevel,
+  DiscoveryMode,
   DjFrequency,
   DjLlmProvider,
   DjVoice,
   ImportProgress,
   LibraryStats,
   LocalPlaylist,
+  LyricsSearchMatch,
   MoodKind,
   PlaylistInfo,
   Pref,
   SearchResult,
+  SoundCloudPlaylistItem,
   SpotifyPlaylistItem,
   Track,
   YandexPlaylistItem
 } from '../../shared/types'
+import { fmt } from './audio'
 import { ContrastSlider, Cover, PlayingBars, PlaylistCard, SourceBadge, TrackList } from './components'
-import { useStore } from './store'
+import { SharedPlaylistsSection } from './socialUi'
+import { getOfflineTrackKey, useStore } from './store'
 
 const H = ({ children }: { children: React.ReactNode }) => (
   <h2 className="text-xl font-bold tracking-tight text-white mt-8 mb-3.5">{children}</h2>
@@ -67,6 +91,8 @@ function PlaylistActionBar({
   const {
     playList,
     likeAll,
+    cached,
+    offlineKeys,
     spotify,
     yandex,
     settings,
@@ -78,7 +104,13 @@ function PlaylistActionBar({
     transferPlaylistTo
   } = useStore()
   const dlBusy = Boolean(downloadProgress && !downloadProgress.finished)
+  const dlThis = Boolean(dlBusy && downloadProgress?.title === title)
   const trBusy = Boolean(transferProgress && !transferProgress.finished)
+  const downloadableTracks = tracks.filter((t) => t.source !== 'local')
+  const offlineSavedCount = downloadableTracks.filter(
+    (t) => cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))
+  ).length
+  const allOffline = downloadableTracks.length > 0 && offlineSavedCount >= downloadableTracks.length
 
   return (
     <div className="flex flex-col gap-3">
@@ -97,15 +129,35 @@ function PlaylistActionBar({
             >
               <Heart size={14} className="text-accent" /> Все в избранное
             </button>
-            <div className="inline-flex items-center rounded-full bg-white/10 border border-white/10 overflow-hidden">
+            <div
+              className={`inline-flex items-center rounded-full border overflow-hidden ${
+                allOffline
+                  ? 'bg-accent/15 border-accent/35'
+                  : 'bg-white/10 border-white/10'
+              }`}
+            >
               <button
                 disabled={dlBusy}
                 onClick={() => void downloadPlaylistOffline(tracks, title, settings.yandexQuality)}
                 className="hover:bg-white/15 disabled:opacity-50 text-white font-semibold text-sm px-3.5 py-2 flex items-center gap-1.5 active:scale-95 transition-all"
-                title="Скачать все треки и обложки на диск для офлайн-прослушивания"
+                title="Скачать все треки и обложки в offline_cache для офлайн-прослушивания"
               >
-                <Download size={14} className="text-[#00F5D4]" />
-                {isLikes ? 'Скачать Мне нравится' : 'Скачать плейлист'}
+                {dlThis ? (
+                  <Loader2 size={14} className="animate-spin text-[#00F5D4]" />
+                ) : allOffline ? (
+                  <CheckCircle2 size={15} className="text-accent" />
+                ) : (
+                  <Download size={14} className="text-[#00F5D4]" />
+                )}
+                {dlThis
+                  ? `Скачиваю (${downloadProgress?.done ?? 0}/${downloadProgress?.total ?? tracks.length})…`
+                  : allOffline
+                    ? 'Сохранено для офлайна'
+                    : isLikes
+                      ? 'Скачать плейлист для офлайна'
+                      : offlineSavedCount > 0
+                        ? `Скачать для офлайна (${offlineSavedCount}/${downloadableTracks.length})`
+                        : 'Скачать плейлист для офлайна'}
               </button>
               <select
                 value={settings.yandexQuality}
@@ -317,40 +369,195 @@ export function HomeView() {
   )
 }
 
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function HighlightedLyricSnippet({ snippet, query }: { snippet: string; query: string }) {
+  const cleanQ = query.trim()
+  if (!cleanQ) return <>{snippet}</>
+
+  const terms = [
+    cleanQ,
+    ...cleanQ
+      .split(/\s+/)
+      .map((w) => w.replace(/[^\p{L}\p{N}]+/gu, ''))
+      .filter((w) => w.length >= 2)
+  ]
+  const uniqueTerms = [...new Set(terms)].sort((a, b) => b.length - a.length)
+  if (!uniqueTerms.length) return <>{snippet}</>
+
+  const rx = new RegExp(`(${uniqueTerms.map(escapeRegex).join('|')})`, 'giu')
+  const parts = snippet.split(rx)
+  const lowerSet = new Set(uniqueTerms.map((t) => t.toLowerCase()))
+
+  return (
+    <>
+      {parts.map((part, idx) =>
+        lowerSet.has(part.toLowerCase()) ? (
+          <mark
+            key={idx}
+            className="bg-[#00F5D4]/20 text-[#00F5D4] font-semibold px-1 py-0.2 rounded-md border border-[#00F5D4]/25"
+          >
+            {part}
+          </mark>
+        ) : (
+          <span key={idx}>{part}</span>
+        )
+      )}
+    </>
+  )
+}
+
 export function SearchView() {
+  const [mode, setMode] = useState<'title' | 'lyrics'>('title')
   const [q, setQ] = useState('')
   const [res, setRes] = useState<SearchResult | null>(null)
+  const [lyricMatches, setLyricMatches] = useState<LyricsSearchMatch[] | null>(null)
   const [busy, setBusy] = useState(false)
+  const [resolvingId, setResolvingId] = useState<string | null>(null)
+  const { playList, notify } = useStore()
+
   useEffect(() => {
-    if (q.trim().length < 2) return setRes(null)
+    const clean = q.trim()
+    if (clean.length < 2) {
+      setRes(null)
+      setLyricMatches(null)
+      setBusy(false)
+      return
+    }
+    let alive = true
     setBusy(true)
     const id = setTimeout(() => {
-      window.api
-        .search(q.trim())
-        .then(setRes)
-        .finally(() => setBusy(false))
-    }, 450)
-    return () => clearTimeout(id)
-  }, [q])
+      if (mode === 'title') {
+        window.api
+          .search(clean)
+          .then((data) => {
+            if (alive) setRes(data)
+          })
+          .catch(() => {
+            if (alive) setRes(null)
+          })
+          .finally(() => {
+            if (alive) setBusy(false)
+          })
+      } else {
+        window.api
+          .searchByLyrics(clean)
+          .then((list) => {
+            if (alive) setLyricMatches(list)
+          })
+          .catch(() => {
+            if (alive) setLyricMatches([])
+          })
+          .finally(() => {
+            if (alive) setBusy(false)
+          })
+      }
+    }, mode === 'lyrics' ? 520 : 450)
+    return () => {
+      alive = false
+      clearTimeout(id)
+    }
+  }, [q, mode])
+
+  const playLyricMatch = async (m: LyricsSearchMatch): Promise<void> => {
+    if (resolvingId) return
+    setResolvingId(m.id)
+    try {
+      const track = await window.api.resolveJamTrack({
+        title: m.title,
+        artist: m.artist,
+        album: m.album,
+        duration: m.duration,
+        cover: m.cover
+      })
+      if (!track) {
+        notify(`Не удалось найти аудиопоток для «${m.artist} — ${m.title}»`)
+        return
+      }
+      playList([track], 0)
+    } catch {
+      notify(`Ошибка при запуске «${m.title}»`)
+    } finally {
+      setResolvingId(null)
+    }
+  }
+
   return (
     <div>
-      <h1 className="text-3xl font-extrabold tracking-tight text-white mb-5">Поиск</h1>
-      <div className="relative max-w-xl">
-        <SearchIcon size={18} className="absolute left-4 top-3.5 text-zinc-400" />
+      <div className="flex items-center justify-between gap-4 flex-wrap mb-5">
+        <h1 className="text-3xl font-extrabold tracking-tight text-white">Поиск</h1>
+        <div className="inline-flex items-center p-1 rounded-2xl bg-zinc-900/75 backdrop-blur-xl border border-white/10 shadow-lg">
+          <button
+            type="button"
+            onClick={() => setMode('title')}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all ${
+              mode === 'title'
+                ? 'bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black shadow'
+                : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Music2 size={14} /> По названию
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('lyrics')}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all ${
+              mode === 'lyrics'
+                ? 'bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black shadow'
+                : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Mic2 size={14} /> По тексту песни
+          </button>
+        </div>
+      </div>
+
+      <div className="relative max-w-2xl">
+        {mode === 'lyrics' ? (
+          <Quote size={18} className="absolute left-4 top-3.5 text-[#00F5D4]" />
+        ) : (
+          <SearchIcon size={18} className="absolute left-4 top-3.5 text-zinc-400" />
+        )}
         <input
           autoFocus
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          placeholder="Трек, исполнитель или альбом…"
-          className="w-full bg-zinc-900/70 backdrop-blur-xl border border-white/10 focus:border-[#00F5D4]/60 rounded-2xl py-3 pl-11 pr-4 text-sm text-white placeholder:text-zinc-500 outline-none transition-colors shadow-inner"
+          placeholder={
+            mode === 'lyrics'
+              ? 'Введите строчку из песни, например: we don’t talk anymore или я роняю запад…'
+              : 'Трек, исполнитель или альбом…'
+          }
+          className="w-full bg-zinc-900/70 backdrop-blur-xl border border-white/10 focus:border-[#00F5D4]/60 rounded-2xl py-3 pl-11 pr-10 text-sm text-white placeholder:text-zinc-500 outline-none transition-colors shadow-inner"
         />
+        {q && (
+          <button
+            type="button"
+            onClick={() => setQ('')}
+            className="absolute right-3 top-3 p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+            title="Очистить"
+          >
+            <X size={15} />
+          </button>
+        )}
       </div>
+
+      {mode === 'lyrics' && !q.trim() && (
+        <p className="text-xs text-zinc-400 mt-3 max-w-2xl">
+          Поиск по строчке через LRCLIB (с автоматическим резервным поиском по текстам). Клик по найденной карточке
+          сразу подберёт и запустит трек через ваш доступный движок (Яндекс / Spotify / Deezer / yt-dlp).
+        </p>
+      )}
+
       {busy && (
         <div className="flex items-center gap-2 text-zinc-400 mt-5 text-sm">
-          <Loader2 size={16} className="animate-spin text-accent" /> Ищу треки…
+          <Loader2 size={16} className="animate-spin text-accent" />
+          {mode === 'lyrics' ? 'Ищу совпадения по строчке в текстах песен…' : 'Ищу треки…'}
         </div>
       )}
-      {res && (
+
+      {mode === 'title' && res && (
         <>
           <H>Deezer</H>
           <TrackList tracks={res.deezer} />
@@ -358,24 +565,95 @@ export function SearchView() {
           <TrackList tracks={res.youtube} />
         </>
       )}
+
+      {mode === 'lyrics' && !busy && lyricMatches && (
+        <div className="mt-6 flex flex-col gap-3 max-w-3xl">
+          {lyricMatches.length === 0 ? (
+            <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-6 text-sm text-zinc-400">
+              По строчке «{q.trim()}» ничего не найдено. Попробуйте ввести 3–6 слов из припева или куплета без опечаток.
+            </div>
+          ) : (
+            lyricMatches.map((m) => {
+              const isResolving = resolvingId === m.id
+              const badgeLabel = m.source === 'lrclib' ? 'LRCLIB' : m.source === 'genius' ? 'Genius' : 'Резервный'
+              const badgeCls =
+                m.source === 'lrclib'
+                  ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/30'
+                  : m.source === 'genius'
+                    ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                    : 'bg-white/10 text-zinc-300 border-white/15'
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={Boolean(resolvingId)}
+                  onClick={() => void playLyricMatch(m)}
+                  className="group w-full text-left rounded-2xl bg-zinc-900/55 hover:bg-zinc-800/70 backdrop-blur-xl border border-white/10 hover:border-[#00F5D4]/40 p-4 transition-all active:scale-[0.99] shadow-lg flex items-start gap-4 disabled:opacity-60"
+                >
+                  <div className="relative shrink-0">
+                    <Cover src={m.cover} className="w-14 h-14 rounded-xl shadow-md" />
+                    <span
+                      className={`absolute inset-0 rounded-xl bg-black/55 flex items-center justify-center transition-opacity ${
+                        isResolving ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      {isResolving ? (
+                        <Loader2 size={20} className="animate-spin text-[#00F5D4]" />
+                      ) : (
+                        <Play size={20} className="ml-0.5 text-accent fill-accent" />
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="min-w-0 flex-1 flex flex-col gap-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-base text-white group-hover:text-[#00F5D4] transition-colors truncate">
+                          {m.title}
+                        </div>
+                        <div className="text-xs text-zinc-400 truncate mt-0.5">
+                          {m.artist}
+                          {m.album ? ` · ${m.album}` : ''}
+                          {m.duration ? ` · ${fmt(m.duration)}` : ''}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${badgeCls}`}
+                      >
+                        {badgeLabel}
+                      </span>
+                    </div>
+
+                    <div className="rounded-xl bg-black/35 border-l-2 border-[#00F5D4]/60 px-3 py-2 text-xs text-zinc-200 leading-relaxed whitespace-pre-line">
+                      <HighlightedLyricSnippet snippet={m.snippet} query={m.matchedQuery} />
+                    </div>
+                  </div>
+                </button>
+              )
+            })
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
-function playlistBadgeSource(url: string): 'spotify' | 'yandex' | 'local' {
+function playlistBadgeSource(url: string): 'spotify' | 'yandex' | 'soundcloud' | 'local' {
   if (/spotify/i.test(url)) return 'spotify'
   if (/yandex/i.test(url)) return 'yandex'
+  if (/soundcloud/i.test(url)) return 'soundcloud'
   return 'local'
 }
 
 export function LibraryView() {
-  const [tab, setTab] = useState<'all' | 'liked' | 'playlists' | 'yandex' | 'cached' | 'local'>('all')
+  const [tab, setTab] = useState<'all' | 'liked' | 'playlists' | 'yandex' | 'soundcloud' | 'cached' | 'local'>('all')
+  const [plSubTab, setPlSubTab] = useState<'personal' | 'shared'>('personal')
   const [all, setAll] = useState<Track[]>([])
   const [scan, setScan] = useState<number | null>(null)
   const [loadingPl, setLoadingPl] = useState(false)
   const [openPl, setOpenPl] = useState<{
     title: string
-    source: 'local' | 'yandex' | 'spotify'
+    source: 'local' | 'yandex' | 'spotify' | 'soundcloud'
     isLikes?: boolean
     localId?: number
     tracks: Track[]
@@ -386,11 +664,15 @@ export function LibraryView() {
     localPlaylists,
     yandexPlaylists,
     spotifyPlaylists,
+    soundcloudPlaylists,
     spotify,
     yandex,
+    soundcloud,
+    social,
     refreshPlaylists,
     syncSpotifyLikes,
     syncYandexLikes,
+    syncSoundCloudLikes,
     playList,
     likeAll,
     deletePlaylist,
@@ -400,7 +682,7 @@ export function LibraryView() {
     void window.api.library().then(setAll)
     void refreshPlaylists()
   }
-  useEffect(reload, [liked, cached, yandex.connected, spotify.connected])
+  useEffect(reload, [liked, cached, yandex.connected, spotify.connected, soundcloud.connected])
   useEffect(() => window.api.onScanProgress(setScan), [])
 
   const list = all.filter((t) =>
@@ -408,11 +690,13 @@ export function LibraryView() {
       ? liked.has(t.id)
       : tab === 'yandex'
         ? t.source === 'yandex'
-        : tab === 'cached'
-          ? cached.has(t.id)
-          : tab === 'local'
-            ? t.source === 'local'
-            : true
+        : tab === 'soundcloud'
+          ? t.source === 'soundcloud'
+          : tab === 'cached'
+            ? cached.has(t.id)
+            : tab === 'local'
+              ? t.source === 'local'
+              : true
   )
   const doScan = async (): Promise<void> => {
     setScan(0)
@@ -460,17 +744,43 @@ export function LibraryView() {
       setLoadingPl(false)
     }
   }
+  const openSoundCloudPlaylist = async (pl: SoundCloudPlaylistItem, autoPlay = false): Promise<void> => {
+    setLoadingPl(true)
+    try {
+      const tracks = await window.api.soundcloudPlaylistTracks(pl.id)
+      setOpenPl({ title: pl.title, source: 'soundcloud', isLikes: pl.isLikes, tracks })
+      if (pl.isLikes) {
+        const f = await window.api.flags()
+        useStore.setState({ liked: new Set(f.liked), cached: new Set(f.cached) })
+      }
+      if (!tracks.length) {
+        notify('В плейлисте SoundCloud нет доступных треков')
+      } else if (autoPlay) {
+        playList(tracks, 0)
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Ошибка загрузки плейлиста SoundCloud')
+    } finally {
+      setLoadingPl(false)
+    }
+  }
   const removePlaylist = async (id: number): Promise<void> => {
     await deletePlaylist(id)
     if (openPl?.localId === id) setOpenPl(null)
   }
 
-  const totalPlaylists = yandexPlaylists.length + spotifyPlaylists.length + localPlaylists.length
+  const totalPlaylists =
+    yandexPlaylists.length +
+    spotifyPlaylists.length +
+    soundcloudPlaylists.length +
+    localPlaylists.length +
+    social.sharedPlaylists.length
   const tabs = [
     ['all', 'Все'],
     ['liked', 'Любимые'],
     ['playlists', `Плейлисты (${totalPlaylists})`],
     ['yandex', 'Яндекс'],
+    ['soundcloud', 'SoundCloud'],
     ['cached', 'В кеше'],
     ['local', 'Локальные']
   ] as const
@@ -494,6 +804,14 @@ export function LibraryView() {
               className="flex items-center gap-2 bg-[#FFCC00]/15 hover:bg-[#FFCC00]/25 text-[#FFCC00] border border-[#FFCC00]/30 font-semibold rounded-full px-4 py-2 text-sm active:scale-95 transition-all"
             >
               <RefreshCw size={15} /> Синхронизировать Яндекс
+            </button>
+          )}
+          {soundcloud.connected && (
+            <button
+              onClick={() => void syncSoundCloudLikes()}
+              className="flex items-center gap-2 bg-[#FF5500]/15 hover:bg-[#FF5500]/25 text-[#FF7733] border border-[#FF5500]/35 font-semibold rounded-full px-4 py-2 text-sm active:scale-95 transition-all"
+            >
+              <RefreshCw size={15} /> Синхронизировать SoundCloud
             </button>
           )}
           <button
@@ -522,9 +840,34 @@ export function LibraryView() {
 
       {tab === 'playlists' ? (
         <div className="mt-6">
-          {totalPlaylists === 0 ? (
+          <div className="flex items-center gap-2 mb-5">
+            <button
+              onClick={() => setPlSubTab('personal')}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold border active:scale-95 transition-all ${
+                plSubTab === 'personal'
+                  ? 'bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black border-transparent shadow'
+                  : 'bg-white/5 hover:bg-white/10 text-zinc-300 border-white/10'
+              }`}
+            >
+              Мои плейлисты ({yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + localPlaylists.length})
+            </button>
+            <button
+              onClick={() => setPlSubTab('shared')}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold border active:scale-95 transition-all ${
+                plSubTab === 'shared'
+                  ? 'bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black border-transparent shadow'
+                  : 'bg-white/5 hover:bg-white/10 text-zinc-300 border-white/10'
+              }`}
+            >
+              Совместные ({social.sharedPlaylists.length})
+            </button>
+          </div>
+
+          {plSubTab === 'shared' ? (
+            <SharedPlaylistsSection />
+          ) : yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + localPlaylists.length === 0 ? (
             <p className="text-zinc-400 mt-4">
-              Плейлистов пока нет. Войдите в Яндекс Музыку или Spotify в левой панели, либо импортируйте плейлист в разделе «Импорт музыки».
+              Плейлистов пока нет. Войдите в Яндекс Музыку, Spotify или SoundCloud в левой панели, либо импортируйте плейлист в разделе «Импорт музыки».
             </p>
           ) : (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">
@@ -571,6 +914,26 @@ export function LibraryView() {
                 />
               ))}
 
+              {soundcloudPlaylists.map((pl) => (
+                <PlaylistCard
+                  key={`sc-${pl.id}`}
+                  title={pl.title}
+                  subtitle={`${pl.count} треков`}
+                  cover={pl.cover}
+                  badge="soundcloud"
+                  borderClass="border-[#FF5500]/25"
+                  customCover={
+                    pl.isLikes ? (
+                      <div className="w-full aspect-square rounded-xl bg-gradient-to-br from-[#FF5500] via-orange-600 to-zinc-950 flex items-center justify-center shadow-md">
+                        <Heart size={42} className="fill-white text-white drop-shadow" />
+                      </div>
+                    ) : undefined
+                  }
+                  onOpen={() => void openSoundCloudPlaylist(pl, false)}
+                  onPlay={() => void openSoundCloudPlaylist(pl, true)}
+                />
+              ))}
+
               {localPlaylists.map((pl) => (
                 <PlaylistCard
                   key={`loc-${pl.id}`}
@@ -609,13 +972,13 @@ export function LibraryView() {
             </div>
           )}
 
-          {loadingPl && (
+          {plSubTab === 'personal' && loadingPl && (
             <div className="mt-6 flex items-center gap-2 text-zinc-400 text-sm">
               <Loader2 size={16} className="animate-spin text-accent" /> Загружаю треки плейлиста…
             </div>
           )}
 
-          {openPl && (
+          {plSubTab === 'personal' && openPl && (
             <div className="mt-8 rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-5">
               <div className="flex flex-col gap-3 mb-4">
                 <div>
@@ -648,6 +1011,269 @@ export function LibraryView() {
           )}
         </div>
       )}
+    </div>
+  )
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0.0 МБ'
+  const mb = bytes / (1024 * 1024)
+  return mb >= 100 ? `${mb.toFixed(0)} МБ` : `${mb.toFixed(1)} МБ`
+}
+
+export function DownloadsView() {
+  const {
+    offlineTracks,
+    offlineCacheStats,
+    current,
+    playing,
+    liked,
+    playList,
+    toggle,
+    toggleLike,
+    deleteOfflineTrack,
+    clearOfflineCache,
+    refreshOfflineCache
+  } = useStore()
+  const [filter, setFilter] = useState('')
+  const [confirmClear, setConfirmClear] = useState(false)
+
+  useEffect(() => {
+    void refreshOfflineCache()
+  }, [refreshOfflineCache])
+
+  const filtered = offlineTracks.filter((item) => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return true
+    return (
+      item.title.toLowerCase().includes(q) ||
+      item.artist.toLowerCase().includes(q) ||
+      item.album.toLowerCase().includes(q)
+    )
+  })
+
+  const asTracks: Track[] = filtered.map((it) => ({
+    id: it.trackId,
+    title: it.title,
+    artist: it.artist,
+    album: it.album,
+    duration: it.duration,
+    cover: it.cover,
+    genre: '',
+    source: it.source,
+    ref: it.ref,
+    liked: liked.has(it.trackId),
+    cached: true
+  }))
+
+  const playShuffled = (): void => {
+    if (!asTracks.length) return
+    const copy = [...asTracks]
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[copy[i], copy[j]] = [copy[j], copy[i]]
+    }
+    playList(copy, 0)
+  }
+
+  return (
+    <div>
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <div className="flex items-center gap-3">
+            <span className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#1DB954]/25 to-[#00F5D4]/20 border border-[#00F5D4]/30 text-[#00F5D4] flex items-center justify-center shadow-lg">
+              <Download size={22} />
+            </span>
+            <div>
+              <h1 className="text-3xl font-extrabold tracking-tight text-white">Скачанное</h1>
+              <div className="text-xs text-zinc-400 mt-0.5 flex items-center gap-2 flex-wrap">
+                <span className="text-accent font-semibold flex items-center gap-1">
+                  <CheckCircle2 size={12} /> Офлайн-доступ без интернета
+                </span>
+                <span>·</span>
+                <span>{offlineCacheStats.trackCount} треков</span>
+                <span>·</span>
+                <span className="text-[#00F5D4] font-semibold tabular-nums">
+                  {formatBytesMb(offlineCacheStats.totalBytes)} на диске
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          {asTracks.length > 0 && (
+            <>
+              <button
+                onClick={() => playList(asTracks, 0)}
+                className="bg-accent text-black font-bold text-sm rounded-full px-5 py-2 flex items-center gap-1.5 hover:scale-105 active:scale-95 transition-transform shadow-[0_6px_20px_rgba(30,215,96,0.35)]"
+              >
+                <Play size={14} className="fill-black" /> Играть все
+              </button>
+              <button
+                onClick={playShuffled}
+                className="bg-white/10 hover:bg-white/15 border border-white/10 text-white font-semibold text-sm rounded-full px-4 py-2 flex items-center gap-1.5 active:scale-95 transition-all"
+              >
+                <Shuffle size={14} className="text-[#00F5D4]" /> Перемешать
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => void window.api.openOfflineCacheFolder()}
+            className="bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white font-semibold text-xs rounded-full px-3.5 py-2 flex items-center gap-1.5 active:scale-95 transition-all"
+            title="Открыть папку offline_cache в Проводнике"
+          >
+            <FolderOpen size={14} /> Папка кэша
+          </button>
+          {offlineCacheStats.trackCount > 0 && (
+            <button
+              onClick={() => {
+                if (!confirmClear) {
+                  setConfirmClear(true)
+                  setTimeout(() => setConfirmClear(false), 4500)
+                  return
+                }
+                setConfirmClear(false)
+                void clearOfflineCache()
+              }}
+              className={`border font-semibold text-xs rounded-full px-3.5 py-2 flex items-center gap-1.5 active:scale-95 transition-all ${
+                confirmClear
+                  ? 'bg-rose-500 text-white border-rose-400 shadow-[0_0_16px_rgba(244,63,94,0.45)]'
+                  : 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              <Trash2 size={14} />
+              {confirmClear ? 'Подтвердить очистку' : 'Очистить кэш'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {offlineTracks.length > 0 && (
+        <div className="relative max-w-md mt-5">
+          <SearchIcon size={16} className="absolute left-3.5 top-2.5 text-zinc-400" />
+          <input
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Поиск среди скачанных треков…"
+            className="w-full bg-zinc-900/70 backdrop-blur-xl border border-white/10 focus:border-[#00F5D4]/60 rounded-xl py-2 pl-10 pr-8 text-xs text-white placeholder:text-zinc-500 outline-none transition-colors"
+          />
+          {filter && (
+            <button
+              type="button"
+              onClick={() => setFilter('')}
+              className="absolute right-2.5 top-2 text-zinc-400 hover:text-white"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="mt-5">
+        {offlineTracks.length === 0 ? (
+          <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-8 text-center flex flex-col items-center gap-3">
+            <span className="w-14 h-14 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-zinc-400">
+              <HardDrive size={26} />
+            </span>
+            <div className="text-base font-bold text-white">Офлайн-кэш пока пуст</div>
+            <p className="text-xs text-zinc-400 max-w-md leading-relaxed">
+              Нажмите иконку <Download size={12} className="inline text-[#00F5D4] mx-0.5" /> на карточке любого трека или
+              кнопку <span className="text-white font-semibold">«Скачать плейлист для офлайна»</span> в шапке плейлиста.
+              Сохранённые треки запускаются мгновенно с диска без запросов в сеть.
+            </p>
+          </div>
+        ) : filtered.length === 0 ? (
+          <p className="text-sm text-zinc-400 mt-4">По запросу «{filter}» среди скачанных треков ничего не найдено.</p>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {filtered.map((item, idx) => {
+              const track = asTracks[idx]
+              const active = current?.id === track.id
+              const dateStr = new Date(item.downloadedAt).toLocaleDateString('ru-RU', {
+                day: '2-digit',
+                month: 'short'
+              })
+              return (
+                <div
+                  key={item.trackKey}
+                  onDoubleClick={() => playList(asTracks, idx)}
+                  className={`group grid grid-cols-[2.25rem_1fr_auto_auto] items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/5 transition-all ${
+                    active ? 'bg-white/[0.07] border border-white/10' : 'border border-transparent'
+                  }`}
+                >
+                  <button
+                    onClick={() => (active ? toggle() : playList(asTracks, idx))}
+                    className="w-8 h-8 flex items-center justify-center text-zinc-400 active:scale-95 transition-transform"
+                  >
+                    {active ? (
+                      <>
+                        <span className="group-hover:hidden">
+                          <PlayingBars playing={playing} />
+                        </span>
+                        <span className="hidden group-hover:inline-flex text-accent">
+                          {playing ? <Pause size={16} /> : <Play size={16} className="ml-0.5" />}
+                        </span>
+                      </>
+                    ) : (
+                      <Play size={16} className="group-hover:text-white transition-colors" />
+                    )}
+                  </button>
+
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Cover src={item.cover} className="w-10 h-10 rounded-lg shrink-0 shadow" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`truncate font-semibold text-sm ${active ? 'text-accent' : 'text-white'}`}>
+                          {item.title}
+                        </span>
+                        <SourceBadge source={item.source} compact />
+                        <span
+                          title="Доступно офлайн — играет напрямую с диска"
+                          className="inline-flex items-center text-accent shrink-0"
+                        >
+                          <CheckCircle2 size={13} />
+                        </span>
+                      </div>
+                      <div className="truncate text-xs text-zinc-400 mt-0.5">
+                        {item.artist}
+                        {item.album ? ` · ${item.album}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2.5 text-zinc-400">
+                    <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[10.5px] font-semibold text-zinc-300 tabular-nums">
+                      {formatBytesMb(item.sizeBytes)}
+                    </span>
+                    <span className="hidden md:inline text-[11px] text-zinc-500 tabular-nums">{dateStr}</span>
+                    <button
+                      onClick={() => void toggleLike(track)}
+                      title="Лайк"
+                      className="active:scale-95 transition-transform"
+                    >
+                      <Heart
+                        size={16}
+                        className={liked.has(track.id) ? 'fill-accent text-accent' : 'opacity-0 group-hover:opacity-100 hover:text-white'}
+                      />
+                    </button>
+                    <button
+                      onClick={() => void deleteOfflineTrack(item.trackKey)}
+                      className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
+                      title="Удалить с диска"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+
+                  <div className="w-12 text-right text-xs text-zinc-400 tabular-nums">{fmt(item.duration)}</div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -986,7 +1612,22 @@ export function WaveView() {
     waveMode,
     waveSource,
     setWaveSource,
+    setDiscoveryMode,
+    toggleWaveTimeAdapt,
+    applyWavePrompt,
+    clearWavePrompt,
+    clearFriendBlend,
+    dislikeTrack,
+    toggleLike,
+    download,
+    liked,
+    cached,
+    offlineKeys,
+    downloading,
     activeVibe,
+    wavePrompt,
+    wavePromptBusy,
+    blendFriend,
     manualWaveIds,
     djSpeaking,
     current,
@@ -996,12 +1637,34 @@ export function WaveView() {
     prefetchInfo,
     yandex,
     spotify,
+    soundcloud,
     settings,
     updateSettings,
-    loginYandex
+    loginYandex,
+    loginSoundCloud
   } = useStore()
   const [prefs, setPrefs] = useState<Pref[]>([])
   const [stats, setStats] = useState<LibraryStats | null>(null)
+  const [promptInput, setPromptInput] = useState(wavePrompt?.rawPrompt ?? '')
+  useEffect(() => {
+    setPromptInput(wavePrompt?.rawPrompt ?? '')
+  }, [wavePrompt?.rawPrompt])
+
+  const hourNow = new Date().getHours()
+  const timeOfDayLabel =
+    hourNow >= 6 && hourNow < 12
+      ? 'Утро · бодрый темп'
+      : hourNow >= 12 && hourNow < 18
+        ? 'День · баланс'
+        : hourNow >= 18 && hourNow < 23
+          ? 'Вечер · атмосфера'
+          : 'Ночь · спокойный поток'
+
+  const submitPrompt = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!promptInput.trim()) return
+    await applyWavePrompt(promptInput)
+  }
   const refresh = (): void => {
     void window.api.prefs().then(setPrefs)
     void window.api.stats().then(setStats)
@@ -1018,16 +1681,24 @@ export function WaveView() {
   const top = (k: string): Pref[] => prefs.filter((p) => p.kind === k && p.weight > 0).slice(0, 8)
   const waveWindow = waveMode && queue.length > 0 ? queue : []
   const bufferedSet = new Set(prefetchInfo.bufferedIds)
-  const bothConnected = yandex.connected && spotify.connected
-  const usingHybrid = waveSource === 'hybrid' || (waveSource === 'auto' && bothConnected)
+  const connectedServices = Number(yandex.connected) + Number(spotify.connected) + Number(soundcloud.connected)
+  const multiConnected = connectedServices >= 2
+  const usingHybrid = waveSource === 'hybrid' || (waveSource === 'auto' && multiConnected)
   const usingYandex = !usingHybrid && yandex.connected && (waveSource === 'yandex' || waveSource === 'auto')
+  const usingSoundCloud =
+    !usingHybrid && !usingYandex && soundcloud.connected && (waveSource === 'soundcloud' || waveSource === 'auto')
   const isWavePlaying = waveMode && Boolean(current) && playing
 
   const mix = settings.superWaveMix
-  const mixSum = (yandex.connected ? mix.yandex : 0) + (spotify.connected ? mix.spotify : 0) + mix.local || 1
+  const mixSum =
+    (yandex.connected ? mix.yandex : 0) +
+      (spotify.connected ? mix.spotify : 0) +
+      (soundcloud.connected ? mix.soundcloud : 0) +
+      mix.local || 1
   const pctY = Math.round(((yandex.connected ? mix.yandex : 0) / mixSum) * 100)
   const pctS = Math.round(((spotify.connected ? mix.spotify : 0) / mixSum) * 100)
-  const pctL = Math.max(0, 100 - pctY - pctS)
+  const pctSC = Math.round(((soundcloud.connected ? mix.soundcloud : 0) / mixSum) * 100)
+  const pctL = Math.max(0, 100 - pctY - pctS - pctSC)
 
   const Bars = ({ items }: { items: Pref[] }) => (
     <div className="flex flex-col gap-2.5">
@@ -1051,8 +1722,44 @@ export function WaveView() {
 
   return (
     <div>
+      {/* AI Prompt Wave Bar ("Волна по текстовому запросу") */}
+      <form
+        onSubmit={(e) => void submitPrompt(e)}
+        className="mb-4 rounded-2xl bg-zinc-900/55 backdrop-blur-2xl border border-white/10 focus-within:border-[#00F5D4]/50 px-3.5 py-2.5 flex items-center gap-2.5 shadow-lg transition-colors"
+      >
+        <Sparkles size={17} className="text-[#00F5D4] shrink-0" />
+        <input
+          type="text"
+          value={promptInput}
+          onChange={(e) => setPromptInput(e.target.value)}
+          placeholder="Опишите настроение... например: ночная поездка под дождем, спокойный синтвейв"
+          className="flex-1 bg-transparent text-sm text-white placeholder:text-zinc-500 outline-none min-w-0"
+        />
+        {(wavePrompt || promptInput) && (
+          <button
+            type="button"
+            onClick={() => {
+              setPromptInput('')
+              if (wavePrompt) void clearWavePrompt()
+            }}
+            className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all shrink-0"
+            title="Сбросить текстовый запрос"
+          >
+            <X size={15} />
+          </button>
+        )}
+        <button
+          type="submit"
+          disabled={wavePromptBusy || !promptInput.trim()}
+          className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center gap-1.5 shrink-0 shadow"
+        >
+          {wavePromptBusy ? <Loader2 size={13} className="animate-spin" /> : <Wand2 size={13} />}
+          Настроить
+        </button>
+      </form>
+
       {/* Hero section with animated pulsing gradient orb & centered Play button */}
-      <section className="relative overflow-hidden rounded-3xl bg-zinc-950/60 backdrop-blur-2xl border border-white/10 px-6 py-10 flex flex-col items-center text-center shadow-2xl">
+      <section className="relative overflow-hidden rounded-3xl bg-zinc-950/60 backdrop-blur-2xl border border-white/10 px-6 py-9 flex flex-col items-center text-center shadow-2xl">
         {/* Background halo */}
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_38%,rgba(30,215,96,0.22),rgba(0,245,212,0.08)_40%,transparent_72%)]" />
 
@@ -1102,15 +1809,99 @@ export function WaveView() {
         </div>
 
         <h1 className="relative z-10 text-4xl font-extrabold tracking-tight text-white">
-          {usingHybrid ? 'Супер-волна' : 'Моя волна'}
+          {blendFriend ? `Blend с @${blendFriend.username}` : usingHybrid ? 'Супер-волна' : 'Моя волна'}
         </h1>
+        {blendFriend && (
+          <div className="relative z-10 mt-2.5 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-indigo-500/25 via-[#00F5D4]/20 to-[#1DB954]/20 border border-[#00F5D4]/50 shadow-[0_0_22px_rgba(0,245,212,0.28)]">
+            <Sparkles size={13} className="text-[#00F5D4]" />
+            <span className="text-xs font-bold text-white">Общий микс 50/50 с @{blendFriend.username}</span>
+            {blendFriend.compatibilityPercent != null && (
+              <span className="px-2 py-0.2 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] text-[10.5px] font-extrabold">
+                Совпадение {blendFriend.compatibilityPercent}%
+              </span>
+            )}
+            <button
+              onClick={() => void clearFriendBlend()}
+              className="p-0.5 rounded-full hover:bg-white/15 text-zinc-300 hover:text-white"
+              title="Выйти из режима Blend"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+        {wavePrompt && (
+          <div className="relative z-10 mt-2.5 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-[#00F5D4]/20 to-indigo-500/20 border border-[#00F5D4]/45 shadow-[0_0_20px_rgba(0,245,212,0.22)]">
+            <Sparkles size={13} className="text-[#00F5D4]" />
+            <span className="text-xs font-bold text-white">{wavePrompt.mood_label}</span>
+            <span className="text-[10.5px] text-[#00F5D4] font-semibold">
+              {wavePrompt.target_bpm_range[0]}–{wavePrompt.target_bpm_range[1]} BPM
+              {wavePrompt.instrumental_only ? ' · без слов' : ''}
+            </span>
+            <span className="px-1.5 py-0.2 rounded-full bg-white/10 text-[10px] text-zinc-200 font-semibold">
+              {wavePrompt.via === 'llm' ? 'AI' : 'Локальный'}
+            </span>
+            <button
+              onClick={() => void clearWavePrompt()}
+              className="p-0.5 rounded-full hover:bg-white/15 text-zinc-300 hover:text-white"
+              title="Сбросить AI-запрос"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
         <p className="relative z-10 max-w-xl text-sm text-zinc-300 mt-2">
           {usingHybrid
-            ? `Гибридный поток (${pctY}% Яндекс · ${pctS}% Spotify · ${pctL}% Локальный). Настраивайте баланс источников ползунками ниже.`
+            ? `Гибридный поток (${[yandex.connected && `${pctY}% Яндекс`, spotify.connected && `${pctS}% Spotify`, soundcloud.connected && `${pctSC}% SoundCloud`, `${pctL}% Локальный`].filter(Boolean).join(' · ')}). Настраивайте баланс источников ползунками ниже.`
             : usingYandex
               ? 'Персональный поток рекомендаций Яндекс Музыки (/rotor/station/user:onyourwave) с адаптивным префетчем.'
-              : 'Бесконечная автономная волна (70% вкусы · 20% похожие · 10% открытия). Скип до 15 сек сразу перестраивает хвост очереди.'}
+              : usingSoundCloud
+                ? 'Поток рекомендаций SoundCloud на базе ваших Likes и весов user_preferences.'
+                : 'Умный поток с Smooth Flow по BPM/энергии, анти-повтором 48ч и неявным обучением по скипам и повторам.'}
         </p>
+
+        {/* Discovery Ratio ("Знакомое <-> Открытия") + Time-of-Day toggle */}
+        <div className="relative z-10 mt-5 flex items-center justify-center gap-3 flex-wrap">
+          <div className="inline-flex items-center p-1 rounded-full bg-black/50 border border-white/10 backdrop-blur-xl shadow-inner">
+            {(
+              [
+                ['familiar', 'Любимое', '80/20'],
+                ['balanced', 'Баланс', '50/50'],
+                ['discovery', 'Открытия', '15/85']
+              ] as [DiscoveryMode, string, string][]
+            ).map(([modeId, label, ratio]) => {
+              const active = settings.discoveryMode === modeId
+              return (
+                <button
+                  key={modeId}
+                  onClick={() => void setDiscoveryMode(modeId)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all ${
+                    active
+                      ? 'bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black shadow'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {modeId === 'discovery' && <Compass size={12} />}
+                  <span>{label}</span>
+                  <span className={`text-[10px] ${active ? 'text-black/75' : 'text-zinc-500'}`}>{ratio}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void toggleWaveTimeAdapt()}
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold border flex items-center gap-2 active:scale-95 transition-all ${
+              settings.waveTimeAdapt && !wavePrompt && !activeVibe
+                ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/35'
+                : 'bg-white/5 text-zinc-400 border-white/10 hover:text-white'
+            }`}
+            title="Адаптировать энергию и жанры потока под текущее время суток на ПК"
+          >
+            <Clock size={13} />
+            <span>Время суток: {settings.waveTimeAdapt ? (wavePrompt ? 'приостановлено (AI)' : timeOfDayLabel) : 'Выкл'}</span>
+          </button>
+        </div>
 
         {/* AI DJ & Change Vibe controls */}
         <div className="relative z-10 flex items-center justify-center gap-2.5 flex-wrap mt-5">
@@ -1136,7 +1927,7 @@ export function WaveView() {
 
         {/* Source & Balance Pills */}
         <div className="relative z-10 flex items-center justify-center gap-2 flex-wrap mt-3.5">
-          {bothConnected && (
+          {multiConnected && (
             <button
               onClick={() => {
                 setWaveSource('hybrid')
@@ -1144,7 +1935,7 @@ export function WaveView() {
               }}
               className={`px-4 py-1.5 rounded-full text-xs font-bold border active:scale-95 transition-all ${
                 usingHybrid
-                  ? 'bg-gradient-to-r from-[#FFCC00] to-[#1DB954] text-black border-transparent shadow-lg'
+                  ? 'bg-gradient-to-r from-[#FFCC00] via-[#1DB954] to-[#FF5500] text-black border-transparent shadow-lg'
                   : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
               }`}
             >
@@ -1157,7 +1948,7 @@ export function WaveView() {
               void startWave('autonomous')
             }}
             className={`px-4 py-1.5 rounded-full text-xs font-bold border active:scale-95 transition-all ${
-              !usingHybrid && !usingYandex
+              !usingHybrid && !usingYandex && !usingSoundCloud
                 ? 'bg-accent text-black border-transparent shadow-lg'
                 : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
             }`}
@@ -1184,6 +1975,28 @@ export function WaveView() {
               className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FFCC00]/15 hover:bg-[#FFCC00]/25 text-[#FFCC00] border border-[#FFCC00]/30 active:scale-95 transition-all"
             >
               + Подключить Яндекс
+            </button>
+          )}
+          {soundcloud.connected ? (
+            <button
+              onClick={() => {
+                setWaveSource('soundcloud')
+                void startWave('soundcloud')
+              }}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold border active:scale-95 transition-all ${
+                usingSoundCloud
+                  ? 'bg-[#FF5500] text-white border-transparent shadow-lg'
+                  : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
+              }`}
+            >
+              SoundCloud
+            </button>
+          ) : (
+            <button
+              onClick={() => void loginSoundCloud()}
+              className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF5500]/15 hover:bg-[#FF5500]/25 text-[#FF7733] border border-[#FF5500]/35 active:scale-95 transition-all"
+            >
+              + Подключить SoundCloud
             </button>
           )}
           {waveMode && current && (
@@ -1215,43 +2028,69 @@ export function WaveView() {
         </div>
       </section>
 
-      {bothConnected && (
+      {multiConnected && (
         <div className="mt-6 bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 shadow-lg">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
             <div className="flex items-center gap-2 font-bold text-white">
               <Sliders size={18} className="text-[#00F5D4]" /> Микшер «Супер-волны»
             </div>
             <span className="text-xs text-zinc-400">
-              {pctY}% Яндекс · {pctS}% Spotify · {pctL}% Локальный
+              {[
+                yandex.connected && `${pctY}% Яндекс`,
+                spotify.connected && `${pctS}% Spotify`,
+                soundcloud.connected && `${pctSC}% SoundCloud`,
+                `${pctL}% Локальный`
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div>
-              <div className="flex justify-between text-xs mb-1.5">
-                <span className="font-semibold text-[#FFCC00]">Яндекс Музыка</span>
-                <span className="tabular-nums text-zinc-300">{pctY}%</span>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+            {yandex.connected && (
+              <div>
+                <div className="flex justify-between text-xs mb-1.5">
+                  <span className="font-semibold text-[#FFCC00]">Яндекс Музыка</span>
+                  <span className="tabular-nums text-zinc-300">{pctY}%</span>
+                </div>
+                <ContrastSlider
+                  value={mix.yandex}
+                  max={100}
+                  step={5}
+                  onChange={(v) => void updateSettings({ superWaveMix: { ...mix, yandex: v } })}
+                  className="w-full"
+                />
               </div>
-              <ContrastSlider
-                value={mix.yandex}
-                max={100}
-                step={5}
-                onChange={(v) => void updateSettings({ superWaveMix: { ...mix, yandex: v } })}
-                className="w-full"
-              />
-            </div>
-            <div>
-              <div className="flex justify-between text-xs mb-1.5">
-                <span className="font-semibold text-[#1DB954]">Spotify</span>
-                <span className="tabular-nums text-zinc-300">{pctS}%</span>
+            )}
+            {spotify.connected && (
+              <div>
+                <div className="flex justify-between text-xs mb-1.5">
+                  <span className="font-semibold text-[#1DB954]">Spotify</span>
+                  <span className="tabular-nums text-zinc-300">{pctS}%</span>
+                </div>
+                <ContrastSlider
+                  value={mix.spotify}
+                  max={100}
+                  step={5}
+                  onChange={(v) => void updateSettings({ superWaveMix: { ...mix, spotify: v } })}
+                  className="w-full"
+                />
               </div>
-              <ContrastSlider
-                value={mix.spotify}
-                max={100}
-                step={5}
-                onChange={(v) => void updateSettings({ superWaveMix: { ...mix, spotify: v } })}
-                className="w-full"
-              />
-            </div>
+            )}
+            {soundcloud.connected && (
+              <div>
+                <div className="flex justify-between text-xs mb-1.5">
+                  <span className="font-semibold text-[#FF7733]">SoundCloud</span>
+                  <span className="tabular-nums text-zinc-300">{pctSC}%</span>
+                </div>
+                <ContrastSlider
+                  value={mix.soundcloud}
+                  max={100}
+                  step={5}
+                  onChange={(v) => void updateSettings({ superWaveMix: { ...mix, soundcloud: v } })}
+                  className="w-full"
+                />
+              </div>
+            )}
             <div>
               <div className="flex justify-between text-xs mb-1.5">
                 <span className="font-semibold text-[#00F5D4]">Локальный алгоритм</span>
@@ -1289,10 +2128,18 @@ export function WaveView() {
               const isPast = i < index
               const isCurrent = i === index
               return (
-                <button
+                <div
                   key={`${t.id}-${i}`}
                   onClick={() => jumpInQueue(i)}
-                  className={`text-left flex items-center justify-between gap-3 px-3 py-2 rounded-xl active:scale-[0.99] transition-all border ${
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      jumpInQueue(i)
+                    }
+                  }}
+                  className={`group cursor-pointer text-left flex items-center justify-between gap-3 px-3 py-2 rounded-xl active:scale-[0.99] transition-all border ${
                     isCurrent
                       ? 'bg-accent/15 border-accent/45 shadow-[0_0_20px_rgba(30,215,96,0.14)]'
                       : isPast
@@ -1315,7 +2162,10 @@ export function WaveView() {
                       <div className={`text-sm truncate ${isCurrent ? 'text-accent font-bold' : 'text-white font-medium'}`}>
                         {t.title}
                       </div>
-                      <div className="text-xs text-zinc-400 truncate">{t.artist}</div>
+                      <div className="text-xs text-zinc-400 truncate">
+                        {t.artist}
+                        {t.bpm ? ` · ${t.bpm} BPM` : ''}
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1335,9 +2185,57 @@ export function WaveView() {
                         <Zap size={12} /> В буфере
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void toggleLike(t)
+                      }}
+                      className={`p-1 rounded-lg hover:bg-white/10 transition-all ${
+                        liked.has(t.id) ? 'text-accent' : 'text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-white'
+                      }`}
+                      title="Нравится"
+                    >
+                      <Heart size={14} className={liked.has(t.id) ? 'fill-accent' : ''} />
+                    </button>
+                    {t.source !== 'local' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const savedOff = cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))
+                          if (!savedOff && !downloading.has(t.id)) void download(t)
+                        }}
+                        className="p-1 rounded-lg hover:bg-white/10 transition-all"
+                        title={
+                          cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))
+                            ? 'Сохранено для офлайна'
+                            : 'Скачать трек для офлайна'
+                        }
+                      >
+                        {downloading.has(t.id) ? (
+                          <Loader2 size={14} className="animate-spin text-[#00F5D4]" />
+                        ) : cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t)) ? (
+                          <CheckCircle2 size={14} className="text-accent" />
+                        ) : (
+                          <Download size={14} className="text-zinc-400 opacity-75 group-hover:opacity-100 hover:text-[#00F5D4]" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void dislikeTrack(t)
+                      }}
+                      className="p-1 rounded-lg text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
+                      title="Больше не предлагать в волне"
+                    >
+                      <Ban size={14} />
+                    </button>
                     <SourceBadge source={t.source} />
                   </div>
-                </button>
+                </div>
               )
             })}
           </div>
@@ -1376,6 +2274,11 @@ export function SettingsView() {
   const {
     settings,
     updateSettings,
+    discordStatus,
+    updateStatus,
+    checkUpdates,
+    downloadUpdate,
+    installUpdate,
     crossfade,
     setCrossfade,
     yandex,
@@ -1386,13 +2289,40 @@ export function SettingsView() {
     spotifyBusy,
     loginSpotify,
     logoutSpotify,
+    soundcloud,
+    soundcloudBusy,
+    loginSoundCloud,
+    loginSoundCloudWithToken,
+    logoutSoundCloud,
+    social,
+    setAuthModalOpen,
+    setUnlockModalOpen,
+    waveSignOut,
+    waveBlacklist,
+    removeFromBlacklist,
+    refreshBlacklist,
+    offlineCacheStats,
+    refreshOfflineCache,
+    clearOfflineCache,
+    setView,
     notify
   } = useStore()
   const [apiKeyInput, setApiKeyInput] = useState(settings.aiDjApiKey ?? '')
+  const [confirmCacheClear, setConfirmCacheClear] = useState(false)
+  const [scTokenOpen, setScTokenOpen] = useState(false)
+  const [scTokenInput, setScTokenInput] = useState('')
+  const [scTokenShow, setScTokenShow] = useState(false)
+  const [scTokenError, setScTokenError] = useState('')
+  const servicesUnlocked = Boolean(social.userId && social.profile?.tgSubscribed === true)
 
   useEffect(() => {
     setApiKeyInput(settings.aiDjApiKey ?? '')
   }, [settings.aiDjApiKey])
+
+  useEffect(() => {
+    void refreshBlacklist()
+    void refreshOfflineCache()
+  }, [])
 
   const saveApiKey = async (): Promise<void> => {
     await updateSettings({ aiDjApiKey: apiKeyInput.trim() })
@@ -1537,6 +2467,116 @@ export function SettingsView() {
       </section>
 
       <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-4 shadow-lg">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 font-bold text-base text-white">
+            <Gamepad2 size={18} className="text-indigo-400" /> Discord Rich Presence
+          </div>
+          <span
+            className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+              discordStatus.connected
+                ? 'bg-[#1DB954]/15 text-[#1ED760] border-[#1DB954]/35'
+                : !discordStatus.enabled
+                  ? 'bg-white/5 text-zinc-400 border-white/10'
+                  : 'bg-white/5 text-zinc-300 border-white/10'
+            }`}
+          >
+            {discordStatus.connected
+              ? 'Подключён к Discord'
+              : !discordStatus.enabled
+                ? 'Выключено'
+                : 'Ожидание запуска Discord'}
+          </span>
+        </div>
+
+        <label className="flex items-center justify-between gap-4 cursor-pointer">
+          <div>
+            <div className="font-semibold text-sm text-white">Показывать текущий трек в статусе Discord</div>
+            <div className="text-xs text-zinc-400 mt-0.5">
+              Отображает название трека, артиста, обложку, оставшееся время (endTimestamp) и кнопку со ссылкой на GitHub. Если Discord не запущен — тихо пропускает подключение без ошибок.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.discordRpcEnabled}
+            onClick={() => void updateSettings({ discordRpcEnabled: !settings.discordRpcEnabled })}
+            className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 active:scale-95 ${
+              settings.discordRpcEnabled ? 'bg-accent' : 'bg-white/20'
+            }`}
+          >
+            <span
+              className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                settings.discordRpcEnabled ? 'translate-x-6' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </label>
+      </section>
+
+      <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-3.5 shadow-lg">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <div className="flex items-center gap-2 font-bold text-base text-white">
+              <CloudDownload size={18} className="text-[#00F5D4]" /> Обновления (GitHub Releases)
+            </div>
+            <div className="text-xs text-zinc-400 mt-0.5">
+              Текущая версия: <span className="text-white font-semibold">v{updateStatus.currentVersion}</span> · Репозиторий{' '}
+              <button
+                onClick={() => void window.api.openExternal('https://github.com/aidiotq/wave-player/releases')}
+                className="text-[#00F5D4] hover:underline"
+              >
+                aidiotq/wave-player
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {updateStatus.state === 'available' && (
+              <button
+                onClick={() => void downloadUpdate()}
+                className="px-4 py-1.5 rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs active:scale-95 transition-all"
+              >
+                Обновить до v{updateStatus.latestVersion}
+              </button>
+            )}
+            {updateStatus.state === 'downloaded' && (
+              <button
+                onClick={() => void installUpdate()}
+                className="px-4 py-1.5 rounded-full bg-[#1ED760] text-black font-bold text-xs active:scale-95 transition-all"
+              >
+                {updateStatus.mode === 'native' ? 'Установить и перезапустить' : 'Открыть файл'}
+              </button>
+            )}
+            <button
+              disabled={updateStatus.state === 'checking' || updateStatus.state === 'downloading'}
+              onClick={() => void checkUpdates()}
+              className="px-4 py-1.5 rounded-full bg-white/10 hover:bg-white/15 disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-1.5 active:scale-95 transition-all"
+            >
+              {updateStatus.state === 'checking' ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              {updateStatus.state === 'checking' ? 'Проверяю…' : 'Проверить обновления'}
+            </button>
+          </div>
+        </div>
+        {updateStatus.state === 'downloading' && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex justify-between text-xs text-zinc-300">
+              <span>Скачиваю v{updateStatus.latestVersion}…</span>
+              <span className="text-[#00F5D4] font-semibold tabular-nums">{updateStatus.progress ?? 0}%</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] transition-all duration-150"
+                style={{ width: `${updateStatus.progress ?? 0}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-4 shadow-lg">
         <div className="flex items-center gap-2 font-bold text-base text-white">
           <ArrowLeftRight size={18} className="text-[#00F5D4]" /> Кросс-синхронизация (Мост)
         </div>
@@ -1544,7 +2584,7 @@ export function SettingsView() {
           <div>
             <div className="font-semibold text-sm text-white">Синхронизировать лайки между сервисами</div>
             <div className="text-xs text-zinc-400 mt-0.5">
-              При постановке или снятии лайка в плеере трек автоматически ищется и синхронизируется в обоих подключённых аккаунтах (Spotify + Яндекс Музыка).
+              При постановке или снятии лайка в плеере трек автоматически ищется и синхронизируется в подключённых аккаунтах (Spotify + Яндекс Музыка + SoundCloud).
             </div>
           </div>
           <button
@@ -1595,13 +2635,149 @@ export function SettingsView() {
         </div>
 
         <div className="border-t border-white/10 pt-4">
-          <div className="flex justify-between text-sm mb-1.5">
-            <span className="font-semibold text-white">Плавный Crossfade между треками</span>
-            <span className="text-[#00F5D4] font-semibold tabular-nums">
-              {crossfade === 0 ? 'Выкл' : `${crossfade} сек`}
-            </span>
+          <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
+            <div>
+              <div className="font-semibold text-sm text-white">Плавный Crossfade между треками (Deck A ↔ Deck B)</div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                Equal-Power сведение в конце трека + быстрый микро-фейд 150 мс при ручном переключении.
+              </div>
+            </div>
+            <div className="flex bg-black/45 border border-white/10 rounded-full p-1 text-xs shrink-0">
+              {[0, 2, 4, 6].map((sec) => (
+                <button
+                  key={sec}
+                  onClick={() => setCrossfade(sec)}
+                  className={`px-3 py-1 rounded-full font-semibold active:scale-95 transition-all ${
+                    crossfade === sec ? 'bg-[#00F5D4] text-black' : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {sec === 0 ? 'Выкл' : `${sec} сек`}
+                </button>
+              ))}
+            </div>
           </div>
           <ContrastSlider value={crossfade} max={12} step={1} onChange={setCrossfade} className="w-full" />
+        </div>
+
+        <div className="border-t border-white/10 pt-4 flex flex-col gap-3">
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="font-semibold text-sm text-white">Автовыравнивание громкости (Auto-Gain + Лимитер)</div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                Плавно выравнивает тихие и громкие треки из разных источников (Spotify, Яндекс, SoundCloud, локальные) к единому уровню через RMS AGC и защищает от перегруза при поднятых басах в эквалайзере.
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoGainEnabled}
+              onClick={() => void updateSettings({ autoGainEnabled: !settings.autoGainEnabled })}
+              className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 active:scale-95 ${
+                settings.autoGainEnabled ? 'bg-accent' : 'bg-white/20'
+              }`}
+            >
+              <span
+                className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                  settings.autoGainEnabled ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </label>
+
+          {settings.autoGainEnabled && (
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <div className="font-semibold text-xs text-zinc-200">Целевой уровень громкости</div>
+                <div className="text-[11px] text-zinc-400">
+                  Итоговый звук всегда строго подчиняется эквалайзеру и главному ползунку громкости.
+                </div>
+              </div>
+              <div className="flex bg-black/45 border border-white/10 rounded-full p-1 text-xs">
+                {(
+                  [
+                    ['quiet', 'Тихий'],
+                    ['standard', 'Стандарт'],
+                    ['loud', 'Громкий']
+                  ] as [AutoGainLevel, string][]
+                ).map(([lvl, label]) => (
+                  <button
+                    key={lvl}
+                    onClick={() => void updateSettings({ autoGainLevel: lvl })}
+                    className={`px-3.5 py-1 rounded-full font-semibold active:scale-95 transition-all ${
+                      settings.autoGainLevel === lvl ? 'bg-[#00F5D4] text-black' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-white/10 pt-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <div className="font-semibold text-sm text-white flex items-center gap-2">
+                <HardDrive size={15} className="text-[#00F5D4]" /> Управление офлайн-кэшем (offline_cache)
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                Скачанные треки хранятся локально и воспроизводятся мгновенно без запросов в сеть.
+              </div>
+            </div>
+            <div className="px-3.5 py-1.5 rounded-xl bg-black/45 border border-[#00F5D4]/25 text-right shrink-0">
+              <div className="text-base font-extrabold text-[#00F5D4] tabular-nums leading-tight">
+                {formatBytesMb(offlineCacheStats.totalBytes)}
+              </div>
+              <div className="text-[10.5px] text-zinc-400 tabular-nums">
+                {offlineCacheStats.trackCount} треков на диске
+              </div>
+            </div>
+          </div>
+
+          {offlineCacheStats.cachePath && (
+            <div className="text-[11px] text-zinc-400 font-mono bg-black/35 border border-white/5 rounded-xl px-3 py-2 truncate">
+              {offlineCacheStats.cachePath}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setView('downloads')}
+              className="px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-white flex items-center gap-1.5 active:scale-95 transition-all"
+            >
+              <Download size={13} className="text-[#00F5D4]" /> Открыть «Скачанное»
+            </button>
+            <button
+              type="button"
+              onClick={() => void window.api.openOfflineCacheFolder()}
+              className="px-3.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-zinc-300 hover:text-white flex items-center gap-1.5 active:scale-95 transition-all"
+            >
+              <FolderOpen size={13} /> Открыть папку
+            </button>
+            <button
+              type="button"
+              disabled={offlineCacheStats.trackCount === 0 && offlineCacheStats.totalBytes === 0}
+              onClick={() => {
+                if (!confirmCacheClear) {
+                  setConfirmCacheClear(true)
+                  setTimeout(() => setConfirmCacheClear(false), 4500)
+                  return
+                }
+                setConfirmCacheClear(false)
+                void clearOfflineCache()
+              }}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 active:scale-95 transition-all border ${
+                confirmCacheClear
+                  ? 'bg-rose-500 text-white border-rose-400 shadow-[0_0_16px_rgba(244,63,94,0.45)]'
+                  : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/30'
+              }`}
+            >
+              <Trash2 size={13} />
+              {confirmCacheClear ? 'Подтвердить очистку кэша' : 'Очистить офлайн-кэш'}
+            </button>
+          </div>
         </div>
 
         <label className="flex items-center justify-between gap-4 border-t border-white/10 pt-4 cursor-pointer">
@@ -1630,30 +2806,86 @@ export function SettingsView() {
       </section>
 
       <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-3 shadow-lg">
-        <div className="font-bold text-base text-white">Подключённые аккаунты</div>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="font-bold text-base text-white">Подключённые аккаунты</div>
+          {servicesUnlocked ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-accent/15 text-accent border border-accent/30 text-[11px] font-semibold">
+              <ShieldCheck size={12} /> Доступ открыт · @aidiotq подтверждён
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setUnlockModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-400/15 hover:bg-amber-400/25 text-amber-200 border border-amber-400/35 text-[11px] font-bold active:scale-95 transition-all"
+            >
+              <Lock size={11} /> Подтвердите @aidiotq для подключения сервисов
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-black/35 border border-[#00F5D4]/20">
+          <div>
+            <div className="font-semibold text-sm text-[#00F5D4]">Wave Player Cloud (Supabase)</div>
+            <div className="text-xs text-zinc-400">
+              {social.profile
+                ? `Вы вошли как @${social.profile.username}${social.email ? ` (${social.email})` : ''} · ${
+                    social.profile.tgSubscribed
+                      ? 'Подписка на @aidiotq подтверждена'
+                      : 'Требуется подтверждение подписки на @aidiotq'
+                  }`
+                : 'Обязателен для разблокировки Spotify / Яндекс / SoundCloud, облачной привязки, закладок, друзей и Jam'}
+            </div>
+          </div>
+          {social.profile ? (
+            <button
+              onClick={() => void waveSignOut()}
+              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
+            >
+              Выйти
+            </button>
+          ) : (
+            <button
+              onClick={() => setAuthModalOpen(true)}
+              className="px-4 py-1.5 rounded-full text-xs font-bold bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black active:scale-95 transition-all shrink-0"
+            >
+              Войти
+            </button>
+          )}
+        </div>
+
         <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-black/35 border border-white/10">
           <div>
             <div className="font-semibold text-sm text-[#FFCC00]">Яндекс Музыка (Яндекс ID)</div>
             <div className="text-xs text-zinc-400">
               {yandex.connected
                 ? `Подключён: ${yandex.profile?.name ?? yandex.profile?.login}`
-                : 'Не подключён — войдите для прямого стриминга 320 кбит/с, «Моей волны» и офлайн-плейлистов'}
+                : servicesUnlocked
+                  ? 'Не подключён — войдите для прямого стриминга 320 кбит/с, «Моей волны» и офлайн-плейлистов'
+                  : 'Заблокировано — войдите в Wave аккаунт и подтвердите подписку на @aidiotq'}
             </div>
           </div>
           {yandex.connected ? (
             <button
               onClick={() => void logoutYandex()}
-              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all"
+              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
             >
               Выйти
             </button>
-          ) : (
+          ) : servicesUnlocked ? (
             <button
               disabled={yandexBusy}
               onClick={() => void loginYandex()}
-              className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FFCC00] text-black active:scale-95 transition-all"
+              className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FFCC00] text-black active:scale-95 transition-all shrink-0"
             >
-              Войти
+              Подключить
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setUnlockModalOpen(true)}
+              className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-white/10 hover:bg-[#00F5D4]/20 text-zinc-200 hover:text-[#00F5D4] border border-white/15 hover:border-[#00F5D4]/40 flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+            >
+              <Lock size={12} /> Разблокировать доступ
             </button>
           )}
         </div>
@@ -1664,26 +2896,264 @@ export function SettingsView() {
             <div className="text-xs text-zinc-400">
               {spotify.connected
                 ? `Подключён: ${spotify.profile?.name ?? 'Spotify'}${spotify.profile?.email ? ` (${spotify.profile.email})` : ''}`
-                : 'Не подключён — войдите для синхронизации лайков, переноса плейлистов и Супер-волны'}
+                : servicesUnlocked
+                  ? 'Не подключён — войдите для синхронизации лайков, переноса плейлистов и Супер-волны'
+                  : 'Заблокировано — войдите в Wave аккаунт и подтвердите подписку на @aidiotq'}
             </div>
           </div>
           {spotify.connected ? (
             <button
               onClick={() => void logoutSpotify()}
-              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all"
+              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
             >
               Выйти
             </button>
-          ) : (
+          ) : servicesUnlocked ? (
             <button
               disabled={spotifyBusy}
               onClick={() => void loginSpotify()}
-              className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#1DB954] text-black active:scale-95 transition-all"
+              className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#1DB954] text-black active:scale-95 transition-all shrink-0"
             >
-              Войти
+              Подключить
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setUnlockModalOpen(true)}
+              className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-white/10 hover:bg-[#00F5D4]/20 text-zinc-200 hover:text-[#00F5D4] border border-white/15 hover:border-[#00F5D4]/40 flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+            >
+              <Lock size={12} /> Разблокировать доступ
             </button>
           )}
         </div>
+
+        <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-black/35 border border-white/10">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="font-semibold text-sm text-[#FF7733]">SoundCloud (API v2 OAuth)</div>
+              <div className="text-xs text-zinc-400">
+                {soundcloud.connected
+                  ? `Подключён: ${soundcloud.profile?.name ?? soundcloud.profile?.username}`
+                  : servicesUnlocked
+                    ? 'Не подключён — войдите для Likes, плейлистов, прямого стриминга HLS/progressive и «Моей волны»'
+                    : 'Заблокировано — войдите в Wave аккаунт и подтвердите подписку на @aidiotq'}
+              </div>
+            </div>
+            {soundcloud.connected ? (
+              <button
+                onClick={() => void logoutSoundCloud()}
+                className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
+              >
+                Выйти
+              </button>
+            ) : servicesUnlocked ? (
+              <button
+                disabled={soundcloudBusy}
+                onClick={() => void loginSoundCloud()}
+                className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-50 text-white active:scale-95 transition-all shrink-0"
+              >
+                {soundcloudBusy ? 'Вход…' : 'Войти в SoundCloud'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setUnlockModalOpen(true)}
+                className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-white/10 hover:bg-[#00F5D4]/20 text-zinc-200 hover:text-[#00F5D4] border border-white/15 hover:border-[#00F5D4]/40 flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+              >
+                <Lock size={12} /> Разблокировать доступ
+              </button>
+            )}
+          </div>
+          {!soundcloud.connected && servicesUnlocked && (
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/5 flex-wrap">
+              <span className="text-[11px] text-zinc-500">
+                Если антибот SoundCloud блокирует встроенное окно входа:
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setScTokenError('')
+                  setScTokenOpen(true)
+                }}
+                className="text-xs font-semibold text-[#FF7733] hover:text-[#FF9955] hover:underline flex items-center gap-1.5 transition-colors"
+              >
+                <KeyRound size={12} /> Не пускает? Войти через токен из браузера
+              </button>
+            </div>
+          )}
+        </div>
+
+        {scTokenOpen &&
+          createPortal(
+            <div
+              onClick={() => !soundcloudBusy && setScTokenOpen(false)}
+              className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-lg rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-[#FF5500]/35 p-5 shadow-2xl flex flex-col gap-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-9 h-9 rounded-xl bg-[#FF5500]/20 text-[#FF7733] border border-[#FF5500]/35 flex items-center justify-center shrink-0">
+                      <KeyRound size={18} />
+                    </span>
+                    <div>
+                      <h3 className="text-base font-bold text-white">Вход в SoundCloud через токен из браузера</h3>
+                      <div className="text-[11px] text-zinc-400">
+                        Запасной способ, если антибот SoundCloud блокирует окно входа
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setScTokenOpen(false)}
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                    title="Закрыть"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <ol className="text-xs text-zinc-300 space-y-2 bg-black/40 border border-white/10 rounded-xl p-3.5 list-decimal list-inside leading-relaxed">
+                  <li>
+                    Откройте{' '}
+                    <button
+                      type="button"
+                      onClick={() => void window.api.openExternal('https://soundcloud.com')}
+                      className="text-[#FF7733] hover:underline font-semibold inline-flex items-center gap-1"
+                    >
+                      soundcloud.com <ExternalLink size={11} />
+                    </button>{' '}
+                    в обычном браузере (Chrome / Edge / Firefox) и войдите в свой аккаунт.
+                  </li>
+                  <li>
+                    Нажмите <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-white font-mono text-[10.5px]">F12</kbd> → вкладка{' '}
+                    <span className="text-white font-semibold">Application</span> (Приложение) →{' '}
+                    <span className="text-white font-semibold">Cookies</span> →{' '}
+                    <code className="text-[#00F5D4]">https://soundcloud.com</code>.
+                  </li>
+                  <li>
+                    Найдите куку <code className="text-[#FF7733] font-bold">oauth_token</code> и скопируйте её значение (Value).
+                  </li>
+                  <li>
+                    Вставьте токен ниже — Wave Player проверит его через API SoundCloud, автоматически подтянет{' '}
+                    <code className="text-zinc-200">client_id</code> и сохранит привязку локально и в Wave Cloud.
+                  </li>
+                </ol>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    if (!scTokenInput.trim() || soundcloudBusy) return
+                    setScTokenError('')
+                    void loginSoundCloudWithToken(scTokenInput)
+                      .then(() => {
+                        setScTokenInput('')
+                        setScTokenOpen(false)
+                      })
+                      .catch((err) => {
+                        setScTokenError(err instanceof Error ? err.message : 'Не удалось проверить токен')
+                      })
+                  }}
+                  className="flex flex-col gap-3"
+                >
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
+                      Значение куки <code className="text-[#FF7733]">oauth_token</code>
+                    </label>
+                    <div className="relative">
+                      <input
+                        autoFocus
+                        type={scTokenShow ? 'text' : 'password'}
+                        value={scTokenInput}
+                        onChange={(e) => setScTokenInput(e.target.value)}
+                        placeholder="Например: 2-298421-123456789-AbCdEfGhIjKlMn"
+                        className="w-full bg-black/50 border border-white/15 focus:border-[#FF5500]/70 rounded-xl pl-3.5 pr-10 py-2.5 text-xs font-mono text-white placeholder:text-zinc-500 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setScTokenShow((v) => !v)}
+                        className="absolute right-2.5 top-2 p-1 text-zinc-400 hover:text-white"
+                        title={scTokenShow ? 'Скрыть токен' : 'Показать токен'}
+                      >
+                        {scTokenShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {scTokenError && (
+                    <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+                      {scTokenError}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={soundcloudBusy}
+                      onClick={() => setScTokenOpen(false)}
+                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-200 active:scale-95 transition-all"
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={soundcloudBusy || !scTokenInput.trim()}
+                      className="px-5 py-2 rounded-xl bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-45 text-white font-bold text-xs flex items-center gap-1.5 active:scale-95 transition-all shadow-md"
+                    >
+                      {soundcloudBusy ? <Loader2 size={14} className="animate-spin" /> : <LogIn size={14} />}
+                      {soundcloudBusy ? 'Проверяю токен…' : 'Подключить SoundCloud'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>,
+            document.body
+          )}
+      </section>
+
+      <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-3 shadow-lg">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-bold text-base text-white">
+            <Ban size={18} className="text-rose-400" /> Чёрный список волны ({waveBlacklist.length})
+          </div>
+          <span className="text-xs text-zinc-400">Эти треки и артисты полностью исключены из «Моей волны»</span>
+        </div>
+
+        {waveBlacklist.length === 0 ? (
+          <div className="rounded-xl bg-black/30 border border-white/5 p-4 text-xs text-zinc-400">
+            Чёрный список пуст. Нажмите иконку <Ban size={12} className="inline text-rose-400 mx-0.5" /> рядом с лайком на любом треке, чтобы скрыть его или всего артиста.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5 max-h-72 overflow-y-auto pr-1">
+            {waveBlacklist.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-3 rounded-xl bg-black/35 border border-white/10 px-3.5 py-2.5"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0 ${
+                      item.entityType === 'artist'
+                        ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                        : 'bg-white/10 text-zinc-300 border-white/15'
+                    }`}
+                  >
+                    {item.entityType === 'artist' ? 'Артист' : 'Трек'}
+                  </span>
+                  <span className="text-xs font-semibold text-white truncate">{item.displayName}</span>
+                </div>
+                <button
+                  onClick={() => void removeFromBlacklist(item.id)}
+                  className="px-3 py-1 rounded-full bg-white/10 hover:bg-accent hover:text-black text-[11px] font-bold active:scale-95 transition-all shrink-0"
+                >
+                  Разблокировать
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   )

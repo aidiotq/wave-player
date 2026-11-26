@@ -1,6 +1,15 @@
 import { BrowserWindow, session } from 'electron'
 import type { ImportProgress } from '../shared/types'
+import { isSafeHttpUrl } from './security'
 import { getYandexToken } from './yandexAuth'
+
+const YM_ALLOWED_HOSTS = [
+  'music.yandex.ru',
+  'music.yandex.by',
+  'music.yandex.kz',
+  'music.yandex.uz',
+  'music.yandex.com'
+] as const
 
 export interface YandexRawItem {
   artist: string
@@ -274,10 +283,13 @@ async function resolveViaBrowserWindow(
       webPreferences: {
         partition: 'persist:ym-import',
         nodeIntegration: false,
-        contextIsolation: true
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true
       }
     })
     win.setMenuBarVisibility(false)
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
     let settled = false
     let pollTimer: ReturnType<typeof setInterval> | undefined
@@ -447,6 +459,10 @@ async function resolveViaBrowserWindow(
       )
     }, 120000)
 
+    if (!isSafeHttpUrl(target.pageUrl, { allowedHosts: YM_ALLOWED_HOSTS, httpsOnly: true })) {
+      finish(() => reject(new Error('Небезопасная ссылка Яндекс Музыки.')))
+      return
+    }
     void win.loadURL(target.pageUrl, { userAgent: UA })
   })
 }

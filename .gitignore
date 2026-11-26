@@ -6,6 +6,10 @@ dist/
 out/
 release/
 .cache/
+cache/
+offline_cache/
+covers/
+*.mp4
 
 # Environment & Secrets
 .env
@@ -15,10 +19,15 @@ release/
 *.key
 spotify-auth.bin
 yandex-auth.bin
+soundcloud-auth.bin
 ai-dj-key.bin
+supabase/.temp/
+supabase/.branches/
 
 # Local SQLite databases
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
 *.db
 *.db-wal

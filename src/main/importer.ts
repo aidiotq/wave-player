@@ -4,7 +4,9 @@ import type { ImportProgress, ImportResult, Track } from '../shared/types'
 import { hydrateTracks, saveLocalPlaylist } from './db'
 import * as dz from './deezer'
 import * as yt from './ytdlp'
+import { isSafeHttpUrl } from './security'
 import { isYandexInput, parseYandexPlaylist } from './yandex'
+import { importSoundCloudUrl, isSoundCloudUrl } from './soundcloudAuth'
 import {
   fetchSpotifyLikedTracks,
   fetchSpotifyPlaylistTracks,
@@ -303,7 +305,10 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
 }
 
 async function parseYtDlpPlaylist(url: string): Promise<{ title: string; items: RawItem[] }> {
-  const out = await yt.runYtDlp(['--flat-playlist', '-J', '--no-warnings', url])
+  if (!isSafeHttpUrl(url)) {
+    throw new Error('Разрешены только ссылки с протоколами http:// или https://')
+  }
+  const out = await yt.runYtDlp(['--flat-playlist', '-J', '--no-warnings', '--', url])
   const json = JSON.parse(out)
   const title = String(json.title || 'Импортированный плейлист')
   const entries = Array.isArray(json.entries) ? json.entries : [json]
@@ -488,10 +493,33 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
     return { playlist, total: hydrated.length, matched: hydrated.length, tracks: hydrated }
   }
 
+  // Direct SoundCloud URL (discover/sets system playlists, user playlists, albums, likes, short links, tracks)
+  if (isSoundCloudUrl(extractedUrl)) {
+    try {
+      const sc = await importSoundCloudUrl(extractedUrl, onProgress)
+      if (sc.tracks.length) {
+        const playlist = saveLocalPlaylist(sc.title, sc.tracks, sc.normalizedUrl)
+        onProgress({ stage: 'done', done: sc.tracks.length, total: sc.tracks.length, found: sc.tracks.length, title: sc.title })
+        return { playlist, total: sc.tracks.length, matched: sc.tracks.length, tracks: sc.tracks }
+      }
+    } catch (scErr) {
+      // Last-resort fallback to yt-dlp for edge cases
+      try {
+        const fallbackParsed = await parseYtDlpPlaylist(extractedUrl)
+        if (fallbackParsed.items.length) {
+          return matchAndSave(fallbackParsed.title, fallbackParsed.items, extractedUrl, onProgress)
+        }
+      } catch {
+        /* rethrow clearer SoundCloud error */
+      }
+      throw scErr
+    }
+  }
+
   let parsed: { title: string; items: RawItem[] }
   if (/open\.spotify\.com/i.test(extractedUrl)) {
     parsed = await parseSpotify(extractedUrl)
-  } else if (/soundcloud\.com|youtube\.com|youtu\.be/i.test(extractedUrl)) {
+  } else if (/youtube\.com|youtu\.be/i.test(extractedUrl)) {
     parsed = await parseYtDlpPlaylist(extractedUrl)
   } else {
     try {

@@ -12,6 +12,12 @@
     color: #ffffff;
     font-family: 'Plus Jakarta Sans', Inter, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
   }
+
+  html.mini-mode,
+  html.mini-mode body,
+  html.mini-mode #root {
+    background: transparent !important;
+  }
 }
 
 /* Thin rounded semi-transparent scrollbars (6px) */
@@ -60,6 +66,11 @@ input[type='range'].wave-slider:active::-webkit-slider-thumb,
 input[type='range'].wave-slider:focus-visible::-webkit-slider-thumb {
   opacity: 1;
   transform: scale(1);
+}
+input[type='range'].mini-slider::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -2px;
 }
 
 /* Vertical EQ sliders with bright contrast */
@@ -167,4 +178,27 @@ input[type='range'].eq-slider::-webkit-slider-thumb {
 }
 .ai-dj-pulse {
   animation: dj-neon-pulse 2s ease-in-out infinite;
+}
+
+/* Floating Jam 2.0 emoji reactions rising smoothly over album cover */
+@keyframes float-reaction {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.55);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, -14px) scale(1.22);
+  }
+  70% {
+    opacity: 0.92;
+    transform: translate(-50%, -48px) scale(1.05);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -76px) scale(0.85);
+  }
+}
+.jam-reaction-float {
+  animation: float-reaction 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }

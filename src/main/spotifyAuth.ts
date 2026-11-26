@@ -1,9 +1,10 @@
-import { app, safeStorage, shell } from 'electron'
+import { app, safeStorage } from 'electron'
 import { createHash, randomBytes } from 'crypto'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import http from 'http'
 import { join } from 'path'
 import type {
+  CloudIntegrationRecord,
   SpotifyPlaylistItem,
   SpotifyProfile,
   SpotifyStatus,
@@ -12,6 +13,7 @@ import type {
   TransferResult
 } from '../shared/types'
 import { addPreferenceWeight, db, hydrateTracks, splitArtistNames, upsertTracks } from './db'
+import { escapeHtml, openSafeExternalUrl } from './security'
 
 export const SPOTIFY_CLIENT_ID =
   (import.meta.env.MAIN_VITE_SPOTIFY_CLIENT_ID as string | undefined) ||
@@ -244,8 +246,45 @@ export function logoutSpotify(): void {
   saveTokens(null)
 }
 
+export function getStoredSpotifyCredentials(): CloudIntegrationRecord | null {
+  if (!tokens) return null
+  return {
+    provider: 'spotify',
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken || null,
+    providerUserId: tokens.profile?.id ?? null,
+    providerUsername: tokens.profile?.name ?? null,
+    expiresAt: tokens.expiresAt
+  }
+}
+
+export async function restoreSpotifyCredentials(rec: CloudIntegrationRecord): Promise<SpotifyStatus> {
+  const accessToken = rec.accessToken?.trim()
+  const refreshToken = (rec.refreshToken || '').trim()
+  if (!accessToken && !refreshToken) return getSpotifyStatus()
+  const expiresAt = Number(rec.expiresAt || 0) || Date.now() + 30 * 60 * 1000
+  saveTokens({
+    accessToken: accessToken || '',
+    refreshToken,
+    expiresAt,
+    scope: SPOTIFY_SCOPES,
+    profile: rec.providerUsername
+      ? { id: rec.providerUserId || '', name: rec.providerUsername }
+      : undefined
+  })
+  if (refreshToken && Date.now() >= expiresAt - REFRESH_BUFFER_MS) {
+    await refreshAccessToken()
+  } else if (tokens?.accessToken) {
+    scheduleRefresh()
+    const profile = await fetchProfile(tokens.accessToken)
+    if (profile && tokens) saveTokens({ ...tokens, profile })
+  }
+  return getSpotifyStatus()
+}
+
 function callbackHtml(ok: boolean, message: string): string {
   const accent = ok ? '#1ed760' : '#f43f5e'
+  const safeMessage = escapeHtml(message)
   return `<!doctype html>
 <html lang="ru">
 <head>
@@ -263,7 +302,7 @@ function callbackHtml(ok: boolean, message: string): string {
   <div class="card">
     <div class="dot">${ok ? '✓' : '!'}</div>
     <h1>${ok ? 'Spotify подключён' : 'Ошибка авторизации'}</h1>
-    <p>${message}</p>
+    <p>${safeMessage}</p>
   </div>
 </body>
 </html>`
@@ -311,20 +350,26 @@ export async function loginSpotify(): Promise<SpotifyStatus> {
       const gotState = reqUrl.searchParams.get('state')
       const gotCode = reqUrl.searchParams.get('code')
 
+      const htmlHeaders = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        'X-Content-Type-Options': 'nosniff'
+      }
+
       if (err) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.writeHead(400, htmlHeaders)
         res.end(callbackHtml(false, `Spotify отклонил запрос (${err}). Закройте вкладку и попробуйте снова.`))
         done(() => reject(new Error(`Авторизация Spotify отменена: ${err}`)))
         return
       }
       if (!gotCode || gotState !== state) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.writeHead(400, htmlHeaders)
         res.end(callbackHtml(false, 'Неверный state или отсутствует code. Попробуйте войти ещё раз.'))
         done(() => reject(new Error('Некорректный ответ OAuth callback (state/code)')))
         return
       }
 
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.writeHead(200, htmlHeaders)
       res.end(callbackHtml(true, 'Авторизация успешно завершена. Можете закрыть эту вкладку и вернуться в Wave Player.'))
       done(() => resolve(gotCode))
     })
@@ -343,7 +388,7 @@ export async function loginSpotify(): Promise<SpotifyStatus> {
       timeout = setTimeout(() => {
         done(() => reject(new Error('Время ожидания входа в Spotify истекло (3 мин).')))
       }, 180_000)
-      void shell.openExternal(authUrl.toString())
+      void openSafeExternalUrl(authUrl.toString(), { allowedHosts: ['accounts.spotify.com'], httpsOnly: true })
     })
   })
 

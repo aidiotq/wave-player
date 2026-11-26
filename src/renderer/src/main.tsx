@@ -1,10 +1,27 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
-import App from './App'
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-)
+const isMini = new URLSearchParams(window.location.search).get('mini') === '1'
+const rootEl = document.getElementById('root')!
+
+if (isMini) {
+  document.documentElement.classList.add('mini-mode')
+  document.body.classList.remove('bg-[#09090b]')
+  document.body.classList.add('bg-transparent')
+  void import('./MiniWidget').then(({ default: MiniWidget }) => {
+    createRoot(rootEl).render(
+      <React.StrictMode>
+        <MiniWidget />
+      </React.StrictMode>
+    )
+  })
+} else {
+  void import('./App').then(({ default: App }) => {
+    createRoot(rootEl).render(
+      <React.StrictMode>
+        <App />
+      </React.StrictMode>
+    )
+  })
+}

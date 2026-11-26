@@ -4,6 +4,7 @@ import { existsSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import type { Track } from '../shared/types'
 import { db, getTrack } from './db'
+import { isPathInsideDir, sanitizeFileBase } from './security'
 
 export function binPath(): string {
   return app.isPackaged
@@ -12,7 +13,7 @@ export function binPath(): string {
 }
 
 export function cacheDir(): string {
-  const d = join(app.getPath('userData'), 'cache')
+  const d = join(app.getPath('userData'), 'offline_cache')
   if (!existsSync(d)) mkdirSync(d, { recursive: true })
   return d
 }
@@ -33,7 +34,9 @@ const run = runYtDlp
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export async function searchYoutube(q: string): Promise<Track[]> {
   try {
-    const out = await run(['--flat-playlist', '-J', '--no-warnings', `ytsearch12:${q}`])
+    const cleanQ = String(q || '').replace(/[\r\n\0]+/g, ' ').trim()
+    if (!cleanQ) return []
+    const out = await run(['--flat-playlist', '-J', '--no-warnings', '--', `ytsearch12:${cleanQ}`])
     const json = JSON.parse(out)
     return (json.entries ?? [])
       .filter((e: any) => e && e.id)
@@ -55,10 +58,15 @@ export async function searchYoutube(q: string): Promise<Track[]> {
   }
 }
 
+const YT_ID_RE = /^[a-zA-Z0-9_-]{6,20}$/
+
 function target(t: Track): string {
-  return t.source === 'youtube'
-    ? `https://www.youtube.com/watch?v=${t.ref}`
-    : `ytsearch1:${t.artist} - ${t.title}`
+  if (t.source === 'youtube' && YT_ID_RE.test(String(t.ref || '').trim())) {
+    return `https://www.youtube.com/watch?v=${String(t.ref).trim()}`
+  }
+  const cleanArtist = String(t.artist || '').replace(/[\r\n\0]+/g, ' ').trim()
+  const cleanTitle = String(t.title || '').replace(/[\r\n\0]+/g, ' ').trim()
+  return `ytsearch1:${cleanArtist} - ${cleanTitle}`
 }
 
 const urlCache = new Map<string, { url: string; exp: number }>()
@@ -76,6 +84,7 @@ export async function resolveStreamUrl(t: Track): Promise<string> {
     '-g',
     '--no-playlist',
     '--no-warnings',
+    '--',
     target(t)
   ])
   const url = out.split(/\r?\n/).find((l) => l.startsWith('http'))
@@ -84,9 +93,12 @@ export async function resolveStreamUrl(t: Track): Promise<string> {
   return url
 }
 
-export async function downloadToCache(t: Track): Promise<boolean> {
-  if (t.source === 'local') return true
-  const safe = t.id.replace(/[^\w-]/g, '_')
+export async function downloadToDirectory(t: Track, dir: string, safeBase?: string): Promise<string | null> {
+  if (t.source === 'local') return t.ref
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const safe = sanitizeFileBase(safeBase || t.id, 'track')
+  const outTemplate = join(dir, `${safe}.%(ext)s`)
+  if (!isPathInsideDir(outTemplate, dir)) return null
   const out = await run([
     '-f',
     'bestaudio[ext=m4a]/bestaudio',
@@ -94,9 +106,10 @@ export async function downloadToCache(t: Track): Promise<boolean> {
     '--no-simulate',
     '--no-warnings',
     '-o',
-    join(cacheDir(), `${safe}.%(ext)s`),
+    outTemplate,
     '--print',
     'after_move:filepath',
+    '--',
     target(t)
   ])
   const file = out
@@ -104,7 +117,14 @@ export async function downloadToCache(t: Track): Promise<boolean> {
     .map((l) => l.trim())
     .filter(Boolean)
     .pop()
-  if (!file || !existsSync(file)) return false
+  if (!file || !isPathInsideDir(file, dir) || !existsSync(file)) return null
+  return file
+}
+
+export async function downloadToCache(t: Track): Promise<boolean> {
+  if (t.source === 'local') return true
+  const file = await downloadToDirectory(t, cacheDir())
+  if (!file) return false
   db().prepare('UPDATE tracks SET cached_path=? WHERE id=?').run(file, t.id)
   return !!getTrack(t.id)
 }

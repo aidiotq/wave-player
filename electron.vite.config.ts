@@ -6,7 +6,17 @@ import autoprefixer from 'autoprefixer'
 
 export default defineConfig({
   main: { plugins: [externalizeDepsPlugin()] },
-  preload: { plugins: [externalizeDepsPlugin()] },
+  preload: {
+    plugins: [externalizeDepsPlugin()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/preload/index.ts'),
+          scStealth: resolve('src/preload/scStealth.ts')
+        }
+      }
+    }
+  },
   renderer: {
     plugins: [react()],
     css: {

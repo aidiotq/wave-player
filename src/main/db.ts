@@ -2,7 +2,16 @@ import Database from 'better-sqlite3'
 import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import type { AppSettings, LocalPlaylist, Track } from '../shared/types'
+import type {
+  AppSettings,
+  BlacklistEntityType,
+  CloudBookmarkInput,
+  LocalPlaylist,
+  Track,
+  TrackBookmark,
+  UserTasteSummary,
+  WaveBlacklistEntry
+} from '../shared/types'
 
 let _db: Database.Database | null = null
 
@@ -39,8 +48,19 @@ CREATE TABLE IF NOT EXISTS user_preferences(
   kind TEXT NOT NULL,
   key TEXT NOT NULL,
   weight REAL DEFAULT 0,
+  last_updated INTEGER DEFAULT 0,
+  genre TEXT DEFAULT '',
   PRIMARY KEY(kind, key)
 );
+CREATE TABLE IF NOT EXISTS wave_blacklist(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_type TEXT NOT NULL CHECK(entity_type IN ('track', 'artist')),
+  entity_key TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE(entity_type, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_wave_blacklist_type ON wave_blacklist(entity_type, entity_key);
 CREATE TABLE IF NOT EXISTS playlists(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,
@@ -58,6 +78,30 @@ CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS track_bookmarks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_key TEXT NOT NULL,
+  timestamp_sec REAL NOT NULL,
+  label TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_track_bookmarks_key ON track_bookmarks(track_key, timestamp_sec);
+CREATE TABLE IF NOT EXISTS offline_tracks(
+  track_key TEXT PRIMARY KEY,
+  track_id TEXT DEFAULT '',
+  file_path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  artist TEXT DEFAULT '',
+  album TEXT DEFAULT '',
+  duration REAL DEFAULT 0,
+  source TEXT DEFAULT '',
+  ref TEXT DEFAULT '',
+  cover_path TEXT DEFAULT '',
+  size_bytes INTEGER DEFAULT 0,
+  downloaded_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_offline_tracks_downloaded ON offline_tracks(downloaded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_offline_tracks_id ON offline_tracks(track_id);
 `
 
 export function db(): Database.Database {
@@ -68,6 +112,13 @@ export function db(): Database.Database {
     const cols = _db.prepare("PRAGMA table_info('tracks')").all() as { name: string }[]
     if (!cols.some((c) => c.name === 'bpm')) {
       _db.exec('ALTER TABLE tracks ADD COLUMN bpm REAL DEFAULT 0')
+    }
+    const prefCols = _db.prepare("PRAGMA table_info('user_preferences')").all() as { name: string }[]
+    if (!prefCols.some((c) => c.name === 'last_updated')) {
+      _db.exec('ALTER TABLE user_preferences ADD COLUMN last_updated INTEGER DEFAULT 0')
+    }
+    if (!prefCols.some((c) => c.name === 'genre')) {
+      _db.exec("ALTER TABLE user_preferences ADD COLUMN genre TEXT DEFAULT ''")
     }
   }
   return _db
@@ -94,15 +145,150 @@ export function toTrack(r: any): Track {
   }
 }
 
-export function addPreferenceWeight(kind: string, key: string, delta: number): void {
+export function addPreferenceWeight(kind: string, key: string, delta: number, genre = ''): void {
   const clean = key.trim()
   if (!clean) return
+  const now = Date.now()
+  const cleanGenre = (genre || '').trim()
   db()
     .prepare(
-      `INSERT INTO user_preferences(kind,key,weight) VALUES(?,?,MAX(-20,MIN(100,?)))
-       ON CONFLICT(kind,key) DO UPDATE SET weight=MAX(-20,MIN(100,weight+?))`
+      `INSERT INTO user_preferences(kind,key,weight,last_updated,genre) VALUES(?,?,MAX(-60,MIN(120,?)),?,?)
+       ON CONFLICT(kind,key) DO UPDATE SET
+         weight=MAX(-60,MIN(120,weight+?)),
+         last_updated=excluded.last_updated,
+         genre=CASE WHEN excluded.genre!='' THEN excluded.genre ELSE genre END`
     )
-    .run(kind, clean, delta, delta)
+    .run(kind, clean, delta, now, cleanGenre, delta)
+}
+
+export function normalizeBlacklistKey(entityType: BlacklistEntityType, raw: string): string {
+  const clean = raw.trim()
+  return entityType === 'artist' ? clean.toLowerCase() : clean
+}
+
+export function listWaveBlacklist(): WaveBlacklistEntry[] {
+  return (
+    db()
+      .prepare('SELECT id, entity_type, entity_key, display_name, created_at FROM wave_blacklist ORDER BY created_at DESC, id DESC')
+      .all() as {
+      id: number
+      entity_type: BlacklistEntityType
+      entity_key: string
+      display_name: string
+      created_at: number
+    }[]
+  ).map((r) => ({
+    id: r.id,
+    entityType: r.entity_type,
+    entityKey: r.entity_key,
+    displayName: r.display_name || r.entity_key,
+    createdAt: r.created_at
+  }))
+}
+
+export function addWaveBlacklist(
+  entityType: BlacklistEntityType,
+  entityKey: string,
+  displayName: string
+): WaveBlacklistEntry {
+  const key = normalizeBlacklistKey(entityType, entityKey)
+  const label = (displayName || entityKey).trim()
+  const now = Date.now()
+  db()
+    .prepare(
+      `INSERT INTO wave_blacklist(entity_type, entity_key, display_name, created_at)
+       VALUES(?,?,?,?)
+       ON CONFLICT(entity_type, entity_key) DO UPDATE SET display_name=excluded.display_name, created_at=excluded.created_at`
+    )
+    .run(entityType, key, label, now)
+  const row = db()
+    .prepare('SELECT id, entity_type, entity_key, display_name, created_at FROM wave_blacklist WHERE entity_type=? AND entity_key=?')
+    .get(entityType, key) as {
+    id: number
+    entity_type: BlacklistEntityType
+    entity_key: string
+    display_name: string
+    created_at: number
+  }
+  return {
+    id: row.id,
+    entityType: row.entity_type,
+    entityKey: row.entity_key,
+    displayName: row.display_name,
+    createdAt: row.created_at
+  }
+}
+
+export function removeWaveBlacklist(id: number): void {
+  db().prepare('DELETE FROM wave_blacklist WHERE id=?').run(id)
+}
+
+export function getWaveBlacklistSets(): { tracks: Set<string>; artists: Set<string> } {
+  const rows = db().prepare('SELECT entity_type, entity_key FROM wave_blacklist').all() as {
+    entity_type: BlacklistEntityType
+    entity_key: string
+  }[]
+  const tracks = new Set<string>()
+  const artists = new Set<string>()
+  for (const r of rows) {
+    if (r.entity_type === 'track') tracks.add(r.entity_key.toLowerCase())
+    else if (r.entity_type === 'artist') artists.add(r.entity_key.toLowerCase())
+  }
+  return { tracks, artists }
+}
+
+/** Computes top-30 artists & top-10 genres for cloud taste compatibility & Friend Blend without exposing full DB. */
+export function getLocalTasteSummary(): UserTasteSummary {
+  const artistMap = new Map<string, { name: string; weight: number }>()
+  const genreMap = new Map<string, { name: string; weight: number }>()
+
+  const prefArtists = db()
+    .prepare("SELECT key, weight FROM user_preferences WHERE kind='artist' AND weight > 0 ORDER BY weight DESC LIMIT 40")
+    .all() as { key: string; weight: number }[]
+  for (const r of prefArtists) {
+    const k = r.key.trim().toLowerCase()
+    if (k) artistMap.set(k, { name: r.key.trim(), weight: Number(r.weight) || 1 })
+  }
+
+  const prefGenres = db()
+    .prepare("SELECT key, weight FROM user_preferences WHERE kind='genre' AND weight > 0 ORDER BY weight DESC LIMIT 20")
+    .all() as { key: string; weight: number }[]
+  for (const r of prefGenres) {
+    const k = r.key.trim().toLowerCase()
+    if (k) genreMap.set(k, { name: r.key.trim(), weight: Number(r.weight) || 1 })
+  }
+
+  // Enrich from liked tracks so newly imported Spotify/Yandex/SoundCloud likes are always reflected
+  const likedRows = db()
+    .prepare("SELECT artist, genre FROM tracks WHERE liked=1 AND artist!='' LIMIT 250")
+    .all() as { artist: string; genre: string }[]
+  for (const row of likedRows) {
+    for (const a of splitArtistNames(row.artist)) {
+      const k = a.toLowerCase()
+      const cur = artistMap.get(k)
+      if (cur) cur.weight += 2
+      else artistMap.set(k, { name: a, weight: 5 })
+    }
+    if (row.genre?.trim()) {
+      const g = row.genre.trim()
+      const k = g.toLowerCase()
+      const cur = genreMap.get(k)
+      if (cur) cur.weight += 1
+      else genreMap.set(k, { name: g, weight: 2 })
+    }
+  }
+
+  const topArtists = [...artistMap.values()]
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 30)
+    .map((x) => ({ name: x.name, weight: Math.round(x.weight * 10) / 10 }))
+
+  const topGenres = [...genreMap.values()]
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 10)
+    .map((x) => ({ name: x.name, weight: Math.round(x.weight * 10) / 10 }))
+
+  return { topArtists, topGenres, updatedAt: new Date().toISOString() }
 }
 
 export function splitArtistNames(artist: string): string[] {
@@ -151,6 +337,12 @@ export function upsertTracks(tracks: Track[]): void {
   })(tracks)
 }
 
+export function makeOfflineTrackKey(t: { id?: string; artist?: string; title?: string }): string {
+  const artist = (t.artist || '').trim().toLowerCase()
+  const title = (t.title || '').trim().toLowerCase()
+  return artist && title ? `${artist}::${title}` : (t.id || '').trim()
+}
+
 export function hydrateTracks(tracks: Track[]): Track[] {
   if (!tracks.length) return tracks
   upsertTracks(tracks)
@@ -160,10 +352,22 @@ export function hydrateTracks(tracks: Track[]): Track[] {
   const cachedSet = new Set(
     (db().prepare('SELECT id FROM tracks WHERE cached_path IS NOT NULL').all() as { id: string }[]).map((r) => r.id)
   )
+  const offlineRows = db().prepare('SELECT track_key, track_id, file_path FROM offline_tracks').all() as {
+    track_key: string
+    track_id: string
+    file_path: string
+  }[]
+  const offlineKeySet = new Set<string>()
+  for (const r of offlineRows) {
+    if (r.file_path && existsSync(r.file_path)) {
+      offlineKeySet.add(r.track_key)
+      if (r.track_id) cachedSet.add(r.track_id)
+    }
+  }
   return tracks.map((t) => ({
     ...t,
     liked: likedSet.has(t.id),
-    cached: cachedSet.has(t.id) || t.source === 'local'
+    cached: cachedSet.has(t.id) || offlineKeySet.has(makeOfflineTrackKey(t)) || t.source === 'local'
   }))
 }
 
@@ -222,6 +426,92 @@ export function deleteLocalPlaylist(id: number): void {
   db().prepare('DELETE FROM playlists WHERE id=?').run(id)
 }
 
+export function listTrackBookmarks(trackKey: string): TrackBookmark[] {
+  const cleanKey = trackKey.trim()
+  if (!cleanKey) return []
+  return (
+    db()
+      .prepare(
+        'SELECT id, track_key, timestamp_sec, label, created_at FROM track_bookmarks WHERE track_key=? ORDER BY timestamp_sec ASC, id ASC'
+      )
+      .all(cleanKey) as {
+      id: number
+      track_key: string
+      timestamp_sec: number
+      label: string
+      created_at: number
+    }[]
+  ).map((r) => ({
+    id: r.id,
+    trackKey: r.track_key,
+    timestampSec: Number(r.timestamp_sec) || 0,
+    label: r.label ?? '',
+    createdAt: r.created_at
+  }))
+}
+
+export function addTrackBookmark(trackKey: string, timestampSec: number, label: string): TrackBookmark {
+  const cleanKey = trackKey.trim()
+  const sec = Math.max(0, Math.round(timestampSec * 10) / 10)
+  const cleanLabel = label.trim().slice(0, 80)
+  const now = Date.now()
+  const info = db()
+    .prepare('INSERT INTO track_bookmarks(track_key, timestamp_sec, label, created_at) VALUES(?,?,?,?)')
+    .run(cleanKey, sec, cleanLabel, now)
+  return {
+    id: Number(info.lastInsertRowid),
+    trackKey: cleanKey,
+    timestampSec: sec,
+    label: cleanLabel,
+    createdAt: now
+  }
+}
+
+export function deleteTrackBookmark(id: number): void {
+  db().prepare('DELETE FROM track_bookmarks WHERE id=?').run(id)
+}
+
+export function listAllTrackBookmarks(): TrackBookmark[] {
+  return (
+    db()
+      .prepare('SELECT id, track_key, timestamp_sec, label, created_at FROM track_bookmarks ORDER BY track_key, timestamp_sec ASC')
+      .all() as {
+      id: number
+      track_key: string
+      timestamp_sec: number
+      label: string
+      created_at: number
+    }[]
+  ).map((r) => ({
+    id: r.id,
+    trackKey: r.track_key,
+    timestampSec: Number(r.timestamp_sec) || 0,
+    label: r.label ?? '',
+    createdAt: r.created_at
+  }))
+}
+
+export function mergeCloudBookmarks(items: CloudBookmarkInput[]): void {
+  if (!items.length) return
+  const check = db().prepare(
+    'SELECT id FROM track_bookmarks WHERE track_key=? AND ABS(timestamp_sec - ?) < 0.2 AND label=? LIMIT 1'
+  )
+  const ins = db().prepare(
+    'INSERT INTO track_bookmarks(track_key, timestamp_sec, label, created_at) VALUES(?,?,?,?)'
+  )
+  db().transaction((list: CloudBookmarkInput[]) => {
+    for (const item of list) {
+      const cleanKey = (item.trackKey || '').trim()
+      if (!cleanKey) continue
+      const sec = Math.max(0, Math.round(Number(item.timestampSec || 0) * 10) / 10)
+      const label = (item.label || '').trim().slice(0, 80)
+      if (!check.get(cleanKey, sec, label)) {
+        ins.run(cleanKey, sec, label, Number(item.createdAt || Date.now()))
+      }
+    }
+  })(items)
+}
+
 export function likeTracksBatch(tracks: Track[]): string[] {
   if (tracks.length) {
     upsertTracks(tracks)
@@ -236,13 +526,18 @@ export function likeTracksBatch(tracks: Track[]): string[] {
 const DEFAULT_SETTINGS: AppSettings = {
   crossSyncLikes: false,
   yandexQuality: '320',
-  superWaveMix: { yandex: 45, spotify: 35, local: 20 },
+  superWaveMix: { yandex: 35, spotify: 30, soundcloud: 20, local: 15 },
   minimizeToTray: true,
   aiDjEnabled: false,
   aiDjFrequency: 3,
   aiDjVoice: 'male',
   aiDjLlmProvider: 'auto',
-  aiDjApiKey: ''
+  aiDjApiKey: '',
+  discordRpcEnabled: true,
+  autoGainEnabled: true,
+  autoGainLevel: 'standard',
+  discoveryMode: 'balanced',
+  waveTimeAdapt: true
 }
 
 function djKeyFilePath(): string {
@@ -301,6 +596,7 @@ export function getSettings(): AppSettings {
       superWaveMix: {
         yandex: Number(parsed.superWaveMix?.yandex ?? DEFAULT_SETTINGS.superWaveMix.yandex),
         spotify: Number(parsed.superWaveMix?.spotify ?? DEFAULT_SETTINGS.superWaveMix.spotify),
+        soundcloud: Number(parsed.superWaveMix?.soundcloud ?? DEFAULT_SETTINGS.superWaveMix.soundcloud),
         local: Number(parsed.superWaveMix?.local ?? DEFAULT_SETTINGS.superWaveMix.local)
       },
       minimizeToTray: parsed.minimizeToTray ?? DEFAULT_SETTINGS.minimizeToTray,
@@ -309,7 +605,14 @@ export function getSettings(): AppSettings {
       aiDjVoice: parsed.aiDjVoice === 'female' ? 'female' : 'male',
       aiDjLlmProvider:
         parsed.aiDjLlmProvider === 'gemini' || parsed.aiDjLlmProvider === 'openai' ? parsed.aiDjLlmProvider : 'auto',
-      aiDjApiKey
+      aiDjApiKey,
+      discordRpcEnabled: parsed.discordRpcEnabled ?? DEFAULT_SETTINGS.discordRpcEnabled,
+      autoGainEnabled: parsed.autoGainEnabled ?? DEFAULT_SETTINGS.autoGainEnabled,
+      autoGainLevel:
+        parsed.autoGainLevel === 'quiet' || parsed.autoGainLevel === 'loud' ? parsed.autoGainLevel : 'standard',
+      discoveryMode:
+        parsed.discoveryMode === 'familiar' || parsed.discoveryMode === 'discovery' ? parsed.discoveryMode : 'balanced',
+      waveTimeAdapt: parsed.waveTimeAdapt ?? DEFAULT_SETTINGS.waveTimeAdapt
     }
   } catch {
     return { ...DEFAULT_SETTINGS, superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix }, aiDjApiKey }
@@ -330,7 +633,12 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     aiDjFrequency: patch.aiDjFrequency ?? cur.aiDjFrequency,
     aiDjVoice: patch.aiDjVoice ?? cur.aiDjVoice,
     aiDjLlmProvider: patch.aiDjLlmProvider ?? cur.aiDjLlmProvider,
-    aiDjApiKey: typeof patch.aiDjApiKey === 'string' ? patch.aiDjApiKey.trim() : cur.aiDjApiKey
+    aiDjApiKey: typeof patch.aiDjApiKey === 'string' ? patch.aiDjApiKey.trim() : cur.aiDjApiKey,
+    discordRpcEnabled: patch.discordRpcEnabled ?? cur.discordRpcEnabled,
+    autoGainEnabled: patch.autoGainEnabled ?? cur.autoGainEnabled,
+    autoGainLevel: patch.autoGainLevel ?? cur.autoGainLevel,
+    discoveryMode: patch.discoveryMode ?? cur.discoveryMode,
+    waveTimeAdapt: patch.waveTimeAdapt ?? cur.waveTimeAdapt
   }
   const { aiDjApiKey: _secret, ...safeToStore } = next
   db()

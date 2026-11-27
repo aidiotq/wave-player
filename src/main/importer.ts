@@ -141,8 +141,7 @@ async function fetchSpotifyApiAll(
     if (!token) {
       const r = await spotifyFetch(url, {}, 20000)
       if (!r.ok) {
-        const txt = await r.text().catch(() => '')
-        console.error(`[Spotify Importer] GET ${url} failed (HTTP ${r.status}):`, txt)
+        console.error(`[Spotify Importer] API request failed (HTTP ${r.status})`)
         throw new Error(`HTTP ${r.status}`)
       }
       return r.json()
@@ -184,9 +183,6 @@ async function fetchSpotifyApiAll(
         items.push({ artist, title: String(t.name), album: t.album?.name })
       }
       nextUrl = typeof page?.next === 'string' && page.next ? page.next : null
-    }
-    if (!items.length) {
-      console.warn(`[Spotify Importer] Playlist ${id} returned 0 items. Raw API response:`, JSON.stringify(firstRaw))
     }
   } else if (kind === 'album') {
     const meta = await fetchJson(`https://api.spotify.com/v1/albums/${encodeURIComponent(id)}`)
@@ -230,8 +226,8 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
         const apiRes = await fetchSpotifyApiAll(kind, id)
         if (apiRes.title) title = apiRes.title
         if (apiRes.items.length) return { title, items: apiRes.items }
-      } catch (e) {
-        console.warn('[Spotify Importer] OAuth API fetch failed, falling back to embed:', e)
+      } catch {
+        /* fallback to embed */
       }
     }
 

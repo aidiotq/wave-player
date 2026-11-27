@@ -61,7 +61,7 @@ export function UserAvatar({
           : 'w-9 h-9 text-sm'
   const letter = (username || 'W').replace(/^@/, '').charAt(0).toUpperCase() || 'W'
   if (avatarUrl) {
-    return <img src={avatarUrl} className={`${dim} rounded-full object-cover border border-white/15 shrink-0`} />
+    return <img src={avatarUrl} className={`${dim} rounded-full object-cover border border-white/15 shrink-0`} loading="lazy" decoding="async" />
   }
   return (
     <span
@@ -106,7 +106,7 @@ export function WaveAuthModal() {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-2xl p-6 flex flex-col gap-4"
+        className="wave-glass-modal w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-2xl p-6 flex flex-col gap-4"
       >
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -285,7 +285,7 @@ export function ServiceUnlockModal() {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-[0_24px_64px_rgba(0,0,0,0.75)] p-6 flex flex-col gap-5 relative overflow-hidden"
+        className="wave-glass-modal w-full max-w-lg rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-[0_24px_64px_rgba(0,0,0,0.75)] p-6 flex flex-col gap-5 relative overflow-hidden"
       >
         <div className="pointer-events-none absolute -top-24 -right-24 w-60 h-60 rounded-full bg-[#00F5D4]/15 blur-3xl" />
         <div className="pointer-events-none absolute -bottom-24 -left-24 w-56 h-56 rounded-full bg-[#1DB954]/15 blur-3xl" />
@@ -577,7 +577,7 @@ export function FriendsDrawer() {
   }
 
   return (
-    <aside className="fixed top-10 bottom-[96px] right-3 z-40 w-[370px] max-w-[92vw] rounded-2xl bg-zinc-950/92 backdrop-blur-2xl border border-white/15 shadow-2xl flex flex-col overflow-hidden">
+    <aside className="wave-glass-modal fixed top-14 bottom-[96px] right-3 z-40 w-[370px] max-w-[92vw] rounded-2xl bg-zinc-950/92 backdrop-blur-2xl border border-white/15 shadow-2xl flex flex-col overflow-hidden">
       <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="w-8 h-8 rounded-xl bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 flex items-center justify-center shrink-0">
@@ -1061,7 +1061,7 @@ export function JamRequestsToast() {
       {social.incomingJamRequests.map((req) => (
         <div
           key={req.requestId}
-          className="rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-[#00F5D4]/45 shadow-[0_12px_40px_rgba(0,0,0,0.6)] p-4 flex flex-col gap-3"
+          className="wave-glass-modal rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-[#00F5D4]/45 shadow-[0_12px_40px_rgba(0,0,0,0.6)] p-4 flex flex-col gap-3"
         >
           <div className="flex items-center gap-3">
             <UserAvatar username={req.guestUsername} avatarUrl={req.guestAvatar} size="md" />
@@ -1550,7 +1550,7 @@ export function SharedPlaylistsSection() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 p-5 shadow-2xl flex flex-col gap-4"
+            className="wave-glass-modal w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 p-5 shadow-2xl flex flex-col gap-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold text-white">Создать общий плейлист</h3>

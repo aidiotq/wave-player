@@ -289,7 +289,7 @@ function callbackHtml(ok: boolean, message: string): string {
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <title>Wave Player — Spotify</title>
+  <title>Wave — Spotify</title>
   <style>
     body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0a;color:#fff;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
     .card{background:#181818;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:32px 36px;max-width:420px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.6)}
@@ -451,7 +451,6 @@ export async function spotifyFetch(
   })
 
   if (res.status === 401) {
-    console.warn(`[Spotify] HTTP 401 on ${url} — refreshing access_token and retrying`)
     const freshToken = await refreshAccessToken()
     if (freshToken) {
       res = await fetch(url, {
@@ -483,17 +482,17 @@ export async function listUserSpotifyPlaylists(): Promise<SpotifyPlaylistItem[]>
         isLiked: true
       })
     } else {
-      console.warn('[Spotify] /v1/me/tracks?limit=1 failed:', likedRes.status, await likedRes.text().catch(() => ''))
+      console.warn('[Spotify] /v1/me/tracks?limit=1 failed: HTTP', likedRes.status)
     }
-  } catch (e) {
-    console.warn('[Spotify] Failed to fetch liked tracks count:', e)
+  } catch {
+    /* ignore transient count error */
   }
 
   let nextUrl: string | null = 'https://api.spotify.com/v1/me/playlists?limit=50'
   while (nextUrl) {
     const r = await spotifyFetch(nextUrl, {}, 15000)
     if (!r.ok) {
-      console.error('[Spotify] /v1/me/playlists failed:', r.status, await r.text().catch(() => ''))
+      console.error('[Spotify] /v1/me/playlists failed: HTTP', r.status)
       break
     }
     const j = (await r.json()) as any
@@ -621,8 +620,7 @@ export async function fetchSpotifyLikedTracks(syncToDb = true): Promise<Track[]>
   while (nextUrl) {
     const r = await spotifyFetch(nextUrl, {}, 15000)
     if (!r.ok) {
-      const errBody = await r.text().catch(() => '')
-      console.error(`[Spotify] GET ${nextUrl} failed (HTTP ${r.status}):`, errBody)
+      console.error(`[Spotify] Liked tracks request failed (HTTP ${r.status})`)
       throw new Error(`Spotify API HTTP ${r.status}`)
     }
     const data = (await r.json()) as any
@@ -635,10 +633,6 @@ export async function fetchSpotifyLikedTracks(syncToDb = true): Promise<Track[]>
       if (mapped) tracks.push(mapped)
     }
     nextUrl = typeof data?.next === 'string' && data.next ? data.next : null
-  }
-
-  if (!tracks.length) {
-    console.warn('[Spotify] /v1/me/tracks returned 0 playable tracks. Response:', JSON.stringify(firstPageRaw))
   }
 
   return syncToDb ? applySpotifyLikesToDb(tracks) : hydrateTracks(tracks)
@@ -692,27 +686,17 @@ export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Tr
 
   // 3. Fallback for 403 on third-party/followed public playlists restricted in Development Mode
   if (!res.ok && res.status === 403) {
-    console.warn(
-      `[Spotify] Playlist ${playlistId} API returned HTTP 403 (${res.errBody}) — trying public embed fallback`
-    )
     const embedTracks = await fetchSpotifyEmbedPlaylistTracks(playlistId)
     if (embedTracks.length) return hydrateTracks(embedTracks)
-    console.error(`[Spotify] Playlist ${playlistId} failed (HTTP 403):`, res.errBody)
+    console.error(`[Spotify] Playlist ${playlistId} failed (HTTP 403)`)
     throw new Error(
       'Spotify API вернул 403 (в Development Mode доступны только ваши плейлисты или публичные плейлисты). Попробуйте перелогиниться в Spotify.'
     )
   }
 
   if (!res.ok) {
-    console.error(`[Spotify] Playlist ${playlistId} failed (HTTP ${res.status}):`, res.errBody)
+    console.error(`[Spotify] Playlist ${playlistId} failed (HTTP ${res.status})`)
     throw new Error(`Ошибка Spotify API (HTTP ${res.status})`)
-  }
-
-  if (!res.tracks.length) {
-    console.warn(
-      `[Spotify] Playlist ${playlistId} returned 0 tracks. API response:`,
-      JSON.stringify(res.firstRaw)
-    )
   }
 
   return hydrateTracks(res.tracks)
@@ -729,14 +713,12 @@ export async function searchSpotifyTrackId(artist: string, title: string): Promi
       const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=1`
       const r = await spotifyFetch(url, {}, 10000)
       if (!r.ok) {
-        console.warn(`[Spotify] Search failed (HTTP ${r.status}) for "${q}":`, await r.text().catch(() => ''))
         return null
       }
       const j = (await r.json()) as any
       const first = j?.tracks?.items?.[0]
       return first?.id ? String(first.id) : null
-    } catch (e) {
-      console.warn('[Spotify] Search error:', e)
+    } catch {
       return null
     }
   }
@@ -751,6 +733,38 @@ export async function searchSpotifyTrackId(artist: string, title: string): Promi
   // Fallback query when title contains featuring / edition suffixes
   const fallbackQ = `${cleanTitle} ${cleanArtist}`.trim()
   return queryAndPick(fallbackQ)
+}
+
+/** Searches Spotify and returns top N tracks with real provider metadata (title, artist, cover, duration). */
+export async function searchSpotifyTracks(artist: string, title: string, limit = 5): Promise<Track[]> {
+  if (!getSpotifyStatus().connected) return []
+  const cleanTitle = title.replace(/["']/g, ' ').replace(/\s+/g, ' ').trim()
+  const cleanArtist = artist.replace(/["']/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleanTitle && !cleanArtist) return []
+  const safeLimit = Math.max(1, Math.min(10, limit))
+
+  const queryList = async (q: string): Promise<Track[]> => {
+    try {
+      const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=${safeLimit}`
+      const r = await spotifyFetch(url, {}, 10000)
+      if (!r.ok) return []
+      const j = (await r.json()) as any
+      const items: any[] = j?.tracks?.items ?? []
+      return items
+        .filter((it) => it && it.is_local !== true)
+        .map((it) => mapSpotifyTrack(it))
+        .filter((t): t is Track => Boolean(t))
+    } catch {
+      return []
+    }
+  }
+
+  if (cleanTitle && cleanArtist) {
+    const primaryArtist = splitArtistNames(cleanArtist)[0] || cleanArtist
+    const exact = await queryList(`track:${cleanTitle} artist:${primaryArtist}`)
+    if (exact.length) return exact
+  }
+  return queryList(`${cleanTitle} ${cleanArtist}`.trim())
 }
 
 async function mutateSpotifyLibraryIds(ids: string[], save: boolean): Promise<boolean> {
@@ -783,15 +797,11 @@ async function mutateSpotifyLibraryIds(ids: string[], save: boolean): Promise<bo
       }
       if (!res.ok) {
         allOk = false
-        console.error(
-          `[Spotify] ${method} library failed for ${chunk.join(',')} (HTTP ${res.status}):`,
-          await res.text().catch(() => '')
-        )
+        console.error(`[Spotify] ${method} library failed (HTTP ${res.status})`)
       }
       // Do NOT call res.json() — Spotify returns empty body with HTTP 200
-    } catch (e) {
+    } catch {
       allOk = false
-      console.error('[Spotify] Error mutating library:', e)
     }
   }
   return allOk
@@ -858,8 +868,7 @@ export async function createSpotifyPlaylistWithTracks(
     12000
   )
   if (!createRes.ok) {
-    const errTxt = await createRes.text().catch(() => '')
-    console.error(`[Spotify] POST /v1/me/playlists failed (HTTP ${createRes.status}):`, errTxt)
+    console.error(`[Spotify] POST /v1/me/playlists failed (HTTP ${createRes.status})`)
     throw new Error(`Не удалось создать плейлист в Spotify (HTTP ${createRes.status})`)
   }
   const created = (await createRes.json()) as any
@@ -889,7 +898,7 @@ export async function createSpotifyPlaylistWithTracks(
       )
     }
     if (!addRes.ok) {
-      console.error(`[Spotify] Add playlist items failed (HTTP ${addRes.status}):`, await addRes.text().catch(() => ''))
+      console.error(`[Spotify] Add playlist items failed (HTTP ${addRes.status})`)
     }
   }
 
@@ -967,4 +976,47 @@ export async function fetchSpotifyWaveTracks(count: number, excludeIds: string[]
     ;[pool[i], pool[j]] = [pool[j], pool[i]]
   }
   return hydrateTracks(pool.slice(0, count))
+}
+
+/** Fetches Spotify track recommendations matching similar artists for Track Radio when Spotify is connected. */
+export async function fetchSpotifyTrackRadio(
+  seedTrack: Track,
+  relatedArtistNames: string[],
+  limit = 12
+): Promise<Track[]> {
+  if (!getSpotifyStatus().connected || limit <= 0) return []
+  const pool: Track[] = []
+  const seen = new Set<string>([seedTrack.id])
+  const targets = relatedArtistNames.filter(Boolean).slice(0, 4)
+  if (!targets.length && seedTrack.artist) targets.push(seedTrack.artist)
+
+  await Promise.all(
+    targets.map(async (name) => {
+      try {
+        const res = await spotifyFetch(
+          `https://api.spotify.com/v1/search?q=${encodeURIComponent(`artist:${name}`)}&type=track&limit=10`,
+          {},
+          9000
+        )
+        if (!res.ok) return
+        const items: any[] = ((await res.json()) as any)?.tracks?.items ?? []
+        for (const raw of items) {
+          if (!raw || raw.is_local === true) continue
+          const t = mapSpotifyTrack(raw)
+          if (t && !seen.has(t.id)) {
+            seen.add(t.id)
+            pool.push(t)
+          }
+        }
+      } catch {
+        /* ignore single artist failure */
+      }
+    })
+  )
+
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[pool[i], pool[j]] = [pool[j], pool[i]]
+  }
+  return pool.length ? hydrateTracks(pool.slice(0, limit)) : []
 }

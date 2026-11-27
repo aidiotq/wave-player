@@ -9,6 +9,9 @@ release/
 cache/
 offline_cache/
 covers/
+playlist_covers/
+custom_bg/
+.vs/
 *.mp4
 
 # Environment & Secrets

@@ -1,27 +1,51 @@
 import { useEffect, useState } from 'react'
-import { Ban, Radio, RotateCcw, X } from 'lucide-react'
+import { Ban, Radio, RotateCcw, SkipForward, X } from 'lucide-react'
 import { extractAmbientColors } from './ambient'
-import { JamPanel, LyricsView, PlayerBar, Sidebar, TitleBar, UpdateBanner } from './components'
+import { CustomBackground, JamPanel, LyricsView, PlayerBar, PlayingBars, Sidebar, TitleBar } from './components'
+import { CreateDjAlbumModal, DjAlbumView } from './DjAlbumView'
+import { DjChatDrawer } from './DjChatDrawer'
+import { ArtistView } from './ArtistView'
+import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
+import { DeletePlaylistModal, EditPlaylistModal } from './PlaylistModals'
+import { RadioView } from './RadioView'
 import { FriendsDrawer, JamRequestsToast, ServiceUnlockModal, WaveAuthModal } from './socialUi'
 import { DownloadsView, HomeView, ImportView, LibraryView, SearchView, SettingsView, WaveView } from './views'
-import { useStore } from './store'
+import { getCustomBgUrl, useStore } from './store'
 
 export default function App() {
   const view = useStore((s) => s.view)
   const lyricsOpen = useStore((s) => s.lyricsOpen)
   const current = useStore((s) => s.current)
+  const settings = useStore((s) => s.settings)
   const setAmbientStore = useStore((s) => s.setAmbient)
   const djSpeaking = useStore((s) => s.djSpeaking)
   const djCaption = useStore((s) => s.djCaption)
+  const skipDjSpeech = useStore((s) => s.skipDjSpeech)
   const dislikePrompt = useStore((s) => s.dislikePrompt)
   const blacklistDislikedArtist = useStore((s) => s.blacklistDislikedArtist)
   const undoDislikeTrack = useStore((s) => s.undoDislikeTrack)
   const dismissDislikePrompt = useStore((s) => s.dismissDislikePrompt)
   const toast = useStore((s) => s.toast)
+  const [windowHidden, setWindowHidden] = useState(false)
   const [ambient, setAmbient] = useState<[string, string]>([
     'rgba(29, 185, 84, 0.45)',
     'rgba(0, 245, 212, 0.32)'
   ])
+  const newYearActive = Boolean(settings.newYearThemeEnabled)
+  const customBgActive = Boolean(!newYearActive && settings.customBgEnabled && getCustomBgUrl(settings))
+  const glassBgActive = newYearActive || customBgActive
+
+  useEffect(() => {
+    const root = document.documentElement
+    root.style.setProperty('--bg-blur', `${settings.customBgBlur}px`)
+    root.style.setProperty('--bg-dim', String(settings.customBgDim / 100))
+    root.style.setProperty('--glass-opacity', String(settings.customBgGlassOpacity / 100))
+    root.classList.toggle('has-custom-bg', glassBgActive)
+  }, [glassBgActive, settings.customBgBlur, settings.customBgDim, settings.customBgGlassOpacity])
+
+  useEffect(() => {
+    return window.api.onWindowHidden(setWindowHidden)
+  }, [])
 
   useEffect(() => {
     void useStore.getState().init()
@@ -54,28 +78,52 @@ export default function App() {
 
   return (
     <div className="relative h-full flex flex-col bg-[#09090b] text-white overflow-hidden select-none">
+      {/* New Year Tree preset or Custom GIF / WebP / Image background behind Glassmorphism UI */}
+      {newYearActive ? (
+        <NewYearTreeBackground paused={windowHidden && settings.customBgPauseOnHide} />
+      ) : (
+        <CustomBackground />
+      )}
+
       {/* Adaptive Ambient Glow backdrop reacting smoothly to current track cover */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div
-          className="absolute -top-36 left-1/4 w-[560px] h-[380px] rounded-full blur-[130px] opacity-45 transition-all duration-1000"
+          className={`absolute -top-36 left-1/4 w-[560px] h-[380px] rounded-full blur-[130px] transition-all duration-1000 ${
+            newYearActive ? 'opacity-15' : customBgActive ? 'opacity-20' : 'opacity-45'
+          }`}
           style={{ background: ambient[0] }}
         />
         <div
-          className="absolute -top-24 right-1/5 w-[460px] h-[320px] rounded-full blur-[130px] opacity-35 transition-all duration-1000"
+          className={`absolute -top-24 right-1/5 w-[460px] h-[320px] rounded-full blur-[130px] transition-all duration-1000 ${
+            newYearActive ? 'opacity-10' : customBgActive ? 'opacity-15' : 'opacity-35'
+          }`}
           style={{ background: ambient[1] }}
         />
       </div>
 
+      {/* Smooth HTML5 Canvas snowfall overlay (non-blocking, auto-pauses when hidden) */}
+      <SnowfallOverlay
+        enabled={settings.snowEnabled}
+        intensity={settings.snowIntensity}
+        speed={settings.snowSpeed}
+        scale={settings.snowScale}
+        paused={windowHidden}
+      />
+
       <TitleBar />
       <JamPanel />
       <FriendsDrawer />
+      <DjChatDrawer />
+      <CreateDjAlbumModal />
       <WaveAuthModal />
       <ServiceUnlockModal />
+      <EditPlaylistModal />
+      <DeletePlaylistModal />
       <JamRequestsToast />
 
       <div className="relative z-10 flex flex-1 min-h-0 px-3 pb-3 gap-3">
         <Sidebar />
-        <main className="relative flex-1 rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 overflow-y-auto p-6 shadow-2xl">
+        <main className="wave-glass-panel relative flex-1 rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 overflow-y-auto p-6 shadow-2xl">
           {/* Subtle top inner glow matching album cover */}
           <div
             className="pointer-events-none absolute top-0 left-0 right-0 h-56 opacity-25 transition-all duration-1000"
@@ -84,7 +132,6 @@ export default function App() {
             }}
           />
           <div className="relative z-10">
-            <UpdateBanner />
             {lyricsOpen ? (
               <LyricsView ambient={ambient} />
             ) : (
@@ -94,6 +141,9 @@ export default function App() {
                 {view === 'library' && <LibraryView />}
                 {view === 'downloads' && <DownloadsView />}
                 {view === 'wave' && <WaveView />}
+                {view === 'radio' && <RadioView />}
+                {view === 'dj-album' && <DjAlbumView />}
+                {view === 'artist' && <ArtistView />}
                 {view === 'import' && <ImportView />}
                 {view === 'settings' && <SettingsView />}
               </>
@@ -104,20 +154,35 @@ export default function App() {
 
       <PlayerBar ambient={ambient} />
 
-      {djSpeaking && djCaption && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 max-w-xl bg-zinc-900/90 backdrop-blur-2xl border border-[#00F5D4]/45 ai-dj-pulse text-white px-5 py-3 rounded-2xl shadow-2xl z-40 flex items-center gap-3">
-          <span className="w-8 h-8 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] flex items-center justify-center shrink-0">
-            <Radio size={17} className="animate-pulse" />
-          </span>
-          <div className="min-w-0">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[#00F5D4]">AI DJ в эфире</div>
-            <div className="text-sm text-white/95 leading-snug">{djCaption}</div>
+      {djSpeaking && (
+        <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/92 backdrop-blur-2xl border border-[#00F5D4]/45 ai-dj-pulse text-white px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#00F5D4]/15 border border-[#00F5D4]/35 text-[#00F5D4] flex items-center justify-center shrink-0">
+              <PlayingBars playing />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[#00F5D4] flex items-center gap-1.5">
+                <Radio size={11} className="animate-pulse shrink-0" />
+                <span>AI Диджей в эфире</span>
+              </div>
+              <div className="text-xs sm:text-sm text-white/95 leading-snug line-clamp-2">
+                {djCaption || 'Говорит ведущий…'}
+              </div>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={skipDjSpeech}
+            className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-[#00F5D4] text-white hover:text-black border border-white/15 hover:border-transparent text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+            title="Пропустить речь диджея и сразу включить трек"
+          >
+            <SkipForward size={13} /> Пропустить
+          </button>
         </div>
       )}
 
       {dislikePrompt && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 max-w-xl w-[92vw] bg-zinc-900/95 backdrop-blur-2xl border border-rose-500/35 text-white px-4 py-3 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3 flex-wrap">
+        <div className="wave-glass-modal fixed bottom-28 left-1/2 -translate-x-1/2 max-w-xl w-[92vw] bg-zinc-900/95 backdrop-blur-2xl border border-rose-500/35 text-white px-4 py-3 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-8 h-8 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/30 flex items-center justify-center shrink-0">
               <Ban size={15} />
@@ -163,7 +228,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="fixed bottom-28 right-5 max-w-sm bg-zinc-900/95 backdrop-blur-2xl text-white border border-white/15 text-sm font-medium px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center gap-2">
+        <div className="wave-glass-modal fixed bottom-28 right-5 max-w-sm bg-zinc-900/95 backdrop-blur-2xl text-white border border-white/15 text-sm font-medium px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-accent shrink-0 shadow-[0_0_8px_#1ed760]" />
           <span>{toast}</span>
         </div>

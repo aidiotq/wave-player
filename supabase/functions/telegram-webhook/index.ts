@@ -84,7 +84,7 @@ async function sendTelegramMessage(
     body: JSON.stringify(payload)
   })
   if (!res.ok) {
-    console.error('[telegram-webhook] sendMessage failed:', res.status, await res.text().catch(() => ''))
+    console.error('[telegram-webhook] sendMessage failed: HTTP', res.status)
   }
 }
 
@@ -103,7 +103,7 @@ async function isChannelMember(botToken: string, channelId: string, telegramUser
 
   const res = await fetch(url)
   if (!res.ok) {
-    console.error('[telegram-webhook] getChatMember HTTP error:', res.status, await res.text().catch(() => ''))
+    console.error('[telegram-webhook] getChatMember HTTP error:', res.status)
     return false
   }
   const data = (await res.json()) as {

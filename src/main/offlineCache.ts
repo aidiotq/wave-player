@@ -17,6 +17,7 @@ import type { AudioQuality, OfflineCacheStats, OfflineDownloadProgress, OfflineT
 import { db, getTrack, makeOfflineTrackKey, upsertTracks } from './db'
 import { coversDir } from './scanner'
 import {
+  hasValidImageMagicBytes,
   isAllowedAudioFile,
   isAllowedImageFile,
   isPathInsideDir,
@@ -246,11 +247,19 @@ async function downloadCoverOffline(t: Track, safeBase: string): Promise<string>
     const dest = resolveSafeChildPath(offlineCoversDir(), `${cleanBase}.jpg`)
     if (!dest) return ''
     if (existsSync(dest)) return dest
-    const res = await net.fetch(cover)
+    const res = await net.fetch(cover, { signal: AbortSignal.timeout(10000) })
     if (!res.ok || !res.body) return ''
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await pipeline(Readable.fromWeb(res.body as any), createWriteStream(dest))
-    return existsSync(dest) ? dest : ''
+    if (!existsSync(dest) || !hasValidImageMagicBytes(dest, false)) {
+      try {
+        if (existsSync(dest)) unlinkSync(dest)
+      } catch {
+        /* ignore */
+      }
+      return ''
+    }
+    return dest
   } catch {
     return ''
   }

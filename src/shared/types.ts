@@ -13,6 +13,7 @@ export interface Track {
   /** local: file path, deezer: track id, youtube: video id, yandex: track id, spotify: track id, soundcloud: track id */
   ref: string
   spotifyId?: string
+  explicit?: boolean
   liked?: boolean
   cached?: boolean
 }
@@ -35,10 +36,65 @@ export interface PlaylistInfo {
 export interface LocalPlaylist {
   id: number
   title: string
+  description?: string
   cover: string
   sourceUrl: string
   count: number
   createdAt: number
+}
+
+export interface UpdatePlaylistPayload {
+  name: string
+  description?: string
+  coverPath?: string | null
+  resetCover?: boolean
+}
+
+export interface PickPlaylistCoverResult {
+  filePath: string
+  fileName: string
+  sizeBytes: number
+  previewDataUrl: string
+}
+
+export interface RemoveTrackFromPlaylistResult {
+  tracks: Track[]
+  playlist: LocalPlaylist | null
+}
+
+export interface TrackRadioStation {
+  id: string
+  customTitle?: string
+  seedTrack: Track
+  tracks: Track[]
+  featuredArtists: string[]
+  sideCovers: string[]
+  totalDurationSec: number
+  updatedAt: number
+}
+
+export interface ArtistSummary {
+  id: number
+  name: string
+  picture: string
+  fans: number
+}
+
+export interface FollowedArtist {
+  id: string
+  deezerId: number
+  name: string
+  picture: string
+  pictureUrl: string
+  fans: number
+  createdAt: number
+  addedAt: number
+}
+
+export interface ArtistPageData {
+  artist: ArtistSummary
+  topTracks: Track[]
+  relatedArtists: ArtistSummary[]
 }
 
 export interface ImportProgress {
@@ -108,6 +164,31 @@ export interface OfflineCacheStats {
   cachePath: string
 }
 
+export interface CustomBgMiniState {
+  enabled: boolean
+  url: string
+  blur: number
+  dim: number
+  glassOpacity: number
+  pauseOnHide: boolean
+  newYearTheme?: boolean
+}
+
+export interface SnowMiniState {
+  enabled: boolean
+  intensity: number
+  speed: number
+  scale: number
+}
+
+export interface CustomBgFileResult {
+  fileName: string
+  url: string
+  sizeBytes: number
+  version: number
+  settings: AppSettings
+}
+
 export interface MiniPlayerState {
   track: {
     id: string
@@ -123,6 +204,8 @@ export interface MiniPlayerState {
   duration: number
   liked: boolean
   ambient: [string, string]
+  customBg?: CustomBgMiniState
+  snow?: SnowMiniState
 }
 
 export type MiniPlayerCommand =
@@ -147,8 +230,10 @@ export interface SuperWaveMix {
 }
 
 export type DjFrequency = 3 | 5 | 8
-export type DjVoice = 'male' | 'female'
-export type DjLlmProvider = 'auto' | 'gemini' | 'openai'
+export type DjVoice = 'dmitry' | 'svetlana' | 'off'
+export type DjLlmProvider = 'wave_builtin' | 'groq' | 'gemini' | 'openai' | 'openrouter'
+export type DjPersona = 'night_host' | 'sassy_critic' | 'music_geek'
+export type DjChatMode = 'replace_next' | 'append' | 'album' | 'chat_only'
 export type AutoGainLevel = 'quiet' | 'standard' | 'loud'
 
 export interface AudioEffectsState {
@@ -218,11 +303,144 @@ export interface DjSpeechRequest {
   vibeLabel?: string
 }
 
+export interface TtsSynthesizeRequest {
+  text: string
+  voice?: string
+  rate?: string
+}
+
+export interface TtsSynthesizeResult {
+  ok: boolean
+  audio: Uint8Array | null
+  audioDataUrl: string | null
+  mimeType?: 'audio/mpeg'
+  voice?: string
+  rate?: string
+  error?: string
+}
+
 export interface DjSpeechResponse {
   text: string
+  audio?: Uint8Array | null
   audioDataUrl: string | null
   voice: DjVoice
-  engine: 'edge-tts' | 'speech-synthesis'
+  persona?: DjPersona
+  engine: 'edge-tts' | 'none'
+}
+
+export interface DjTtsResponse {
+  audio?: Uint8Array | null
+  audioDataUrl: string | null
+  engine: 'edge-tts' | 'none'
+  persona: DjPersona
+}
+
+export interface DjChatHistoryTurn {
+  role: 'user' | 'dj'
+  text: string
+}
+
+export interface DjGeneratedAlbum {
+  id: string
+  title: string
+  description: string
+  prompt: string
+  cover: string
+  sideCovers: string[]
+  tracks: Track[]
+  totalDurationSec: number
+  createdAt: number
+  savedPlaylistId?: number | null
+  usedModel?: string
+  remainingRequests?: number
+  dailyLimit?: number
+}
+
+export interface DjAlbumRequest {
+  prompt: string
+  persona?: DjPersona
+  currentTrack?: Pick<Track, 'id' | 'artist' | 'title' | 'genre' | 'bpm'> | null
+}
+
+export type DjAlbumIpcResult =
+  | {
+      ok: true
+      album: DjGeneratedAlbum
+      reply: string
+      audio?: Uint8Array | null
+      audioDataUrl: string | null
+      engine: 'edge-tts' | 'none'
+    }
+  | { ok: false; error: string; limitExceeded?: boolean; openSettingsCta?: boolean; remainingRequests?: number }
+
+export interface DjChatMessage {
+  id: string
+  role: 'user' | 'dj'
+  text: string
+  persona?: DjPersona
+  mode?: DjChatMode
+  tracks?: Track[]
+  album?: DjGeneratedAlbum | null
+  timestamp: number
+  error?: boolean
+  openSettingsCta?: boolean
+}
+
+export interface DjChatRequest {
+  message: string
+  history: DjChatHistoryTurn[]
+  persona: DjPersona
+  intent?: 'wave' | 'album'
+  currentTrack?: Pick<Track, 'id' | 'artist' | 'title' | 'genre' | 'bpm'> | null
+  queueTracks?: { id?: string; artist: string; title: string }[]
+}
+
+export interface DjChatResponse {
+  reply: string
+  mode: DjChatMode
+  tracks: Track[]
+  album?: DjGeneratedAlbum | null
+  audio?: Uint8Array | null
+  audioDataUrl: string | null
+  engine: 'edge-tts' | 'none'
+  retried?: boolean
+  usedModel?: string
+  remainingRequests?: number
+  dailyLimit?: number
+}
+
+export type DjChatIpcResult =
+  | ({ ok: true } & DjChatResponse)
+  | { ok: false; error: string; limitExceeded?: boolean; openSettingsCta?: boolean; remainingRequests?: number }
+
+export interface DjKeyTestRequest {
+  provider?: DjLlmProvider
+  model?: string
+  apiKey?: string
+}
+
+export interface DjKeyTestResult {
+  ok: boolean
+  latencyMs?: number
+  model?: string
+  models?: DjModelOption[]
+  message: string
+}
+
+export interface DjModelOption {
+  id: string
+  displayName: string
+}
+
+export interface DjListModelsRequest {
+  provider?: DjLlmProvider
+  apiKey?: string
+}
+
+export interface DjListModelsResult {
+  ok: boolean
+  models: DjModelOption[]
+  error?: string
 }
 
 export interface DiscordPresencePayload {
@@ -246,11 +464,34 @@ export interface UpdateStatus {
   latestVersion?: string
   releaseName?: string
   releaseUrl?: string
-  downloadUrl?: string
   progress?: number
-  downloadedPath?: string
-  mode?: 'native' | 'portable'
+  bytesPerSecond?: number
   error?: string
+  isPackaged?: boolean
+}
+
+export interface UpdateAvailableEvent {
+  version: string
+  releaseName?: string
+}
+
+export interface UpdateProgressEvent {
+  percent: number
+  bytesPerSecond?: number
+  transferred?: number
+  total?: number
+}
+
+export interface UpdateDownloadedEvent {
+  version: string
+}
+
+export interface UpdateNotAvailableEvent {
+  version?: string
+}
+
+export interface UpdateErrorEvent {
+  message: string
 }
 
 export interface JamTrackMeta {
@@ -270,13 +511,32 @@ export interface AppSettings {
   superWaveMix: SuperWaveMix
   minimizeToTray: boolean
   aiDjEnabled: boolean
+  aiDjVoiceEnabled: boolean
+  aiDjPersona: DjPersona
   aiDjFrequency: DjFrequency
   aiDjVoice: DjVoice
-  aiDjLlmProvider: DjLlmProvider
-  aiDjApiKey: string
+  aiDjProvider: DjLlmProvider
+  aiDjModel: string
+  /** True when an encrypted BYOK API key is stored locally in Main Process safeStorage */
+  aiDjHasKey: boolean
+  /** Safe masked preview (e.g. "AIza••••3k9F") — raw API key never leaves Main Process */
+  aiDjKeyMasked: string
   discordRpcEnabled: boolean
   autoGainEnabled: boolean
   autoGainLevel: AutoGainLevel
+  audioOutputDeviceId: string
+  customBgEnabled: boolean
+  customBgFile: string
+  customBgVersion: number
+  customBgBlur: number
+  customBgDim: number
+  customBgGlassOpacity: number
+  customBgPauseOnHide: boolean
+  newYearThemeEnabled: boolean
+  snowEnabled: boolean
+  snowIntensity: number
+  snowSpeed: number
+  snowScale: number
   discoveryMode: DiscoveryMode
   waveTimeAdapt: boolean
 }
@@ -398,8 +658,17 @@ export interface YandexPlaylistItem {
 }
 
 export interface SearchResult {
+  artists: ArtistSummary[]
   deezer: Track[]
   youtube: Track[]
+  hasMore: boolean
+  nextOffset: number
+  total?: number
+}
+
+export interface SearchOptions {
+  limit?: number
+  offset?: number
 }
 
 export type PlayEvent = 'finish' | 'skip' | 'skip_fast' | 'skip_mid' | 'replay' | 'dislike' | 'partial'
@@ -412,7 +681,7 @@ export interface Pref {
 }
 
 export interface Api {
-  search(q: string): Promise<SearchResult>
+  search(q: string, opts?: SearchOptions): Promise<SearchResult>
   chart(): Promise<Track[]>
   chartPlaylists(): Promise<PlaylistInfo[]>
   playlistTracks(id: number): Promise<Track[]>
@@ -429,11 +698,20 @@ export interface Api {
     mix?: SuperWaveMix,
     opts?: WaveOptions
   ): Promise<Track[]>
-  parseWavePrompt(prompt: string): Promise<WavePromptProfile>
   listWaveBlacklist(): Promise<WaveBlacklistEntry[]>
   addWaveBlacklist(entityType: BlacklistEntityType, entityKey: string, displayName: string): Promise<WaveBlacklistEntry>
   removeWaveBlacklist(id: number): Promise<void>
-  djSpeak(req: DjSpeechRequest): Promise<DjSpeechResponse>
+  djSaveKey(apiKey: string): Promise<AppSettings>
+  djTestKey(req?: DjKeyTestRequest): Promise<DjKeyTestResult>
+  djListModels(req?: DjListModelsRequest): Promise<DjListModelsResult>
+  djChat(req: DjChatRequest): Promise<DjChatIpcResult>
+  djGenerateAlbum(req: DjAlbumRequest): Promise<DjAlbumIpcResult>
+  djSpeak(req: DjSpeechRequest): Promise<DjSpeechResponse | null>
+  djTts(text: string, persona?: DjPersona): Promise<DjTtsResponse>
+  tts: {
+    synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>
+  }
+  djRecordPlayed(track: { artist: string; title: string }): Promise<void>
   prefetch(t: Track): Promise<boolean>
   moodMix(mood: MoodKind): Promise<Track[]>
   download(t: Track): Promise<boolean>
@@ -447,6 +725,8 @@ export interface Api {
   transferPlaylist(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<TransferResult>
   getSettings(): Promise<AppSettings>
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  selectCustomBg(): Promise<CustomBgFileResult | null>
+  clearCustomBg(): Promise<{ ok: boolean }>
   scanFolder(): Promise<{ added: number } | null>
   history(limit: number): Promise<Track[]>
   prefs(): Promise<Pref[]>
@@ -457,7 +737,21 @@ export interface Api {
   importFile(): Promise<ImportResult | null>
   localPlaylists(): Promise<LocalPlaylist[]>
   localPlaylistTracks(id: number): Promise<Track[]>
+  createLocalPlaylist(title: string, tracks: Track[], description?: string): Promise<LocalPlaylist>
+  updatePlaylist(id: number, payload: UpdatePlaylistPayload): Promise<LocalPlaylist>
+  deletePlaylist(id: number): Promise<void>
   deleteLocalPlaylist(id: number): Promise<void>
+  removeTrackFromPlaylist(playlistId: number, trackId: string): Promise<RemoveTrackFromPlaylistResult>
+  pickPlaylistCover(): Promise<PickPlaylistCoverResult | null>
+  generateTrackRadio(seedTrack: Track, opts?: { refresh?: boolean }): Promise<TrackRadioStation>
+  generateArtistRadio(artist: ArtistSummary): Promise<TrackRadioStation>
+  listRecentRadios(limit?: number): Promise<TrackRadioStation[]>
+  updateRecentRadio(station: TrackRadioStation): Promise<TrackRadioStation[]>
+  saveRadioAsPlaylist(title: string, tracks: Track[]): Promise<LocalPlaylist>
+  getArtistPage(ref: { artistId?: number; artistName?: string }): Promise<ArtistPageData | null>
+  listFollowedArtists(): Promise<FollowedArtist[]>
+  followArtist(artist: ArtistSummary | { id?: string | number; name: string; picture?: string; pictureUrl?: string; fans?: number }): Promise<FollowedArtist[]>
+  unfollowArtist(artistId: string | number): Promise<FollowedArtist[]>
   lyrics(title: string, artist: string, duration: number): Promise<LyricsData | null>
   searchByLyrics(query: string): Promise<LyricsSearchMatch[]>
   listBookmarks(trackKey: string): Promise<TrackBookmark[]>
@@ -510,7 +804,6 @@ export interface Api {
   discordUpdatePresence(payload: DiscordPresencePayload | null): Promise<void>
   discordStatus(): Promise<DiscordRpcStatus>
   checkUpdates(): Promise<UpdateStatus>
-  downloadUpdate(): Promise<UpdateStatus>
   installUpdate(): Promise<void>
   getUpdateStatus(): Promise<UpdateStatus>
   resolveJamTrack(meta: JamTrackMeta): Promise<Track | null>
@@ -524,7 +817,12 @@ export interface Api {
   onYandexAuth(cb: (s: YandexStatus) => void): () => void
   onSoundCloudAuth(cb: (s: SoundCloudStatus) => void): () => void
   onMaximized(cb: (v: boolean) => void): () => void
-  onUpdateStatus(cb: (s: UpdateStatus) => void): () => void
+  onWindowHidden(cb: (hidden: boolean) => void): () => void
+  onUpdateAvailable(cb: (ev: UpdateAvailableEvent) => void): () => void
+  onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): () => void
+  onUpdateDownloaded(cb: (ev: UpdateDownloadedEvent) => void): () => void
+  onUpdateNotAvailable(cb: (ev: UpdateNotAvailableEvent) => void): () => void
+  onUpdateError(cb: (ev: UpdateErrorEvent) => void): () => void
   onDiscordStatus(cb: (s: DiscordRpcStatus) => void): () => void
   onMiniState(cb: (s: MiniPlayerState) => void): () => void
   onMiniCommand(cb: (cmd: MiniPlayerCommand) => void): () => void

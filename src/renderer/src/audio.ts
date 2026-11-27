@@ -2,8 +2,7 @@ import type { AudioEffectsState, AutoGainLevel, DjSpeechResponse, Track } from '
 
 const deckA = new Audio()
 const deckB = new Audio()
-const djAudio = new Audio()
-for (const el of [deckA, deckB, djAudio]) {
+for (const el of [deckA, deckB]) {
   el.crossOrigin = 'anonymous'
   el.preload = 'auto'
 }
@@ -28,25 +27,35 @@ export const DEFAULT_AUDIO_EFFECTS: AudioEffectsState = {
   audio8d: false
 }
 
-const AGC_TARGET_RMS: Record<AutoGainLevel, number> = {
-  quiet: 0.12, // ~ -18 LUFS (calm background)
-  standard: 0.18, // ~ -14 LUFS (streaming standard)
-  loud: 0.25 // ~ -10 LUFS (energetic / punchy)
+const TARGET_DBFS: Record<AutoGainLevel, number> = {
+  quiet: -18, // calm background
+  standard: -14, // streaming reference (~ -14 dBFS)
+  loud: -11 // energetic / punchy
 }
+const NOISE_GATE_DBFS = -45 // hold gain during silence / quiet intros
+const MIN_NORMALIZE_GAIN = 0.45
+const MAX_NORMALIZE_GAIN = 1.65
+const NORMALIZE_INTERVAL_MS = 180
+const NORMALIZE_TIME_CONSTANT = 0.5
 
 let ctx: AudioContext | null = null
 let analyser: AnalyserNode | null = null
-let agcAnalyser: AnalyserNode | null = null
-let agcGain: GainNode | null = null
+let rmsAnalyser: AnalyserNode | null = null
+let normalizeGain: GainNode | null = null
 let dryGain: GainNode | null = null
 let wetGain: GainNode | null = null
 let reverbConvolver: ConvolverNode | null = null
 let panner8d: StereoPannerNode | null = null
 let lfo8d: OscillatorNode | null = null
 let lfo8dDepth: GainNode | null = null
-let limiter: DynamicsCompressorNode | null = null
+let safetyLimiter: DynamicsCompressorNode | null = null
 let musicDuckGain: GainNode | null = null
 let masterGainNode: GainNode | null = null
+let djHighpass: BiquadFilterNode | null = null
+let djCompressor: DynamicsCompressorNode | null = null
+let djVoiceGain: GainNode | null = null
+let activeDjSource: AudioBufferSourceNode | null = null
+let djPlayToken = 0
 let filters: BiquadFilterNode[] = []
 let deckGains: GainNode[] = []
 let connected = false
@@ -54,17 +63,21 @@ let connected = false
 let pendingGains: number[] = new Array(EQ_FREQS.length).fill(0)
 let masterVolume = 0.8
 let sleepMultiplier = 1
-let currentSinkId = ''
+let musicDucked = false
+let currentSinkId = 'default'
 let fadeCleanup: ReturnType<typeof setTimeout> | undefined
 let djFallbackTimer: ReturnType<typeof setTimeout> | undefined
-let djSpeakingActive = false
+
+const DUCK_TARGET_GAIN = 0.22 // Smoothly duck music to 22% during live DJ speech
+const DUCK_DOWN_SEC = 0.3 // 300 ms smooth fade down
+const DUCK_UP_SEC = 0.5 // 500 ms smooth restore
 
 let effectsState: AudioEffectsState = { ...DEFAULT_AUDIO_EFFECTS }
 let autoGainEnabled = true
 let autoGainLevel: AutoGainLevel = 'standard'
-let agcTimer: ReturnType<typeof setInterval> | undefined
-let agcBuffer: Float32Array | null = null
-let agcSmoothedRms = AGC_TARGET_RMS.standard
+let normalizeTimer: ReturnType<typeof setInterval> | undefined
+let rmsBuffer: Float32Array | null = null
+let smoothedRmsDb = TARGET_DBFS.standard
 
 type SinkAware = { setSinkId?: (id: string) => Promise<void> }
 type PitchAwareAudio = HTMLAudioElement & {
@@ -120,17 +133,26 @@ function createReverbImpulse(audioCtx: AudioContext, durationSec = 2.6, decay = 
   return buffer
 }
 
-function applyEffectiveVolume(): void {
+function computeDjVoiceGain(vol: number): number {
+  if (vol <= 0.001) return 0
+  return Math.max(0.45, Math.min(1.05, vol * 1.15))
+}
+
+function applyEffectiveVolume(timeConstant = 0.018): void {
   const v = Math.max(0, Math.min(1, masterVolume * sleepMultiplier))
   if (connected && ctx && masterGainNode) {
     // Keep HTMLAudioElement at unity so pre-EQ/pre-master AGC measures true track loudness
     deckA.volume = 1
     deckB.volume = 1
     const now = ctx.currentTime
-    masterGainNode.gain.setTargetAtTime(v, now, 0.018)
+    masterGainNode.gain.setTargetAtTime(v, now, timeConstant)
+    if (djVoiceGain) {
+      djVoiceGain.gain.setTargetAtTime(computeDjVoiceGain(masterVolume), now, 0.02)
+    }
   } else {
-    deckA.volume = v
-    deckB.volume = v
+    const fallbackV = Math.max(0, Math.min(1, v * (musicDucked ? DUCK_TARGET_GAIN : 1)))
+    deckA.volume = fallbackV
+    deckB.volume = fallbackV
   }
 }
 
@@ -153,59 +175,65 @@ function applyEffectsToGraph(): void {
   }
 }
 
-function applyLimiterConfig(): void {
-  if (!ctx || !limiter) return
+function applySafetyLimiterConfig(): void {
+  if (!ctx || !safetyLimiter) return
   const now = ctx.currentTime
-  if (autoGainEnabled) {
-    // Soft mastering limiter to tame peaks & prevent clipping when EQ bass is boosted
-    limiter.threshold.setTargetAtTime(-4, now, 0.05)
-    limiter.knee.setTargetAtTime(10, now, 0.05)
-    limiter.ratio.setTargetAtTime(8, now, 0.05)
-    limiter.attack.setTargetAtTime(0.004, now, 0.02)
-    limiter.release.setTargetAtTime(0.16, now, 0.05)
-  } else {
-    // Transparent bypass when Auto-Gain is switched off
-    limiter.threshold.setTargetAtTime(0, now, 0.05)
-    limiter.knee.setTargetAtTime(0, now, 0.05)
-    limiter.ratio.setTargetAtTime(1, now, 0.05)
-    if (agcGain) agcGain.gain.setTargetAtTime(1.0, now, 0.18)
+  // Gentle anti-clipping safety limiter ONLY (no aggressive compression / pumping)
+  safetyLimiter.threshold.setValueAtTime(-1.5, now)
+  safetyLimiter.knee.setValueAtTime(6, now)
+  safetyLimiter.ratio.setValueAtTime(12, now)
+  safetyLimiter.attack.setValueAtTime(0.003, now)
+  safetyLimiter.release.setValueAtTime(0.15, now)
+}
+
+function syncNormalizeBypass(): void {
+  if (!ctx || !normalizeGain) return
+  if (!autoGainEnabled) {
+    const now = ctx.currentTime
+    normalizeGain.gain.cancelScheduledValues(now)
+    normalizeGain.gain.setTargetAtTime(1.0, now, 0.25)
   }
 }
 
-function resetAgcForNewTrack(): void {
-  agcSmoothedRms = AGC_TARGET_RMS[autoGainLevel]
-  if (ctx && agcGain) {
-    agcGain.gain.setTargetAtTime(1.0, ctx.currentTime, 0.22)
+function resetNormalizeForNewTrack(): void {
+  smoothedRmsDb = TARGET_DBFS[autoGainLevel]
+  if (ctx && normalizeGain) {
+    const now = ctx.currentTime
+    normalizeGain.gain.cancelScheduledValues(now)
+    normalizeGain.gain.setTargetAtTime(1.0, now, NORMALIZE_TIME_CONSTANT)
   }
 }
 
-function startAgcLoop(): void {
-  if (agcTimer) return
-  agcTimer = setInterval(() => {
-    if (!ctx || !agcAnalyser || !agcGain || !autoGainEnabled) return
+function startNormalizeLoop(): void {
+  if (normalizeTimer) return
+  normalizeTimer = setInterval(() => {
+    if (!ctx || !rmsAnalyser || !normalizeGain || !autoGainEnabled) return
     const active = decks[activeIdx]
     if (active.paused || active.ended || active.readyState < 2) return
 
-    if (!agcBuffer || agcBuffer.length !== agcAnalyser.fftSize) {
-      agcBuffer = new Float32Array(agcAnalyser.fftSize)
+    if (!rmsBuffer || rmsBuffer.length !== rmsAnalyser.fftSize) {
+      rmsBuffer = new Float32Array(rmsAnalyser.fftSize)
     }
-    agcAnalyser.getFloatTimeDomainData(agcBuffer)
+    rmsAnalyser.getFloatTimeDomainData(rmsBuffer)
     let sumSq = 0
-    for (let i = 0; i < agcBuffer.length; i++) {
-      const s = agcBuffer[i]
+    for (let i = 0; i < rmsBuffer.length; i++) {
+      const s = rmsBuffer[i]
       sumSq += s * s
     }
-    const rms = Math.sqrt(sumSq / agcBuffer.length)
+    const rms = Math.sqrt(sumSq / rmsBuffer.length)
+    const rmsDb = rms > 1e-7 ? 20 * Math.log10(rms) : -120
 
-    // Noise gate: ignore quiet intros, breaths, or silence (< -38 dBFS) to prevent sudden volume jumps
-    if (rms < 0.014) return
+    // Silence / quiet-intro noise gate (-45 dBFS): keep current gain instead of pumping up quiet intros
+    if (rmsDb < NOISE_GATE_DBFS) return
 
-    // Exponentially smooth RMS over ~1s for natural, musical loudness leveling
-    agcSmoothedRms = agcSmoothedRms * 0.86 + rms * 0.14
-    const target = AGC_TARGET_RMS[autoGainLevel]
-    const desired = Math.max(0.38, Math.min(2.35, target / Math.max(0.015, agcSmoothedRms)))
-    agcGain.gain.setTargetAtTime(desired, ctx.currentTime, 0.45)
-  }, 120)
+    // Exponentially smooth RMS in dB domain for musical, pumping-free loudness tracking
+    smoothedRmsDb = smoothedRmsDb * 0.82 + rmsDb * 0.18
+    const targetDb = TARGET_DBFS[autoGainLevel]
+    const rawGain = Math.pow(10, (targetDb - smoothedRmsDb) / 20)
+    const targetGain = Math.max(MIN_NORMALIZE_GAIN, Math.min(MAX_NORMALIZE_GAIN, rawGain))
+
+    normalizeGain.gain.setTargetAtTime(targetGain, ctx.currentTime, NORMALIZE_TIME_CONSTANT)
+  }, NORMALIZE_INTERVAL_MS)
 }
 
 export function setAudioEffects(next: AudioEffectsState): void {
@@ -219,36 +247,82 @@ export function setAudioEffects(next: AudioEffectsState): void {
 
 export function setAutoGainConfig(enabled: boolean, level: AutoGainLevel): void {
   const prevLevel = autoGainLevel
+  const wasEnabled = autoGainEnabled
   autoGainEnabled = enabled
   autoGainLevel = level
-  if (prevLevel !== level) {
-    agcSmoothedRms = AGC_TARGET_RMS[level]
+  if (prevLevel !== level || (!wasEnabled && enabled)) {
+    smoothedRmsDb = TARGET_DBFS[level]
   }
-  applyLimiterConfig()
+  applySafetyLimiterConfig()
+  syncNormalizeBypass()
 }
 
-export async function setAudioOutputDevice(sinkId: string): Promise<boolean> {
-  currentSinkId = sinkId
-  let ok = false
+export async function enumerateAudioOutputDevices(): Promise<MediaDeviceInfo[]> {
   try {
-    if (ctx && typeof (ctx as unknown as SinkAware).setSinkId === 'function') {
-      await (ctx as unknown as SinkAware).setSinkId!(sinkId)
-      ok = true
-    }
+    if (!navigator.mediaDevices?.enumerateDevices) return []
+    const list = await navigator.mediaDevices.enumerateDevices()
+    return list.filter((d) => d.kind === 'audiooutput')
   } catch {
-    /* ignore */
+    return []
   }
-  for (const el of [...decks, djAudio]) {
-    try {
-      if (typeof (el as unknown as SinkAware).setSinkId === 'function') {
-        await (el as unknown as SinkAware).setSinkId!(sinkId)
-        ok = true
+}
+
+async function applySinkToTarget(target: SinkAware | null, rawId: string): Promise<boolean> {
+  if (!target || typeof target.setSinkId !== 'function') return false
+  const sinkArg = !rawId || rawId === 'default' ? '' : rawId
+  try {
+    await target.setSinkId(sinkArg)
+    return true
+  } catch {
+    if (sinkArg === '') {
+      try {
+        await target.setSinkId('default')
+        return true
+      } catch {
+        return false
       }
-    } catch {
-      /* ignore */
+    }
+    return false
+  }
+}
+
+export async function setAudioOutputDevice(
+  deviceId: string
+): Promise<{ appliedId: string; fellBackToDefault: boolean }> {
+  const requested = (deviceId || '').trim() || 'default'
+  let targetId = requested
+  let fellBackToDefault = false
+
+  if (targetId !== 'default') {
+    const outputs = await enumerateAudioOutputDevices()
+    if (outputs.length > 0 && !outputs.some((d) => d.deviceId === targetId)) {
+      targetId = 'default'
+      fellBackToDefault = true
     }
   }
-  return ok
+
+  const applyAll = async (id: string): Promise<boolean> => {
+    let anySucceeded = false
+    if (ctx && (await applySinkToTarget(ctx as unknown as SinkAware, id))) {
+      anySucceeded = true
+    }
+    for (const el of decks) {
+      if (await applySinkToTarget(el as unknown as SinkAware, id)) {
+        anySucceeded = true
+      }
+    }
+    return anySucceeded
+  }
+
+  const ok = await applyAll(targetId)
+  if (!ok && targetId !== 'default') {
+    targetId = 'default'
+    fellBackToDefault = true
+    await applyAll('default')
+  }
+
+  currentSinkId = targetId
+  return { appliedId: targetId, fellBackToDefault }
 }
 
 export function setSleepFadeMultiplier(mult: number): void {
@@ -256,102 +330,158 @@ export function setSleepFadeMultiplier(mult: number): void {
   applyEffectiveVolume()
 }
 
-/** Smooth Web Audio API GainNode audio ducking (25% while AI DJ speaks, 100% after). */
+/**
+ * Smooth Web Audio API music ducking via dedicated `musicDuckGain`:
+ * - `true`: ramps music down to 22% over 300 ms (music keeps playing quietly underneath!)
+ * - `false`: ramps music smoothly back to 100% over 500 ms.
+ */
 export function setMusicDucking(ducked: boolean): void {
-  ensureAudioCtx()
-  if (!ctx || !musicDuckGain) return
-  const now = ctx.currentTime
-  const g = musicDuckGain.gain
-  g.cancelScheduledValues(now)
-  g.setValueAtTime(g.value, now)
-  g.linearRampToValueAtTime(ducked ? 0.25 : 1.0, now + (ducked ? 0.45 : 0.65))
+  musicDucked = ducked
+  if (connected && ctx && musicDuckGain) {
+    const now = ctx.currentTime
+    const param = musicDuckGain.gain
+    const curVal = Number.isFinite(param.value) ? param.value : ducked ? 1.0 : DUCK_TARGET_GAIN
+    param.cancelScheduledValues(now)
+    param.setValueAtTime(curVal, now)
+    param.linearRampToValueAtTime(ducked ? DUCK_TARGET_GAIN : 1.0, now + (ducked ? DUCK_DOWN_SEC : DUCK_UP_SEC))
+  } else {
+    applyEffectiveVolume()
+  }
+}
+
+function stopActiveDjSourceOnly(): void {
+  clearTimeout(djFallbackTimer)
+  const src = activeDjSource
+  activeDjSource = null
+  if (src) {
+    src.onended = null
+    try {
+      src.stop()
+    } catch {
+      /* already stopped */
+    }
+    try {
+      src.disconnect()
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 export function stopDjVoice(): void {
-  clearTimeout(djFallbackTimer)
-  djSpeakingActive = false
-  try {
-    djAudio.pause()
-    djAudio.removeAttribute('src')
-    djAudio.load()
-  } catch {
-    /* ignore */
-  }
-  try {
-    window.speechSynthesis?.cancel()
-  } catch {
-    /* ignore */
-  }
+  djPlayToken++
+  stopActiveDjSourceOnly()
   setMusicDucking(false)
 }
 
+function extractSpeechArrayBuffer(speech: DjSpeechResponse): ArrayBuffer | null {
+  if (speech.audio && speech.audio.byteLength > 0) {
+    const copy = new Uint8Array(speech.audio.byteLength)
+    copy.set(speech.audio)
+    return copy.buffer
+  }
+  const url = speech.audioDataUrl || ''
+  const marker = ';base64,'
+  const idx = url.indexOf(marker)
+  if (idx !== -1) {
+    try {
+      const b64 = url.slice(idx + marker.length)
+      const bin = atob(b64)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i)
+      }
+      return bytes.buffer
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * Plays synthesized Edge Neural TTS MP3 via Web Audio API (`decodeAudioData` -> `AudioBufferSourceNode`)
+ * through a dedicated radio voice chain (90 Hz highpass -> broadcast compressor -> djVoiceGain -> destination)
+ * with smooth 300 ms duck-down / 500 ms restore on `musicDuckGain`.
+ * Never overlaps previous speech and never falls back to robotic Web Speech API.
+ */
 export function playDjVoice(
   speech: DjSpeechResponse,
   onStart: () => void,
   onEnd: () => void
 ): void {
-  stopDjVoice()
-  djSpeakingActive = true
+  const token = ++djPlayToken
+  stopActiveDjSourceOnly()
+
+  const rawBuffer = extractSpeechArrayBuffer(speech)
+  if (!rawBuffer) {
+    setMusicDucking(false)
+    onEnd()
+    return
+  }
+
   let finished = false
   const finish = (): void => {
     if (finished) return
     finished = true
     clearTimeout(djFallbackTimer)
-    djSpeakingActive = false
-    setMusicDucking(false)
+    if (token === djPlayToken) {
+      activeDjSource = null
+      setMusicDucking(false)
+    }
     onEnd()
   }
 
-  const speakFallback = (): void => {
-    if (finished || typeof window.speechSynthesis === 'undefined') {
-      finish()
-      return
-    }
+  void (async () => {
     try {
-      window.speechSynthesis.cancel()
-      const utter = new SpeechSynthesisUtterance(speech.text)
-      utter.lang = 'ru-RU'
-      utter.rate = 1.04
-      utter.volume = Math.max(0.7, masterVolume)
-      const voices = window.speechSynthesis.getVoices()
-      const ruVoices = voices.filter((v) => /ru/i.test(v.lang))
-      if (ruVoices.length) {
-        const wantFemale = speech.voice === 'female'
-        const picked =
-          ruVoices.find((v) =>
-            wantFemale ? /irina|svetlana|milena|katya|female|жен/i.test(v.name) : /pavel|dmitry|yuri|male|муж/i.test(v.name)
-          ) ?? ruVoices[0]
-        utter.voice = picked
+      ensureAudioCtx()
+      if (!ctx || !djHighpass) {
+        finish()
+        return
       }
-      utter.onend = finish
-      utter.onerror = finish
+      if (ctx.state === 'suspended') {
+        await ctx.resume()
+      }
+      if (token !== djPlayToken) return
+
+      const audioBuffer = await ctx.decodeAudioData(rawBuffer.slice(0))
+      if (token !== djPlayToken) return
+
+      const source = ctx.createBufferSource()
+      source.buffer = audioBuffer
+      source.connect(djHighpass)
+      activeDjSource = source
+
+      const activeDeck = decks[activeIdx]
+      const isMusicPlaying = !activeDeck.paused && !activeDeck.ended
+      const leadInSec = isMusicPlaying ? 0.18 : 0
+
+      // Smoothly duck music down to 22% over 300 ms right as speech enters
       setMusicDucking(true)
       onStart()
-      window.speechSynthesis.speak(utter)
-      djFallbackTimer = setTimeout(finish, 20000)
-    } catch {
-      finish()
-    }
-  }
 
-  if (speech.audioDataUrl) {
-    setMusicDucking(true)
-    onStart()
-    djAudio.volume = Math.max(0.75, Math.min(1, masterVolume + 0.15))
-    djAudio.src = speech.audioDataUrl
-    djAudio.onended = finish
-    djAudio.onerror = () => {
-      if (djSpeakingActive) speakFallback()
-      else finish()
+      source.onended = () => {
+        if (token === djPlayToken) {
+          finish()
+        }
+      }
+      source.start(ctx.currentTime + leadInSec)
+
+      const safetyMs = Math.max(4000, Math.ceil((audioBuffer.duration + leadInSec + 2.5) * 1000))
+      djFallbackTimer = setTimeout(() => {
+        if (token === djPlayToken) {
+          stopActiveDjSourceOnly()
+          finish()
+        }
+      }, safetyMs)
+    } catch {
+      // Silently skip audio on decode/playback error and restore music volume immediately
+      if (token === djPlayToken) {
+        stopActiveDjSourceOnly()
+        finish()
+      }
     }
-    djAudio.play().catch(() => {
-      if (djSpeakingActive) speakFallback()
-      else finish()
-    })
-    djFallbackTimer = setTimeout(finish, 22000)
-  } else {
-    speakFallback()
-  }
+  })()
 }
 
 export function getActiveAudio(): HTMLAudioElement {
@@ -372,11 +502,11 @@ export function ensureAudioCtx(): AnalyserNode | null {
       analyser.fftSize = 128
       analyser.smoothingTimeConstant = 0.78
 
-      // Pre-EQ / Pre-Master RMS analyser for Auto-Gain Control (AGC)
-      agcAnalyser = ctx.createAnalyser()
-      agcAnalyser.fftSize = 2048
-      agcGain = ctx.createGain()
-      agcGain.gain.value = 1
+      // Post-EQ / Pre-Normalize RMS analyser + smooth NormalizeGainNode
+      rmsAnalyser = ctx.createAnalyser()
+      rmsAnalyser.fftSize = 2048
+      normalizeGain = ctx.createGain()
+      normalizeGain.gain.value = 1
 
       // 10-band equalizer
       filters = EQ_FREQS.map((f, i) => {
@@ -407,8 +537,8 @@ export function ensureAudioCtx(): AnalyserNode | null {
       lfo8dDepth.connect(panner8d.pan)
       lfo8d.start()
 
-      // Soft peak limiter / compressor (protects against EQ bass boost clipping)
-      limiter = ctx.createDynamicsCompressor()
+      // Gentle anti-clipping safety limiter (DynamicsCompressorNode)
+      safetyLimiter = ctx.createDynamicsCompressor()
 
       // Crossfade deck gains, AI DJ ducking gain, and final master volume gain
       deckGains = decks.map((_, i) => {
@@ -417,37 +547,54 @@ export function ensureAudioCtx(): AnalyserNode | null {
         return g
       })
       musicDuckGain = ctx.createGain()
-      musicDuckGain.gain.value = 1
+      musicDuckGain.gain.value = musicDucked ? DUCK_TARGET_GAIN : 1
       masterGainNode = ctx.createGain()
       masterGainNode.gain.value = Math.max(0, Math.min(1, masterVolume * sleepMultiplier))
+
+      // Dedicated radio voice processing chain: highpass ~90 Hz -> broadcast compressor -> djVoiceGain -> destination
+      djHighpass = ctx.createBiquadFilter()
+      djHighpass.type = 'highpass'
+      djHighpass.frequency.value = 90
+      djHighpass.Q.value = 0.7
+
+      djCompressor = ctx.createDynamicsCompressor()
+      djCompressor.threshold.value = -18
+      djCompressor.knee.value = 18
+      djCompressor.ratio.value = 3.5
+      djCompressor.attack.value = 0.005
+      djCompressor.release.value = 0.15
+
+      djVoiceGain = ctx.createGain()
+      djVoiceGain.gain.value = computeDjVoiceGain(masterVolume)
+
+      djHighpass.connect(djCompressor)
+      djCompressor.connect(djVoiceGain)
+      djVoiceGain.connect(ctx.destination)
     }
 
     if (
       !connected &&
       analyser &&
-      agcAnalyser &&
-      agcGain &&
+      rmsAnalyser &&
+      normalizeGain &&
       dryGain &&
       wetGain &&
       reverbConvolver &&
       panner8d &&
-      limiter &&
+      safetyLimiter &&
       musicDuckGain &&
       masterGainNode
     ) {
-      // Decks -> DeckGains -> Pre-EQ AGC Analyser -> AGC Gain -> 10-Band EQ
+      // Clean chain: Source (Decks + Crossfade) -> 10-Band EQ -> FX -> NormalizeGainNode -> SafetyLimiter -> Ducking -> MasterGainNode -> Destination
       for (let i = 0; i < decks.length; i++) {
         const src = ctx.createMediaElementSource(decks[i])
         src.connect(deckGains[i])
-        deckGains[i].connect(agcAnalyser)
+        deckGains[i].connect(filters[0])
       }
-      agcAnalyser.connect(agcGain)
-      agcGain.connect(filters[0])
       for (let i = 0; i < filters.length - 1; i++) {
         filters[i].connect(filters[i + 1])
       }
 
-      // 10-Band EQ -> Dry/Wet Reverb -> 8D StereoPanner -> Limiter -> AI DJ Ducking -> Master Volume -> Analyser -> Output
       const eqOut = filters[filters.length - 1]
       eqOut.connect(dryGain)
       eqOut.connect(reverbConvolver)
@@ -455,21 +602,31 @@ export function ensureAudioCtx(): AnalyserNode | null {
       dryGain.connect(panner8d)
       wetGain.connect(panner8d)
 
-      panner8d.connect(limiter)
-      limiter.connect(musicDuckGain)
+      // Feed-forward RMS measurement tap right before NormalizeGainNode (no feedback loop / pumping)
+      panner8d.connect(rmsAnalyser)
+      panner8d.connect(normalizeGain)
+
+      normalizeGain.connect(safetyLimiter)
+      safetyLimiter.connect(musicDuckGain)
       musicDuckGain.connect(masterGainNode)
       masterGainNode.connect(analyser)
       analyser.connect(ctx.destination)
 
       connected = true
       applyEffectiveVolume()
-      applyLimiterConfig()
+      applySafetyLimiterConfig()
+      syncNormalizeBypass()
       applyEffectsToGraph()
-      startAgcLoop()
+      startNormalizeLoop()
     }
     if (ctx.state === 'suspended') void ctx.resume()
-    if (currentSinkId && typeof (ctx as unknown as SinkAware).setSinkId === 'function') {
-      void (ctx as unknown as SinkAware).setSinkId!(currentSinkId).catch(() => undefined)
+    if (currentSinkId && currentSinkId !== 'default') {
+      void applySinkToTarget(ctx as unknown as SinkAware, currentSinkId).then((ok) => {
+        if (!ok) {
+          currentSinkId = 'default'
+          void applySinkToTarget(ctx as unknown as SinkAware, 'default')
+        }
+      })
     }
     return analyser
   } catch {
@@ -513,7 +670,7 @@ function buildEqualPowerFadeIn(): Float32Array {
 export function playImmediate(url: string, onFail: () => void, onMicroFadeDone?: () => void): void {
   clearTimeout(fadeCleanup)
   ensureAudioCtx()
-  resetAgcForNewTrack()
+  resetNormalizeForNewTrack()
 
   const prevIdx: 0 | 1 = activeIdx
   const prevEl = decks[prevIdx]
@@ -588,7 +745,7 @@ export function crossfadeTo(
   }
   clearTimeout(fadeCleanup)
   ensureAudioCtx()
-  resetAgcForNewTrack()
+  resetNormalizeForNewTrack()
   const prevIdx: 0 | 1 = activeIdx
   const nextIdx: 0 | 1 = activeIdx === 0 ? 1 : 0
   activeIdx = nextIdx

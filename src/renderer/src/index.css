@@ -2,6 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-blur: 16px;
+  --bg-dim: 0.55;
+  --glass-opacity: 0.55;
+}
+
 @layer base {
   html,
   body,
@@ -18,6 +24,19 @@
   html.mini-mode #root {
     background: transparent !important;
   }
+}
+
+/* Dynamic translucent Glassmorphism surfaces when Custom GIF/Photo Background is enabled */
+html.has-custom-bg .wave-glass-panel {
+  background-color: rgba(12, 12, 16, var(--glass-opacity, 0.55)) !important;
+  backdrop-filter: blur(22px) saturate(130%);
+  -webkit-backdrop-filter: blur(22px) saturate(130%);
+}
+
+html.has-custom-bg .wave-glass-modal {
+  background-color: rgba(12, 12, 16, min(0.92, calc(var(--glass-opacity, 0.55) + 0.22))) !important;
+  backdrop-filter: blur(28px) saturate(135%);
+  -webkit-backdrop-filter: blur(28px) saturate(135%);
 }
 
 /* Thin rounded semi-transparent scrollbars (6px) */
@@ -37,7 +56,7 @@
   background: rgba(255, 255, 255, 0.35);
 }
 
-/* High-contrast seekbar & volume sliders */
+/* Spotify-style seekbar & volume sliders */
 input[type='range'].wave-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -51,26 +70,29 @@ input[type='range'].wave-slider::-webkit-slider-runnable-track {
 input[type='range'].wave-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   border-radius: 9999px;
   background: #ffffff;
-  box-shadow: 0 0 10px rgba(0, 0, 0, 0.85), 0 0 8px rgba(0, 245, 212, 0.55);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
   margin-top: -4px;
   opacity: 0;
-  transform: scale(0.85);
+  transform: scale(0.8);
   transition: opacity 0.15s ease, transform 0.15s ease;
 }
 .slider-group:hover input[type='range'].wave-slider::-webkit-slider-thumb,
-input[type='range'].wave-slider:active::-webkit-slider-thumb,
 input[type='range'].wave-slider:focus-visible::-webkit-slider-thumb {
   opacity: 1;
   transform: scale(1);
 }
+input[type='range'].wave-slider:active::-webkit-slider-thumb {
+  opacity: 1;
+  transform: scale(1.18);
+}
 input[type='range'].mini-slider::-webkit-slider-thumb {
   width: 10px;
   height: 10px;
-  margin-top: -2px;
+  margin-top: -3px;
 }
 
 /* Vertical EQ sliders with bright contrast */
@@ -201,4 +223,65 @@ input[type='range'].eq-slider::-webkit-slider-thumb {
 }
 .jam-reaction-float {
   animation: float-reaction 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* New Year Theme: soft bokeh garland & star shimmer */
+@keyframes ny-twinkle {
+  0%, 100% {
+    opacity: 0.38;
+    transform: scale(0.86);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+}
+@keyframes ny-orb-drift {
+  0%, 100% {
+    opacity: 0.28;
+    transform: translateY(0px) scale(0.95);
+  }
+  50% {
+    opacity: 0.62;
+    transform: translateY(-10px) scale(1.08);
+  }
+}
+@keyframes ny-star-pulse {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+.ny-twinkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation-name: ny-twinkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+.ny-orb-drift {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation-name: ny-orb-drift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+.ny-star-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ny-star-pulse 3.6s ease-in-out infinite;
+}
+.ny-paused,
+.ny-paused * {
+  animation-play-state: paused !important;
+}
+
+/* Smooth 60 FPS scrolling for large track lists by skipping offscreen layout & paint */
+.track-row-opt {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }

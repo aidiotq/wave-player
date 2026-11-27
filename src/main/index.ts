@@ -9,21 +9,40 @@ import {
   net,
   protocol,
   screen,
+  session,
   shell,
   Tray
 } from 'electron'
-import { createReadStream, existsSync, statSync } from 'fs'
-import { extname, join } from 'path'
+import {
+  copyFileSync,
+  cpSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync
+} from 'fs'
+import { basename, extname, join, resolve } from 'path'
 import { Readable } from 'stream'
 import { pathToFileURL } from 'url'
 import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '../config/supabase'
 import type {
   AppSettings,
+  ArtistSummary,
   AudioQuality,
   BlacklistEntityType,
   CloudBookmarkInput,
   CloudIntegrationRecord,
   DiscordPresencePayload,
+  DjAlbumIpcResult,
+  DjAlbumRequest,
+  DjChatIpcResult,
+  DjChatRequest,
+  DjKeyTestRequest,
+  DjListModelsRequest,
+  DjPersona,
   DjSpeechRequest,
   IntegrationProvider,
   JamTrackMeta,
@@ -33,15 +52,21 @@ import type {
   PlayEvent,
   SuperWaveMix,
   Track,
+  TrackRadioStation,
+  TtsSynthesizeRequest,
+  UpdatePlaylistPayload,
   WaveOptions,
   WaveSource
 } from '../shared/types'
 import {
   addTrackBookmark,
   addWaveBlacklist,
+  closeDb,
   db,
   deleteLocalPlaylist,
   deleteTrackBookmark,
+  followArtist,
+  getLocalPlaylistById,
   getLocalPlaylistTracks,
   getLocalTasteSummary,
   getSettings,
@@ -49,12 +74,21 @@ import {
   hydrateTracks,
   likeTracksBatch,
   listAllTrackBookmarks,
+  listFollowedArtists,
   listLocalPlaylists,
+  listRecentRadios,
   listTrackBookmarks,
   listWaveBlacklist,
   mergeCloudBookmarks,
+  recordDjPlayedTrack,
+  removeTrackFromLocalPlaylist,
   removeWaveBlacklist,
+  saveLocalPlaylist,
+  saveRecentRadio,
+  setDjApiKey,
   toTrack,
+  unfollowArtist,
+  updateLocalPlaylist,
   updateSettings,
   upsertTracks
 } from './db'
@@ -62,10 +96,19 @@ import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { scanFolder, coversDir } from './scanner'
 import { applyEvent, moodMix, waveNext } from './recommend'
-import { parseWavePrompt } from './wavePrompt'
+import { generateArtistRadio, generateTrackRadio } from './trackRadio'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
 import { fetchLyrics, searchByLyrics } from './lyrics'
-import { generateDjSpeech } from './aiDj'
+import {
+  generateDjAlbum,
+  generateDjSpeech,
+  listDjModels,
+  runDjChat,
+  synthesizeDjTts,
+  testDjApiKey,
+  WaveBuiltinLimitError
+} from './aiDj'
+import { synthesizeEdgeTts } from './tts'
 import {
   createSpotifyPlaylistWithTracks,
   fetchSpotifyLikedTracks,
@@ -79,6 +122,7 @@ import {
   onSpotifyStatusChange,
   restoreSpotifyCredentials,
   searchSpotifyTrackId,
+  searchSpotifyTracks,
   stopSpotifyServer,
   syncSpotifyLike,
   syncSpotifyLikeBatch
@@ -101,6 +145,7 @@ import {
   resolveSoundCloudStream,
   restoreSoundCloudCredentials,
   searchSoundCloudTrack,
+  searchSoundCloudTracks,
   syncSoundCloudLike,
   syncSoundCloudLikeBatch
 } from './soundcloudAuth'
@@ -121,7 +166,9 @@ import {
   offlineCoversDir
 } from './offlineCache'
 import {
+  hasValidImageMagicBytes,
   isAllowedAudioFile,
+  isAllowedBgFile,
   isAllowedImageFile,
   isPathInsideDir,
   openSafeExternalUrl,
@@ -137,11 +184,10 @@ import {
 } from './discordRpc'
 import {
   checkForUpdates,
-  downloadUpdate,
   getUpdateStatus,
   initAutoUpdater,
   installUpdate,
-  onUpdateStatusChange
+  stopAutoUpdater
 } from './updater'
 import {
   createYandexPlaylistWithTracks,
@@ -161,12 +207,73 @@ import {
   resolveYandexStreamUrl,
   restoreYandexCredentials,
   searchYandexTrack,
+  searchYandexTracks,
   syncYandexLike,
   syncYandexLikeBatch
 } from './yandexAuth'
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.wave.player')
+}
+app.setName('Wave')
+
 app.commandLine.appendSwitch('disable-features', 'MediaSessionService,HardwareMediaKeyHandling')
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
+
+/**
+ * One-time safe migration from legacy userData folders ("Wave Player" / "wave-player")
+ * into the canonical "Wave" userData directory so followed artists, playlists, likes,
+ * settings, and encrypted keys are preserved seamlessly after renaming the app to "Wave".
+ */
+function migrateLegacyUserData(): void {
+  try {
+    const targetDir = app.getPath('userData')
+    const targetDb = join(targetDir, 'wave.db')
+    if (existsSync(targetDb)) return
+
+    const appDataDir = app.getPath('appData')
+    const legacyCandidates = ['Wave Player', 'wave-player']
+      .map((name) => join(appDataDir, name))
+      .filter((dir) => dir.toLowerCase() !== targetDir.toLowerCase() && existsSync(join(dir, 'wave.db')))
+      .sort((a, b) => {
+        try {
+          return statSync(join(b, 'wave.db')).mtimeMs - statSync(join(a, 'wave.db')).mtimeMs
+        } catch {
+          return 0
+        }
+      })
+
+    const sourceDir = legacyCandidates[0]
+    if (!sourceDir) return
+
+    if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true })
+    const itemsToCopy = [
+      'wave.db',
+      'wave.db-wal',
+      'wave.db-shm',
+      'ai-dj-key.bin',
+      'spotify-auth.bin',
+      'yandex-auth.bin',
+      'soundcloud-auth.bin',
+      'playlist_covers',
+      'custom_bg',
+      'covers',
+      'offline_cache'
+    ]
+    for (const item of itemsToCopy) {
+      const src = join(sourceDir, item)
+      const dest = join(targetDir, item)
+      if (!existsSync(src) || existsSync(dest)) continue
+      try {
+        cpSync(src, dest, { recursive: true, force: false, errorOnExist: false })
+      } catch {
+        /* ignore individual locked/missing file */
+      }
+    }
+  } catch {
+    /* migration is best-effort and must never block startup */
+  }
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -191,7 +298,11 @@ const ALLOWED_EXTERNAL_HOSTS = [
   'ko-fi.com',
   'github.com',
   'discord.com',
-  'soundcloud.com'
+  'soundcloud.com',
+  'aistudio.google.com',
+  'console.groq.com',
+  'platform.openai.com',
+  'openrouter.ai'
 ] as const
 
 function lockWindowNavigation(bw: BrowserWindow): void {
@@ -282,7 +393,67 @@ async function assertTelegramAccessUnlocked(): Promise<void> {
   }
 }
 
+const CUSTOM_BG_MAX_BYTES = 30 * 1024 * 1024 // 30 MB limit for custom GIF/image backgrounds
+const PLAYLIST_COVER_MAX_BYTES = 10 * 1024 * 1024 // 10 MB limit for custom playlist covers
+const approvedPlaylistCoverPaths = new Set<string>()
+
+function customBgDir(): string {
+  const dir = join(app.getPath('userData'), 'custom_bg')
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function playlistCoversDir(): string {
+  const dir = join(app.getPath('userData'), 'playlist_covers')
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function removePlaylistCoverFiles(playlistId: number): void {
+  const dir = playlistCoversDir()
+  const prefix = `pl_${playlistId}_`
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (!entry.startsWith(prefix)) continue
+      const target = resolveSafeChildPath(dir, entry)
+      if (target && isPathInsideDir(target, dir) && existsSync(target)) {
+        try {
+          unlinkSync(target)
+        } catch {
+          /* ignore locked file */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearCustomBgFiles(): void {
+  const dir = customBgDir()
+  try {
+    for (const entry of readdirSync(dir)) {
+      const target = resolveSafeChildPath(dir, entry)
+      if (target && isPathInsideDir(target, dir) && existsSync(target)) {
+        try {
+          unlinkSync(target)
+        } catch {
+          /* ignore locked file */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function iconPath(): string | undefined {
+  if (process.platform === 'win32') {
+    const ico = app.isPackaged
+      ? join(process.resourcesPath, 'icon.ico')
+      : join(app.getAppPath(), 'build', 'icon.ico')
+    if (existsSync(ico)) return ico
+  }
   const p = app.isPackaged
     ? join(process.resourcesPath, 'icon.png')
     : join(app.getAppPath(), 'resources', 'icon.png')
@@ -308,10 +479,21 @@ function showMainWindow(): void {
     mw.close()
     win?.webContents.send('mini:open', false)
   }
+  if (!win || win.isDestroyed()) {
+    createWindow()
+  }
   if (!win) return
   if (win.isMinimized()) win.restore()
-  win.show()
-  win.focus()
+  if (!win.isVisible()) win.show()
+  win.moveTop()
+  if (process.platform === 'win32') {
+    win.setAlwaysOnTop(true)
+    win.focus()
+    win.setAlwaysOnTop(false)
+  } else {
+    app.focus({ steal: true })
+    win.focus()
+  }
 }
 
 function openMiniPlayer(): void {
@@ -349,7 +531,7 @@ function openMiniPlayer(): void {
     fullscreenable: false,
     autoHideMenuBar: true,
     icon: iconPath(),
-    title: 'Wave Player Mini',
+    title: 'Wave Mini',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -404,10 +586,10 @@ function createTray(): void {
   const p = iconPath()
   const img = p ? nativeImage.createFromPath(p).resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
   tray = new Tray(img)
-  tray.setToolTip('Wave Player')
+  tray.setToolTip('Wave')
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: 'Показать окно', click: () => showMainWindow() },
+      { label: 'Показать Wave', click: () => showMainWindow() },
       { label: 'Мини-плеер поверх окон', click: () => openMiniPlayer() },
       { type: 'separator' },
       { label: 'Пауза / Воспроизвести', click: () => win?.webContents.send('media', 'play-pause') },
@@ -437,7 +619,7 @@ function createWindow(): void {
     backgroundColor: '#09090b',
     autoHideMenuBar: true,
     icon: iconPath(),
-    title: 'Wave Player',
+    title: 'Wave',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -451,6 +633,10 @@ function createWindow(): void {
   lockWindowNavigation(win)
   win.on('maximize', () => win?.webContents.send('win:maximized', true))
   win.on('unmaximize', () => win?.webContents.send('win:maximized', false))
+  win.on('minimize', () => win?.webContents.send('win:hidden', true))
+  win.on('hide', () => win?.webContents.send('win:hidden', true))
+  win.on('restore', () => win?.webContents.send('win:hidden', false))
+  win.on('show', () => win?.webContents.send('win:hidden', false))
   win.on('close', (e) => {
     if (!isQuitting && getSettings().minimizeToTray) {
       e.preventDefault()
@@ -481,7 +667,9 @@ const MIME: Record<string, string> = {
   '.webm': 'audio/webm',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg'
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp'
 }
 
 function serveFile(path: string, req: Request): Response {
@@ -515,6 +703,37 @@ function serveFile(path: string, req: Request): Response {
   })
 }
 
+function registerSecurityHeaders(): void {
+  const prodCsp = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' wave: https: data: blob:",
+    "media-src 'self' wave: blob: data: https:",
+    "connect-src 'self' wave: blob: https://*.supabase.co wss://*.supabase.co https://*.peerjs.com wss://*.peerjs.com https://api.deezer.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'"
+  ].join('; ')
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const isAppDoc = details.resourceType === 'mainFrame' && details.url.startsWith('file://')
+    if (!isAppDoc) {
+      callback({ cancel: false })
+      return
+    }
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [prodCsp],
+        'X-Content-Type-Options': ['nosniff']
+      }
+    })
+  })
+}
+
 function registerProtocol(): void {
   protocol.handle('wave', async (req) => {
     if (req.method === 'OPTIONS') {
@@ -538,6 +757,18 @@ function registerProtocol(): void {
       if (u.hostname === 'offline-cover') {
         const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
         const safeCover = resolveSafeChildPath(offlineCoversDir(), rawName)
+        if (!safeCover || !isAllowedImageFile(safeCover)) return new Response('forbidden', { status: 403 })
+        return serveFile(safeCover, req)
+      }
+      if (u.hostname === 'custom-bg') {
+        const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
+        const safeBg = resolveSafeChildPath(customBgDir(), rawName)
+        if (!safeBg || !isAllowedBgFile(safeBg)) return new Response('forbidden', { status: 403 })
+        return serveFile(safeBg, req)
+      }
+      if (u.hostname === 'playlist-cover') {
+        const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
+        const safeCover = resolveSafeChildPath(playlistCoversDir(), rawName)
         if (!safeCover || !isAllowedImageFile(safeCover)) return new Response('forbidden', { status: 403 })
         return serveFile(safeCover, req)
       }
@@ -652,13 +883,45 @@ function registerIpc(): void {
     ipcMain.handle(name, (_e, ...a) => fn(...a))
   }
 
-  h('search', async (q: string) => {
-    const [deezer, youtube] = await Promise.all([dz.search(q), yt.searchYoutube(q)])
-    return { deezer: hydrateTracks(deezer), youtube: hydrateTracks(youtube) }
+  h('search', async (q: string, opts?: { limit?: number; offset?: number }) => {
+    const cleanQ = typeof q === 'string' ? q.trim().slice(0, 200) : ''
+    if (!cleanQ) return { artists: [], deezer: [], youtube: [], hasMore: false, nextOffset: 0, total: 0 }
+    const safeLimit = Math.max(10, Math.min(50, Math.round(Number(opts?.limit) || 30)))
+    const safeOffset = Math.max(0, Math.min(2000, Math.round(Number(opts?.offset) || 0)))
+
+    if (safeOffset > 0) {
+      const page = await dz.searchTracksPage(cleanQ, safeLimit, safeOffset)
+      return {
+        artists: [],
+        deezer: hydrateTracks(page.tracks),
+        youtube: [],
+        hasMore: page.hasMore,
+        nextOffset: page.nextOffset,
+        total: page.total
+      }
+    }
+
+    const [artists, page, youtube] = await Promise.all([
+      dz.searchArtists(cleanQ, 8).catch(() => []),
+      dz.searchTracksPage(cleanQ, safeLimit, 0),
+      yt.searchYoutube(cleanQ)
+    ])
+    return {
+      artists,
+      deezer: hydrateTracks(page.tracks),
+      youtube: hydrateTracks(youtube),
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+      total: page.total
+    }
   })
   h('chart', async () => hydrateTracks(await dz.chart()))
   h('chartPlaylists', () => dz.chartPlaylists())
-  h('playlistTracks', async (id: number) => hydrateTracks(await dz.playlistTracks(id)))
+  h('playlistTracks', async (id: number) => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (!Number.isSafeInteger(cleanId) || cleanId <= 0) return []
+    return hydrateTracks(await dz.playlistTracks(cleanId))
+  })
   h('upsert', (t: Track[]) => upsertTracks(sanitizeRendererTracks(t)))
   h('library', () =>
     db()
@@ -715,22 +978,95 @@ function registerIpc(): void {
     return likeTracksBatch(safeTracks)
   })
   h('record', async (id: string, listened: number, duration: number, event: PlayEvent) => {
+    const cleanId = typeof id === 'string' ? id.trim().slice(0, 200) : ''
+    if (!cleanId) return
+    const safeListened = Number.isFinite(Number(listened)) ? Math.max(0, Number(listened)) : 0
+    const safeDuration = Number.isFinite(Number(duration)) ? Math.max(0, Number(duration)) : 0
     db()
       .prepare('INSERT INTO play_history(track_id,played_at,listened,duration,event) VALUES(?,?,?,?,?)')
-      .run(id, Date.now(), listened, duration, event)
-    const t = getTrack(id)
-    if (t && event !== 'partial') await applyEvent(t, event)
+      .run(cleanId, Date.now(), safeListened, safeDuration, typeof event === 'string' ? event.slice(0, 32) : 'partial')
+    const t = getTrack(cleanId)
+    if (t) {
+      recordDjPlayedTrack(t.artist, t.title)
+      if (event !== 'partial') await applyEvent(t, event)
+    }
   })
-  h('waveNext', (count: number, exclude: string[], source?: WaveSource, mix?: SuperWaveMix, opts?: WaveOptions) =>
-    waveNext(count, exclude, source, mix, opts)
-  )
-  h('parseWavePrompt', (prompt: string) => parseWavePrompt(prompt))
+  h('waveNext', (count: number, exclude: string[], source?: WaveSource, mix?: SuperWaveMix, opts?: WaveOptions) => {
+    const safeCount = Math.max(1, Math.min(30, Math.round(Number(count) || 9)))
+    const safeExclude = (Array.isArray(exclude) ? exclude : [])
+      .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 200)
+      .slice(0, 500)
+    return waveNext(safeCount, safeExclude, source, mix, opts)
+  })
   h('listWaveBlacklist', () => listWaveBlacklist())
-  h('addWaveBlacklist', (entityType: BlacklistEntityType, entityKey: string, displayName: string) =>
-    addWaveBlacklist(entityType, entityKey, displayName)
-  )
-  h('removeWaveBlacklist', (id: number) => removeWaveBlacklist(id))
-  h('djSpeak', (req: DjSpeechRequest) => generateDjSpeech(req))
+  h('addWaveBlacklist', (entityType: BlacklistEntityType, entityKey: string, displayName: string) => {
+    const safeType: BlacklistEntityType = entityType === 'artist' ? 'artist' : 'track'
+    return addWaveBlacklist(safeType, String(entityKey ?? '').slice(0, 200), String(displayName ?? '').slice(0, 200))
+  })
+  h('removeWaveBlacklist', (id: number) => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (cleanId > 0) removeWaveBlacklist(cleanId)
+  })
+  h('dj:save-key', (apiKey: string) => {
+    const raw = typeof apiKey === 'string' ? apiKey.trim() : ''
+    if (raw.length > 512) throw new Error('API-ключ превышает допустимую длину')
+    return setDjApiKey(raw)
+  })
+  h('dj:test-key', (req?: DjKeyTestRequest) => testDjApiKey(req))
+  h('dj:list-models', (req?: DjListModelsRequest) => listDjModels(req))
+  h('dj:chat', async (req: DjChatRequest): Promise<DjChatIpcResult> => {
+    try {
+      const data = await runDjChat(req)
+      return { ok: true, ...data }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err || 'Не удалось получить ответ от AI Диджея')
+      if (err instanceof WaveBuiltinLimitError) {
+        return {
+          ok: false,
+          error: message,
+          limitExceeded: true,
+          openSettingsCta: true,
+          remainingRequests: 0
+        }
+      }
+      return { ok: false, error: message }
+    }
+  })
+  h('dj:generate-album', async (req: DjAlbumRequest): Promise<DjAlbumIpcResult> => {
+    try {
+      const data = await generateDjAlbum(req)
+      return { ok: true, ...data }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err || 'Не удалось собрать DJ-альбом')
+      if (err instanceof WaveBuiltinLimitError) {
+        return {
+          ok: false,
+          error: message,
+          limitExceeded: true,
+          openSettingsCta: true,
+          remainingRequests: 0
+        }
+      }
+      return { ok: false, error: message }
+    }
+  })
+  h('dj:speak', (req: DjSpeechRequest) => generateDjSpeech(req))
+  h('dj:tts', (text: string, persona?: DjPersona) => synthesizeDjTts(typeof text === 'string' ? text : '', persona))
+  h('tts:synthesize', (req: TtsSynthesizeRequest) => {
+    if (!req || typeof req !== 'object') {
+      return { ok: false, audio: null, audioDataUrl: null, error: 'Некорректные параметры синтеза речи' }
+    }
+    return synthesizeEdgeTts({
+      text: typeof req.text === 'string' ? req.text.slice(0, 2000) : '',
+      voice: typeof req.voice === 'string' ? req.voice.slice(0, 64) : undefined,
+      rate: typeof req.rate === 'string' ? req.rate.slice(0, 16) : undefined
+    })
+  })
+  h('dj:record-played', (track: { artist?: string; title?: string }) => {
+    if (track && typeof track === 'object') {
+      recordDjPlayedTrack(String(track.artist || ''), String(track.title || ''))
+    }
+  })
   h('prefetch', async (t: Track) => {
     const safeTrack = sanitizeRendererTracks([t])[0]
     if (!safeTrack) return false
@@ -777,13 +1113,71 @@ function registerIpc(): void {
       return false
     }
   })
-  h('getSettings', () => getSettings())
+  h('getSettings', () => {
+    const cur = getSettings()
+    if (cur.customBgFile) {
+      const safeBg = resolveSafeChildPath(customBgDir(), cur.customBgFile)
+      if (!safeBg || !existsSync(safeBg)) {
+        return updateSettings({ customBgFile: '', customBgEnabled: false, customBgVersion: 0 })
+      }
+    }
+    return cur
+  })
   h('updateSettings', (patch: Partial<AppSettings>) => {
     const next = updateSettings(patch)
     if (patch.discordRpcEnabled !== undefined) {
       void refreshDiscordRpcSettings()
     }
     return next
+  })
+  h('bg:select-file', async () => {
+    if (!win) return null
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Выберите GIF или изображение для фона',
+      properties: ['openFile'],
+      filters: [{ name: 'GIF и изображения (GIF, WebP, PNG, JPG)', extensions: ['gif', 'webp', 'png', 'jpg', 'jpeg'] }]
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    const srcPath = r.filePaths[0]
+    const ext = extname(srcPath).toLowerCase()
+    if (!isAllowedBgFile(srcPath) || !hasValidImageMagicBytes(srcPath, true)) {
+      throw new Error('Поддерживаются только корректные файлы GIF, WebP, PNG, JPG и JPEG')
+    }
+    const sizeBytes = statSync(srcPath).size
+    if (sizeBytes > CUSTOM_BG_MAX_BYTES) {
+      const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1)
+      throw new Error(`Файл слишком большой (${sizeMb} МБ). Максимальный размер — 30 МБ`)
+    }
+    const fixedName = `background${ext}`
+    const destPath = resolveSafeChildPath(customBgDir(), fixedName)
+    if (!destPath) {
+      throw new Error('Некорректный путь сохранения фона')
+    }
+    clearCustomBgFiles()
+    copyFileSync(srcPath, destPath)
+    const version = Date.now()
+    const settings = updateSettings({
+      customBgEnabled: true,
+      newYearThemeEnabled: false,
+      customBgFile: fixedName,
+      customBgVersion: version
+    })
+    return {
+      fileName: fixedName,
+      url: `wave://custom-bg/${encodeURIComponent(fixedName)}?v=${version}`,
+      sizeBytes,
+      version,
+      settings
+    }
+  })
+  h('bg:clear-file', () => {
+    clearCustomBgFiles()
+    updateSettings({
+      customBgEnabled: false,
+      customBgFile: '',
+      customBgVersion: 0
+    })
+    return { ok: true }
   })
   h('downloadPlaylist', (tracks: Track[], title: string, quality: AudioQuality) =>
     downloadPlaylistOfflineBatch(sanitizeRendererTracks(tracks), title, quality, (p) =>
@@ -819,16 +1213,252 @@ function registerIpc(): void {
     return importFromFile(r.filePaths[0], (p) => win?.webContents.send('import:progress', p))
   })
   h('localPlaylists', () => listLocalPlaylists())
-  h('localPlaylistTracks', (id: number) => getLocalPlaylistTracks(id))
-  h('deleteLocalPlaylist', (id: number) => deleteLocalPlaylist(id))
+  h('localPlaylistTracks', (id: number) => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (!Number.isSafeInteger(cleanId) || cleanId <= 0) return []
+    return getLocalPlaylistTracks(cleanId)
+  })
+  h('createLocalPlaylist', (title: string, tracks: Track[], description = '') => {
+    const safeTracks = sanitizeRendererTracks(Array.isArray(tracks) ? tracks : [])
+    const cleanTitle = (typeof title === 'string' ? title : '').trim().slice(0, 80) || 'Мой плейлист'
+    const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 250) : ''
+    return saveLocalPlaylist(cleanTitle, safeTracks, 'local', cleanDesc)
+  })
+  h('playlists:pick-cover', async () => {
+    if (!win) return null
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Выберите обложку плейлиста',
+      properties: ['openFile'],
+      filters: [{ name: 'Изображения (PNG, JPG, WebP)', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    const srcPath = r.filePaths[0]
+    if (!isAllowedImageFile(srcPath) || !hasValidImageMagicBytes(srcPath, false)) {
+      throw new Error('Поддерживаются только корректные изображения PNG, JPG и WebP')
+    }
+    const sizeBytes = statSync(srcPath).size
+    if (sizeBytes > PLAYLIST_COVER_MAX_BYTES) {
+      const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1)
+      throw new Error(`Файл обложки слишком большой (${sizeMb} МБ). Максимум — 10 МБ`)
+    }
+    let previewDataUrl = ''
+    try {
+      const img = nativeImage.createFromPath(srcPath)
+      if (!img.isEmpty()) {
+        previewDataUrl = img.resize({ width: 320 }).toDataURL()
+      }
+    } catch {
+      /* fallback to base64 */
+    }
+    if (!previewDataUrl) {
+      const mime = MIME[extname(srcPath).toLowerCase()] ?? 'image/png'
+      previewDataUrl = `data:${mime};base64,${readFileSync(srcPath).toString('base64')}`
+    }
+    const resolvedCoverPath = resolve(srcPath)
+    approvedPlaylistCoverPaths.add(resolvedCoverPath)
+    if (approvedPlaylistCoverPaths.size > 32) {
+      const oldest = approvedPlaylistCoverPaths.values().next().value
+      if (oldest) approvedPlaylistCoverPaths.delete(oldest)
+    }
+    return {
+      filePath: resolvedCoverPath,
+      fileName: basename(resolvedCoverPath),
+      sizeBytes,
+      previewDataUrl
+    }
+  })
+  h('playlists:update', (id: number, payload: UpdatePlaylistPayload) => {
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Некорректные данные для обновления плейлиста')
+    }
+    const cleanId = Math.round(Number(id) || 0)
+    const existing = getLocalPlaylistById(cleanId)
+    if (!existing) {
+      throw new Error('Плейлист не найден или защищён от редактирования')
+    }
+    const cleanName = String(payload?.name ?? '').trim()
+    if (!cleanName) {
+      throw new Error('Название плейлиста не может быть пустым')
+    }
+    const safeName = cleanName.slice(0, 80)
+    const safeDesc = String(payload?.description ?? '').trim().slice(0, 250)
+
+    let nextCover: string | undefined = undefined
+    if (payload?.resetCover === true || payload?.coverPath === null) {
+      removePlaylistCoverFiles(cleanId)
+      const tracks = getLocalPlaylistTracks(cleanId)
+      nextCover = tracks.find((t) => t.cover)?.cover ?? ''
+    } else if (typeof payload?.coverPath === 'string' && payload.coverPath.trim()) {
+      const rawCoverPath = payload.coverPath.trim()
+      if (rawCoverPath.includes('\0') || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawCoverPath)) {
+        throw new Error('Некорректный путь к файлу обложки')
+      }
+      const srcPath = resolve(rawCoverPath)
+      if (!approvedPlaylistCoverPaths.has(srcPath)) {
+        throw new Error('Файл обложки должен быть выбран через системный диалог выбора файла')
+      }
+      if (!isAllowedImageFile(srcPath)) {
+        throw new Error('Поддерживаются только изображения PNG, JPG и WebP')
+      }
+      if (!existsSync(srcPath)) {
+        throw new Error('Выбранный файл обложки не найден')
+      }
+      if (!hasValidImageMagicBytes(srcPath, false)) {
+        throw new Error('Файл не является корректным изображением PNG, JPG или WebP')
+      }
+      const sizeBytes = statSync(srcPath).size
+      if (sizeBytes > PLAYLIST_COVER_MAX_BYTES) {
+        const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1)
+        throw new Error(`Файл обложки слишком большой (${sizeMb} МБ). Максимум — 10 МБ`)
+      }
+      const ext = extname(srcPath).toLowerCase()
+      const fileName = `pl_${cleanId}_${Date.now()}${ext}`
+      const destPath = resolveSafeChildPath(playlistCoversDir(), fileName)
+      if (!destPath || !isPathInsideDir(destPath, playlistCoversDir())) {
+        throw new Error('Некорректный путь сохранения обложки')
+      }
+      removePlaylistCoverFiles(cleanId)
+      copyFileSync(srcPath, destPath)
+      approvedPlaylistCoverPaths.delete(srcPath)
+      nextCover = `wave://playlist-cover/${encodeURIComponent(fileName)}`
+    }
+
+    const updated = updateLocalPlaylist(cleanId, {
+      title: safeName,
+      description: safeDesc,
+      cover: nextCover
+    })
+    if (!updated) {
+      throw new Error('Не удалось обновить плейлист')
+    }
+    return updated
+  })
+  const handleDeletePlaylist = (id: number): void => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (cleanId <= 0) {
+      throw new Error('Системный плейлист нельзя удалить')
+    }
+    removePlaylistCoverFiles(cleanId)
+    deleteLocalPlaylist(cleanId)
+  }
+  h('playlists:delete', handleDeletePlaylist)
+  h('deleteLocalPlaylist', handleDeletePlaylist)
+  h('playlists:remove-track', (playlistId: number, trackId: string) => {
+    const cleanId = Math.round(Number(playlistId) || 0)
+    const cleanTrackId = String(trackId ?? '').trim()
+    if (cleanId <= 0 || !cleanTrackId) {
+      throw new Error('Некорректные параметры удаления трека из плейлиста')
+    }
+    return removeTrackFromLocalPlaylist(cleanId, cleanTrackId)
+  })
+  h('radio:generate', async (seedTrack: Track, opts?: { refresh?: boolean }) => {
+    const safeSeed = sanitizeRendererTracks([seedTrack])[0]
+    if (!safeSeed) throw new Error('Некорректный трек для генерации радио')
+    return generateTrackRadio(safeSeed, opts)
+  })
+  h('radio:generate-artist', async (artist: ArtistSummary) => {
+    if (!artist || typeof artist !== 'object' || !artist.name) {
+      throw new Error('Некорректный исполнитель для генерации радио')
+    }
+    return generateArtistRadio({
+      id: Number(artist.id) || 0,
+      name: String(artist.name).trim(),
+      picture: String(artist.picture || '').trim(),
+      fans: Number(artist.fans) || 0
+    })
+  })
+  h('artist:get-page', async (ref: { artistId?: number; artistName?: string }) => {
+    const fallbackProviderSearch = async (artistName: string): Promise<Track[]> => {
+      const clean = artistName.trim()
+      if (!clean) return []
+      const collected: Track[] = []
+      const seenIds = new Set<string>()
+      const addMatched = (candidates: Track[], allowTitleMatch = false): void => {
+        for (const tr of candidates) {
+          if (!tr?.id || seenIds.has(tr.id)) continue
+          if (dz.doesTrackMatchArtist(tr, null, clean, allowTitleMatch)) {
+            seenIds.add(tr.id)
+            collected.push(tr)
+          }
+        }
+      }
+
+      if (getYandexToken()) {
+        const ymHits = await searchYandexTracks(clean, '', 25).catch(() => [])
+        addMatched(ymHits, false)
+      }
+      if (collected.length < 5 && getSpotifyStatus().connected) {
+        const spHits = await searchSpotifyTracks(clean, '', 25).catch(() => [])
+        addMatched(spHits, false)
+      }
+      if (collected.length < 5 && getSoundCloudToken()) {
+        const scHits = await searchSoundCloudTracks(clean, '', 25).catch(() => [])
+        addMatched(scHits, false)
+      }
+      if (collected.length < 5) {
+        const ytHits = await yt.searchYoutube(clean).catch(() => [])
+        addMatched(ytHits, true)
+      }
+      return collected
+    }
+
+    const safeArtistId =
+      ref?.artistId !== undefined && Number.isSafeInteger(Math.round(Number(ref.artistId))) && Math.round(Number(ref.artistId)) > 0
+        ? Math.round(Number(ref.artistId))
+        : undefined
+    const safeArtistName = typeof ref?.artistName === 'string' ? ref.artistName.trim().slice(0, 160) : undefined
+    const data = await dz.fetchArtistPage({ artistId: safeArtistId, artistName: safeArtistName }, fallbackProviderSearch)
+    if (!data) return null
+    return {
+      artist: data.artist,
+      topTracks: hydrateTracks(data.topTracks),
+      relatedArtists: data.relatedArtists
+    }
+  })
+  h('artists:get-followed', () => listFollowedArtists())
+  h('artists:follow', (artist: ArtistSummary | { id?: string | number; name: string; picture?: string; pictureUrl?: string; fans?: number }) =>
+    followArtist(artist)
+  )
+  h('artists:unfollow', (artistId: string | number) => unfollowArtist(artistId))
+  h('artist:list-followed', () => listFollowedArtists())
+  h('artist:follow', (artist: ArtistSummary | { id?: string | number; name: string; picture?: string; pictureUrl?: string; fans?: number }) =>
+    followArtist(artist)
+  )
+  h('artist:unfollow', (artistId: string | number) => unfollowArtist(artistId))
+  h('radio:list-recent', (limit = 6) => listRecentRadios(typeof limit === 'number' ? limit : 6))
+  h('radio:update-recent', (station: TrackRadioStation) => {
+    if (!station?.seedTrack) return listRecentRadios(6)
+    const safeSeed = sanitizeRendererTracks([station.seedTrack])[0]
+    const safeTracks = sanitizeRendererTracks(station.tracks ?? [])
+    if (!safeSeed) return listRecentRadios(6)
+    return saveRecentRadio({
+      ...station,
+      seedTrack: safeSeed,
+      tracks: safeTracks.length ? safeTracks : [safeSeed],
+      totalDurationSec: safeTracks.reduce((sum, t) => sum + Math.max(0, Number(t.duration) || 0), 0),
+      updatedAt: station.updatedAt || Date.now()
+    })
+  })
+  h('radio:save-playlist', (title: string, tracks: Track[]) => {
+    const safeTracks = sanitizeRendererTracks(tracks)
+    const cleanTitle = (typeof title === 'string' ? title : '').trim().slice(0, 120) || 'Track Radio'
+    return saveLocalPlaylist(cleanTitle, safeTracks, 'radio')
+  })
   h('lyrics', (title: string, artist: string, duration: number) => fetchLyrics(title, artist, duration))
   h('searchByLyrics', (query: string) => searchByLyrics(query))
   h('listBookmarks', (trackKey: string) => listTrackBookmarks(trackKey))
   h('listAllBookmarks', () => listAllTrackBookmarks())
   h('addBookmark', (trackKey: string, timestampSec: number, label: string) =>
-    addTrackBookmark(trackKey, timestampSec, label)
+    addTrackBookmark(
+      String(trackKey ?? '').slice(0, 240),
+      Number.isFinite(Number(timestampSec)) ? Number(timestampSec) : 0,
+      String(label ?? '').slice(0, 80)
+    )
   )
-  h('deleteBookmark', (id: number) => deleteTrackBookmark(id))
+  h('deleteBookmark', (id: number) => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (cleanId > 0) deleteTrackBookmark(cleanId)
+  })
   h('mergeCloudBookmarks', (items: CloudBookmarkInput[]) => mergeCloudBookmarks(items))
   h('setCompact', (enabled: boolean) => {
     if (enabled) openMiniPlayer()
@@ -871,16 +1501,17 @@ function registerIpc(): void {
     const added = await scanFolder(r.filePaths[0], (n) => win?.webContents.send('scan:progress', n))
     return { added }
   })
-  h('history', (limit: number) =>
-    db()
+  h('history', (limit: number) => {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(Number(limit) || 20)))
+    return db()
       .prepare(
         `SELECT t.* FROM tracks t JOIN (
            SELECT track_id, MAX(played_at) m FROM play_history GROUP BY track_id ORDER BY m DESC LIMIT ?
          ) h ON h.track_id=t.id ORDER BY h.m DESC`
       )
-      .all(limit)
+      .all(safeLimit)
       .map(toTrack)
-  )
+  })
   h('prefs', () =>
     db().prepare('SELECT kind,key,weight FROM user_preferences ORDER BY weight DESC LIMIT 40').all()
   )
@@ -907,7 +1538,7 @@ function registerIpc(): void {
     await assertTelegramAccessUnlocked()
     const st = await loginSpotify()
     // Automatically sync user's Spotify Liked Songs into local SQLite & boost user_preferences (+5 per artist)
-    void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Background likes sync failed:', e))
+    void fetchSpotifyLikedTracks(true).catch(() => undefined)
     return st
   })
   h('spotifyLogout', () => logoutSpotify())
@@ -999,10 +1630,9 @@ function registerIpc(): void {
   })
   h('discordUpdatePresence', (payload: DiscordPresencePayload | null) => updateDiscordPresence(payload))
   h('discordStatus', () => getDiscordRpcStatus())
-  h('checkUpdates', () => checkForUpdates())
-  h('downloadUpdate', () => downloadUpdate())
-  h('installUpdate', () => installUpdate())
-  h('getUpdateStatus', () => getUpdateStatus())
+  h('update:check', () => checkForUpdates(true))
+  h('update:install', () => installUpdate())
+  h('update:get-status', () => getUpdateStatus())
   h('resolveJamTrack', async (meta: JamTrackMeta): Promise<Track | null> => {
     const title = (meta.title || '').trim()
     const artist = (meta.artist || '').trim()
@@ -1158,12 +1788,18 @@ if (!app.requestSingleInstanceLock()) {
       miniWin = null
     }
   })
+  app.on('web-contents-created', (_event, contents) => {
+    contents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+  })
   app.whenReady().then(() => {
+    migrateLegacyUserData()
     db()
     initOfflineCache()
     initSpotifyAuth()
     if (getSpotifyStatus().connected) {
-      void fetchSpotifyLikedTracks(true).catch((e) => console.warn('[Spotify] Startup likes sync failed:', e))
+      void fetchSpotifyLikedTracks(true).catch(() => undefined)
     }
     initYandexAuth()
     initSoundCloudAuth()
@@ -1171,27 +1807,35 @@ if (!app.requestSingleInstanceLock()) {
       void fetchSoundCloudLikes(true).catch(() => undefined)
     }
     initDiscordRpc()
-    initAutoUpdater()
+    initAutoUpdater({
+      send: (channel, payload) => {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send(channel, payload)
+        }
+      },
+      onBeforeQuitInstall: () => {
+        isQuitting = true
+      }
+    })
     onSpotifyStatusChange((s) => win?.webContents.send('spotify:auth', s))
     onYandexStatusChange((s) => win?.webContents.send('yandex:auth', s))
     onSoundCloudStatusChange((s) => win?.webContents.send('soundcloud:auth', s))
     onDiscordRpcStatusChange((s) => win?.webContents.send('discord:status', s))
-    onUpdateStatusChange((s) => win?.webContents.send('update:status', s))
+    registerSecurityHeaders()
     registerProtocol()
     registerIpc()
     createWindow()
     createTray()
     registerHotkeys()
-    setTimeout(() => {
-      void checkForUpdates()
-    }, 3500)
   })
   app.on('will-quit', () => {
+    stopAutoUpdater()
     stopSpotifyServer()
     void destroyDiscordRpc()
     tray?.destroy()
     tray = null
     globalShortcut.unregisterAll()
+    closeDb()
   })
   app.on('window-all-closed', () => {
     if (isQuitting || !getSettings().minimizeToTray) app.quit()

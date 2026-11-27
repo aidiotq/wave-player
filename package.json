@@ -1,16 +1,18 @@
 {
   "name": "wave-player",
+  "productName": "Wave",
   "version": "2.0.0",
-  "description": "Wave Player — desktop music player with streaming and smart recommendations",
+  "description": "Wave — desktop music player with streaming and smart recommendations",
   "main": "out/main/index.js",
-  "author": "Wave Player",
+  "author": "Wave",
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "postinstall": "electron-builder install-app-deps",
-    "dist": "electron-vite build && electron-builder --win portable --x64"
+    "dist": "electron-vite build && electron-builder --win nsis --x64",
+    "dist:portable": "electron-vite build && electron-builder --win portable --x64"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
@@ -44,7 +46,7 @@
     "appId": "com.wave.player",
     "electronDist": "node_modules/electron/dist",
     "electronVersion": "33.4.11",
-    "productName": "Wave Player",
+    "productName": "Wave",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -64,6 +66,10 @@
       {
         "from": "resources/icon.png",
         "to": "icon.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
       }
     ],
     "asarUnpack": [
@@ -71,23 +77,38 @@
     ],
     "win": {
       "icon": "build/icon.ico",
+      "executableName": "Wave",
       "target": [
         {
-          "target": "portable",
+          "target": "nsis",
           "arch": [
             "x64"
           ]
         }
       ]
     },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Wave",
+      "differentialPackage": true,
+      "deleteAppDataOnUninstall": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "Wave-Setup-${version}.exe"
+    },
     "portable": {
-      "artifactName": "WavePlayer-${version}-portable.exe"
+      "artifactName": "Wave-${version}-portable.exe"
     },
     "publish": [
       {
         "provider": "github",
         "owner": "aidiotq",
-        "repo": "wave-player"
+        "repo": "wave-player",
+        "releaseType": "release"
       }
     ]
   }

@@ -290,6 +290,11 @@ async function resolveViaBrowserWindow(
     })
     win.setMenuBarVisibility(false)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event, url) => {
+      if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+        event.preventDefault()
+      }
+    })
 
     let settled = false
     let pollTimer: ReturnType<typeof setInterval> | undefined

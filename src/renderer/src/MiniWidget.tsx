@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Heart, Loader2, Maximize2, Music2, Pause, Play, SkipBack, SkipForward } from 'lucide-react'
 import type { MiniPlayerCommand, MiniPlayerState } from '../../shared/types'
+import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
 
 function fmtMini(sec: number): string {
   if (!isFinite(sec) || sec < 0) return '0:00'
@@ -21,6 +22,8 @@ const DEFAULT_STATE: MiniPlayerState = {
 export default function MiniWidget() {
   const [state, setState] = useState<MiniPlayerState>(DEFAULT_STATE)
   const [coverBroken, setCoverBroken] = useState(false)
+  const [bgBroken, setBgBroken] = useState(false)
+  const [docHidden, setDocHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
   const [dragSec, setDragSec] = useState<number | null>(null)
 
   const send = (cmd: MiniPlayerCommand): void => {
@@ -47,11 +50,14 @@ export default function MiniWidget() {
         send({ type: 'restore' })
       }
     }
+    const onVis = (): void => setDocHidden(document.hidden)
     window.addEventListener('keydown', onKey)
+    document.addEventListener('visibilitychange', onVis)
     return () => {
       alive = false
       unsub()
       window.removeEventListener('keydown', onKey)
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
 
@@ -60,23 +66,98 @@ export default function MiniWidget() {
     setDragSec(null)
   }, [state.track?.id, state.track?.cover])
 
+  useEffect(() => {
+    setBgBroken(false)
+  }, [state.customBg?.url])
+
   const t = state.track
   const safeDuration = state.duration > 0 ? state.duration : t?.duration || 1
   const shownProgress = dragSec !== null ? dragSec : state.progress
   const pct = safeDuration > 0 ? Math.max(0, Math.min(100, (shownProgress / safeDuration) * 100)) : 0
+  const bg = state.customBg
+  const nyTheme = Boolean(bg?.newYearTheme)
+  const customFileActive = Boolean(!nyTheme && bg?.enabled && bg.url && !bgBroken)
+  const anyBgActive = nyTheme || customFileActive
+  const pauseBg = Boolean((bg?.pauseOnHide ?? true) && docHidden)
+  const snow = state.snow
 
   return (
     <div className="w-full h-full p-1 bg-transparent select-none overflow-hidden">
-      <div className="drag-region relative w-full h-full rounded-2xl bg-zinc-950/88 backdrop-blur-2xl border border-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.7)] px-2.5 pt-2 pb-1.5 flex flex-col justify-between overflow-hidden text-white">
+      <div
+        className={`drag-region relative w-full h-full rounded-2xl border border-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.7)] px-2.5 pt-2 pb-1.5 flex flex-col justify-between overflow-hidden text-white ${
+          anyBgActive ? 'bg-[#09090b]' : 'bg-zinc-950/88 backdrop-blur-2xl'
+        }`}
+      >
+        {/* Synced New Year Tree preset or Custom GIF / Image background for Floating Mini-Player */}
+        {nyTheme && bg ? (
+          <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden" aria-hidden="true">
+            <NewYearTreeBackground
+              positioning="absolute"
+              compact
+              blurPx={bg.blur}
+              dimOpacity={bg.dim / 100}
+              paused={pauseBg}
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background: `rgba(12, 12, 16, ${Math.min(0.85, (bg.glassOpacity / 100) * 0.6)})`
+              }}
+            />
+          </div>
+        ) : customFileActive && bg ? (
+          <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden" aria-hidden="true">
+            {!pauseBg && (
+              <img
+                src={bg.url}
+                alt=""
+                onError={() => setBgBroken(true)}
+                className="w-full h-full object-cover"
+                style={{
+                  filter: `blur(${bg.blur}px)`,
+                  transform: 'scale(1.12)'
+                }}
+              />
+            )}
+            <div
+              className="absolute inset-0"
+              style={{ background: `rgba(8, 8, 12, ${bg.dim / 100})` }}
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background: `rgba(12, 12, 16, ${Math.min(0.85, (bg.glassOpacity / 100) * 0.65)})`
+              }}
+            />
+          </div>
+        ) : null}
+
         {/* Ambient glow synced with current cover */}
         <div
-          className="pointer-events-none absolute -top-12 -left-10 w-36 h-36 rounded-full blur-2xl opacity-55 transition-all duration-700"
+          className={`pointer-events-none absolute -top-12 -left-10 w-36 h-36 rounded-full blur-2xl transition-all duration-700 ${
+            nyTheme ? 'opacity-15' : customFileActive ? 'opacity-25' : 'opacity-55'
+          }`}
           style={{ background: state.ambient[0] }}
         />
         <div
-          className="pointer-events-none absolute -bottom-12 -right-8 w-32 h-32 rounded-full blur-2xl opacity-40 transition-all duration-700"
+          className={`pointer-events-none absolute -bottom-12 -right-8 w-32 h-32 rounded-full blur-2xl transition-all duration-700 ${
+            nyTheme ? 'opacity-10' : customFileActive ? 'opacity-20' : 'opacity-40'
+          }`}
           style={{ background: state.ambient[1] }}
         />
+
+        {/* Synced Snowfall overlay inside Floating Mini-Player */}
+        {snow?.enabled && (
+          <SnowfallOverlay
+            enabled={snow.enabled}
+            intensity={snow.intensity}
+            speed={snow.speed}
+            scale={snow.scale}
+            paused={docHidden}
+            positioning="absolute"
+            densityMultiplier={0.35}
+          />
+        )}
 
         {/* Top row: cover + meta + controls + restore button */}
         <div className="relative z-10 flex items-center gap-2.5 min-w-0">
@@ -97,7 +178,7 @@ export default function MiniWidget() {
             <div className="flex items-start justify-between gap-1">
               <div className="min-w-0">
                 <div className="text-[12.5px] font-bold text-white truncate leading-tight" title={t?.title ?? 'Wave Player'}>
-                  {t?.title ?? 'Wave Player'}
+                  {t?.title ?? 'Wave'}
                 </div>
                 <div className="text-[11px] text-zinc-400 truncate leading-tight mt-0.5" title={t?.artist ?? ''}>
                   {t?.artist ?? 'Нет активного трека'}
@@ -168,10 +249,10 @@ export default function MiniWidget() {
           <span className="text-[9.5px] text-zinc-400 tabular-nums leading-none w-7 shrink-0">
             {fmtMini(shownProgress)}
           </span>
-          <div className="group slider-group relative flex-1 h-3 flex items-center">
-            <div className="w-full h-1 group-hover:h-1.5 transition-all rounded-full bg-white/20 overflow-hidden pointer-events-none">
+          <div className="group slider-group relative flex-1 h-4 flex items-center">
+            <div className="w-full h-[4px] rounded-full bg-white/20 overflow-hidden pointer-events-none">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] shadow-[0_0_8px_rgba(0,245,212,0.65)]"
+                className="h-full rounded-full bg-[#1db954]"
                 style={{ width: `${pct}%` }}
               />
             </div>

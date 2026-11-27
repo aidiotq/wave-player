@@ -1,13 +1,21 @@
 import { create } from 'zustand'
 import type {
   AppSettings,
+  ArtistPageData,
+  ArtistSummary,
   AudioEffectsState,
   AudioQuality,
   BlendFriendProfile,
   DiscordRpcStatus,
   DiscoveryMode,
+  DjChatMessage,
+  DjGeneratedAlbum,
+  DjKeyTestRequest,
+  DjKeyTestResult,
   DjSpeechRequest,
+  DjVoice,
   FallbackEvent,
+  FollowedArtist,
   JamPrivacy,
   LocalPlaylist,
   MiniPlayerState,
@@ -22,11 +30,12 @@ import type {
   SpotifyStatus,
   Track,
   TrackBookmark,
+  TrackRadioStation,
   TransferProgress,
+  UpdatePlaylistPayload,
   UpdateStatus,
   WaveBlacklistEntry,
   WaveOptions,
-  WavePromptProfile,
   WaveSource,
   YandexPlaylistItem,
   YandexStatus
@@ -71,7 +80,8 @@ export const WAVE_VIBES = [
   'Свежие открытия'
 ] as const
 
-export type View = 'home' | 'search' | 'library' | 'downloads' | 'wave' | 'import' | 'settings'
+export type View = 'home' | 'search' | 'library' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings'
+export type LibraryTab = 'all' | 'liked' | 'playlists' | 'yandex' | 'soundcloud' | 'cached' | 'local'
 export type Repeat = 'off' | 'all' | 'one'
 export type SleepTimerMode = 'off' | 'minutes' | 'trackEnd'
 
@@ -99,14 +109,29 @@ export function getOfflineTrackKey(t: Pick<Track, 'id' | 'artist' | 'title'>): s
   return getTrackBookmarkKey(t)
 }
 
+export function getCustomBgUrl(
+  settings: Pick<AppSettings, 'customBgFile' | 'customBgVersion'> | null | undefined
+): string {
+  const file = settings?.customBgFile?.trim()
+  if (!file) return ''
+  const v = settings?.customBgVersion ?? 0
+  return `wave://custom-bg/${encodeURIComponent(file)}?v=${v}`
+}
+
 interface State {
   view: View
+  navHistory: View[]
+  navIndex: number
+  globalSearchQuery: string
+  libraryTab: LibraryTab
+  sidebarCollapsed: boolean
   queue: Track[]
   index: number
   current: Track | null
   playing: boolean
   loading: boolean
   progress: number
+  buffered: number
   duration: number
   volume: number
   crossfade: number
@@ -115,15 +140,36 @@ interface State {
   waveMode: boolean
   waveSource: WaveSource
   activeVibe: string
-  wavePrompt: WavePromptProfile | null
-  wavePromptBusy: boolean
+  recentRadios: TrackRadioStation[]
+  activeRadio: TrackRadioStation | null
+  activeRadioSeed: Track | null
+  activeRadioLoading: boolean
+  playingRadio: { id: string; title: string; artist: string; seedTrack: Track } | null
+  followedArtists: FollowedArtist[]
+  followedArtistsLoaded: boolean
+  activeDjAlbum: DjGeneratedAlbum | null
+  djAlbumLoading: boolean
+  djAlbumPromptHint: string
+  playingDjAlbumId: string | null
+  djAlbumModalOpen: boolean
+  activeArtist: ArtistPageData | null
+  activeArtistHint: { artistId?: number; artistName: string; picture?: string; fans?: number } | null
+  activeArtistLoading: boolean
+  playingArtistId: number | null
   blendFriend: BlendFriendProfile | null
   activeReactions: (JamReactionEvent & { xPct: number })[]
   waveBlacklist: WaveBlacklistEntry[]
   dislikePrompt: { track: Track; trackEntryId: number } | null
   manualWaveIds: Set<string>
+  djChatOpen: boolean
+  djChatFocusSeq: number
+  djChatMessages: DjChatMessage[]
+  djChatBusy: boolean
   djSpeaking: boolean
+  djVoicePreviewBusy: boolean
   djCaption: string
+  djRemainingRequests: number | null
+  djDailyLimit: number
   prefetchInfo: PrefetchInfo
   sleepTimer: SleepTimerState
   sinkId: string
@@ -142,6 +188,10 @@ interface State {
   downloadProgress: OfflineDownloadProgress | null
   transferProgress: TransferProgress | null
   localPlaylists: LocalPlaylist[]
+  openedLocalPlaylistId: number | null
+  openedLocalPlaylistTracks: Track[]
+  editingPlaylist: LocalPlaylist | null
+  deletingPlaylist: LocalPlaylist | null
   spotify: SpotifyStatus
   spotifyBusy: boolean
   spotifyPlaylists: SpotifyPlaylistItem[]
@@ -166,9 +216,17 @@ interface State {
   eq: number[]
   toast: string
   setView(v: View): void
+  goBack(): void
+  goForward(): void
+  setGlobalSearchQuery(q: string): void
+  openGlobalSearch(q?: string): void
+  setLibraryTab(tab: LibraryTab): void
+  openLibraryTab(tab: LibraryTab): void
+  toggleSidebarCollapsed(): void
   init(): Promise<void>
   refreshPlaylists(): Promise<void>
   updateSettings(patch: Partial<AppSettings>): Promise<void>
+  toggleNewYearTheme(enabled: boolean): Promise<void>
   setAudioEffect(key: keyof AudioEffectsState, enabled: boolean): void
   resetAudioEffects(): void
   addBookmark(timestampSec: number, label: string): Promise<TrackBookmark | null>
@@ -180,7 +238,6 @@ interface State {
   joinJamRoom(code: string, nickname?: string): void
   leaveJamRoom(): void
   checkUpdates(): Promise<void>
-  downloadUpdate(): Promise<void>
   installUpdate(): Promise<void>
   dismissUpdateBanner(): void
   downloadPlaylistOffline(tracks: Track[], title: string, quality?: AudioQuality): Promise<void>
@@ -225,8 +282,6 @@ interface State {
   setWaveSource(source: WaveSource): void
   setDiscoveryMode(mode: DiscoveryMode): Promise<void>
   toggleWaveTimeAdapt(): Promise<void>
-  applyWavePrompt(promptText: string): Promise<void>
-  clearWavePrompt(): Promise<void>
   startFriendBlend(friend: WaveProfile): Promise<void>
   clearFriendBlend(): Promise<void>
   setJamAllowGuestQueue(allow: boolean): void
@@ -244,11 +299,41 @@ interface State {
   removeFromBlacklist(id: number): Promise<void>
   refreshBlacklist(): Promise<void>
   toggleAiDj(): Promise<void>
+  skipDjSpeech(): void
+  previewDjVoice(voice: DjVoice): Promise<void>
+  toggleDjChat(): void
+  setDjChatOpen(open: boolean): void
+  openDjChatWithFocus(): void
+  setDjAlbumModalOpen(open: boolean): void
+  generateDjAlbum(prompt: string): Promise<DjGeneratedAlbum | null>
+  openDjAlbum(album: DjGeneratedAlbum): void
+  playDjAlbum(album: DjGeneratedAlbum, startIndex?: number, shuffleStart?: boolean): void
+  saveDjAlbumToLibrary(album: DjGeneratedAlbum): Promise<LocalPlaylist | null>
+  createLocalPlaylist(title: string, tracks: Track[], description?: string): Promise<LocalPlaylist | null>
+  sendDjChatMessage(text: string, intent?: 'wave' | 'album'): Promise<void>
+  clearDjChat(): void
+  playDjTrackNow(track: Track): void
+  saveDjApiKey(apiKey: string): Promise<void>
+  testDjApiKey(req?: DjKeyTestRequest): Promise<DjKeyTestResult>
   changeWaveVibe(): Promise<void>
   addToWaveFlow(t: Track): Promise<void>
   tuneWaveByTrack(t: Track): Promise<void>
+  openTrackRadio(seedTrack: Track, opts?: { refresh?: boolean; autoPlay?: boolean }): Promise<void>
+  openRecentRadio(station: TrackRadioStation): void
+  returnToPlayingRadio(): void
+  playRadioStation(station: TrackRadioStation, startIndex?: number, shuffleStart?: boolean): void
+  removeTrackFromActiveRadio(track: Track): Promise<void>
+  saveActiveRadioAsPlaylist(): Promise<LocalPlaylist | null>
+  openArtistPage(ref: { artistId?: number; artistName?: string; picture?: string; fans?: number }): Promise<void>
+  playArtistTracks(artistId: number, tracks: Track[], startIndex?: number, shuffleStart?: boolean): void
+  toggleFollowArtist(artist: ArtistSummary): Promise<void>
+  unfollowArtistById(artistId: string | number, name?: string): Promise<void>
+  playFollowedArtist(artist: FollowedArtist): Promise<void>
+  openArtistRadio(artist: ArtistSummary): Promise<void>
   setSleepTimer(preset: 'off' | 15 | 30 | 60 | 'trackEnd'): void
   setOutputDevice(sinkId: string, label?: string): Promise<void>
+  selectCustomBg(): Promise<void>
+  clearCustomBg(): Promise<void>
   startMoodMix(mood: MoodKind, label: string): Promise<void>
   toggle(): void
   next(auto?: boolean, useCrossfade?: boolean): Promise<void>
@@ -262,6 +347,14 @@ interface State {
   toggleCompact(): Promise<void>
   toggleLike(t: Track): Promise<void>
   likeAll(tracks: Track[]): Promise<void>
+  openLocalPlaylist(pl: LocalPlaylist): Promise<void>
+  clearOpenedLocalPlaylist(): void
+  openEditPlaylistModal(pl: LocalPlaylist): void
+  closeEditPlaylistModal(): void
+  openDeletePlaylistModal(pl: LocalPlaylist): void
+  closeDeletePlaylistModal(): void
+  updateLocalPlaylist(id: number, payload: UpdatePlaylistPayload): Promise<LocalPlaylist | null>
+  removeTrackFromPlaylist(playlistId: number, trackId: string): Promise<void>
   deletePlaylist(id: number): Promise<void>
   download(t: Track): Promise<void>
   setEq(g: number[]): void
@@ -286,7 +379,11 @@ let recorded = false
 let crossfading = false
 let waveLoading = false
 let waveGenSeq = 0
+let radioGenSeq = 0
+let artistLoadSeq = 0
 let djTracksCounter = 0
+let djSpeechSeq = 0
+let pendingAfterDjSpeech: (() => void) | null = null
 let djIntroTimer: ReturnType<typeof setTimeout> | undefined
 let vibeCursor = -1
 let toastTimer: ReturnType<typeof setTimeout> | undefined
@@ -294,9 +391,32 @@ let dislikePromptTimer: ReturnType<typeof setTimeout> | undefined
 let sleepInterval: ReturnType<typeof setInterval> | undefined
 let jamSyncSeq = 0
 let bookmarkLoadSeq = 0
+let settingsUpdateSeq = 0
 let applyingRemoteJam = false
 let pendingGuestSeek: { trackId: string; positionSec: number; sentAt: number; playing: boolean } | null = null
 let lastMiniPushAt = 0
+let ipcListenersBound = false
+let initPromise: Promise<void> | null = null
+let djAlbumGenSeq = 0
+
+function readAudioBufferedEnd(el: HTMLAudioElement): number {
+  try {
+    const b = el.buffered
+    if (!b || b.length === 0) return 0
+    const cur = Number.isFinite(el.currentTime) ? el.currentTime : 0
+    for (let i = 0; i < b.length; i++) {
+      const start = b.start(i)
+      const end = b.end(i)
+      if (cur >= start - 0.5 && cur <= end + 0.5) {
+        return Number.isFinite(end) ? end : 0
+      }
+    }
+    const lastEnd = b.end(b.length - 1)
+    return Number.isFinite(lastEnd) ? lastEnd : 0
+  } catch {
+    return 0
+  }
+}
 
 export const useStore = create<State>((set, get) => {
   prefetchManager.onChange((prefetchInfo) => set({ prefetchInfo }))
@@ -326,7 +446,22 @@ export const useStore = create<State>((set, get) => {
       progress: prog,
       duration: dur,
       liked: Boolean(t && s.liked.has(t.id)),
-      ambient: s.ambient
+      ambient: s.ambient,
+      customBg: {
+        enabled: Boolean(s.settings.customBgEnabled && s.settings.customBgFile),
+        url: getCustomBgUrl(s.settings),
+        blur: s.settings.customBgBlur,
+        dim: s.settings.customBgDim,
+        glassOpacity: s.settings.customBgGlassOpacity,
+        pauseOnHide: s.settings.customBgPauseOnHide,
+        newYearTheme: Boolean(s.settings.newYearThemeEnabled)
+      },
+      snow: {
+        enabled: Boolean(s.settings.snowEnabled),
+        intensity: s.settings.snowIntensity,
+        speed: s.settings.snowSpeed,
+        scale: s.settings.snowScale
+      }
     }
     window.api.miniSendState(payload)
   }
@@ -483,7 +618,6 @@ export const useStore = create<State>((set, get) => {
         .filter(Boolean)
     return {
       discoveryMode: s.settings.discoveryMode,
-      promptProfile: s.wavePrompt,
       blendFriend: s.blendFriend,
       timeAdapt: s.settings.waveTimeAdapt,
       anchorTrack: anchor,
@@ -558,37 +692,81 @@ export const useStore = create<State>((set, get) => {
     }
   }
 
-  const triggerDjSpeech = async (req: DjSpeechRequest): Promise<void> => {
-    if (!get().settings.aiDjEnabled) return
-    try {
-      const speech = await window.api.djSpeak(req)
-      if (!get().settings.aiDjEnabled) return
-      set({ djCaption: speech.text })
-      playDjVoice(
-        speech,
-        () => set({ djSpeaking: true }),
-        () => set({ djSpeaking: false })
-      )
-    } catch {
-      set({ djSpeaking: false })
+  const cancelDjSpeech = (runPending: boolean): void => {
+    djSpeechSeq++
+    clearTimeout(djIntroTimer)
+    const nextAction = pendingAfterDjSpeech
+    pendingAfterDjSpeech = null
+    stopDjVoice()
+    set({ djSpeaking: false, djCaption: '' })
+    if (runPending && nextAction) {
+      nextAction()
     }
   }
 
-  const playAt = (rawQueue: Track[], rawIndex: number, useCrossfade = false, djEventOverride?: DjSpeechRequest): void => {
-    let queue = rawQueue
-    let i = rawIndex
-    // Sliding window for My Wave: keep last WAVE_HISTORY_LIMIT played tracks, smoothly drop older ones from front
-    if (get().waveMode && i > WAVE_HISTORY_LIMIT) {
-      const trim = i - WAVE_HISTORY_LIMIT
-      queue = queue.slice(trim)
-      i = i - trim
+  const isDjBackendReady = (st: AppSettings): boolean => st.aiDjProvider === 'wave_builtin' || st.aiDjHasKey
+  const isDjVoiceActive = (st: AppSettings): boolean => st.aiDjVoiceEnabled && st.aiDjVoice !== 'off'
+
+  const speakWithDucking = (
+    speech: import('../../shared/types').DjSpeechResponse,
+    afterSpeech: (() => void) | null = null
+  ): void => {
+    const hasAudio = Boolean((speech.audio && speech.audio.byteLength > 0) || speech.audioDataUrl)
+    if (!hasAudio) {
+      // Edge Neural TTS unavailable or voice disabled: silently skip audio without breaking DJ response
+      afterSpeech?.()
+      return
     }
-    const t = queue[i]
-    if (!t) return
-    const prevTrack = get().current
+    const seq = ++djSpeechSeq
+    clearTimeout(djIntroTimer)
+    pendingAfterDjSpeech = afterSpeech
+    set({ djSpeaking: true, djCaption: speech.text })
+    playDjVoice(
+      speech,
+      () => {
+        if (seq === djSpeechSeq) set({ djSpeaking: true, djCaption: speech.text })
+      },
+      () => {
+        if (seq !== djSpeechSeq) return
+        const nextAction = pendingAfterDjSpeech
+        pendingAfterDjSpeech = null
+        set({ djSpeaking: false, djCaption: '' })
+        nextAction?.()
+      }
+    )
+  }
+
+  const triggerDjSpeech = async (req: DjSpeechRequest, afterSpeech?: (() => void) | null): Promise<void> => {
+    const st = get().settings
+    if (!isDjBackendReady(st) || !st.aiDjEnabled || !isDjVoiceActive(st)) {
+      afterSpeech?.()
+      return
+    }
+    const seq = ++djSpeechSeq
+    try {
+      const speech = await window.api.djSpeak(req)
+      if (seq !== djSpeechSeq) return
+      const curSt = get().settings
+      if (!speech || !curSt.aiDjEnabled || !isDjVoiceActive(curSt)) {
+        afterSpeech?.()
+        return
+      }
+      speakWithDucking(speech, afterSpeech ?? null)
+    } catch {
+      if (seq !== djSpeechSeq) return
+      afterSpeech?.()
+    }
+  }
+
+  const startTrackPlayback = (
+    queue: Track[],
+    i: number,
+    t: Track,
+    prevTrack: Track | null,
+    useCrossfade: boolean
+  ): void => {
     recorded = false
     crossfading = false
-    clearTimeout(djIntroTimer)
     const playableUrl = prefetchManager.getPlayableUrl(t)
     const isOfflineDisk =
       t.source === 'local' || get().cached.has(t.id) || get().offlineKeys.has(getOfflineTrackKey(t))
@@ -598,6 +776,7 @@ export const useStore = create<State>((set, get) => {
       index: i,
       current: t,
       progress: 0,
+      buffered: isInstant ? t.duration || 0 : 0,
       duration: t.duration,
       loading: !isInstant,
       bookmarks: [],
@@ -615,13 +794,11 @@ export const useStore = create<State>((set, get) => {
     const onFail = (): void => set({ playing: false, loading: false })
 
     if (useCrossfade && get().crossfade > 0 && prevTrack && prevTrack.id !== t.id) {
-      // Keep fading-out track pinned in RAM only until crossfade finishes, then free it immediately
       syncPrefetch(queue, i, prevTrack.id)
       crossfadeTo(playableUrl, get().crossfade, onFail, () => {
         prefetchManager.releaseTrack(prevTrack.id)
       })
     } else {
-      // Manual track switch uses a click-free 150ms micro-fade on Deck A/B
       if (prevTrack && prevTrack.id !== t.id) syncPrefetch(queue, i, prevTrack.id)
       playImmediate(playableUrl, onFail, () => {
         if (prevTrack && prevTrack.id !== t.id) prefetchManager.releaseTrack(prevTrack.id)
@@ -629,40 +806,85 @@ export const useStore = create<State>((set, get) => {
       if (!prevTrack || prevTrack.id === t.id) syncPrefetch(queue, i)
     }
     void ensureWave()
+    void window.api.djRecordPlayed({ artist: t.artist, title: t.title }).catch(() => undefined)
     syncDiscord(true, 0)
     broadcastHostJam(true, 0, 'track_change')
+  }
 
-    // AI DJ commentary scheduling (on track intro, every 3/5/8 tracks or on explicit event)
+  const playAt = (
+    rawQueue: Track[],
+    rawIndex: number,
+    useCrossfade = false,
+    djEventOverride?: DjSpeechRequest,
+    skipDjIntro = false
+  ): void => {
+    // Interrupt any previous DJ speech if user manually switches or launches another track
+    cancelDjSpeech(false)
+
+    let queue = rawQueue
+    let i = rawIndex
+    if (get().waveMode && i > WAVE_HISTORY_LIMIT) {
+      const trim = i - WAVE_HISTORY_LIMIT
+      queue = queue.slice(trim)
+      i = i - trim
+    }
+    const t = queue[i]
+    if (!t) return
+    const prevTrack = get().current
+
+    // Start playback immediately, then let AI DJ smoothly duck music to 22% over the intro like live radio
+    startTrackPlayback(queue, i, t, prevTrack, useCrossfade)
+
     const s = get()
-    if (s.settings.aiDjEnabled) {
+    if (!skipDjIntro && isDjBackendReady(s.settings) && s.settings.aiDjEnabled && isDjVoiceActive(s.settings)) {
+      let shouldSpeak = false
+      let req: DjSpeechRequest | null = null
       if (djEventOverride) {
         djTracksCounter = 0
-        djIntroTimer = setTimeout(() => {
-          void triggerDjSpeech({ ...djEventOverride, nextTrack: t, prevTrack: prevTrack ?? undefined })
-        }, 550)
+        shouldSpeak = true
+        req = { ...djEventOverride, nextTrack: t, prevTrack: prevTrack ?? undefined }
       } else {
         djTracksCounter++
-        if (djTracksCounter >= s.settings.aiDjFrequency) {
+        const intervalTracks = s.settings.aiDjFrequency || 3
+        if (djTracksCounter >= intervalTracks) {
           djTracksCounter = 0
+          shouldSpeak = true
           const isManual = s.manualWaveIds.has(t.id)
-          djIntroTimer = setTimeout(() => {
-            void triggerDjSpeech({
-              event: isManual ? 'manual' : 'track',
-              nextTrack: t,
-              prevTrack: prevTrack ?? undefined
-            })
-          }, 700)
+          req = { event: isManual ? 'manual' : 'track', nextTrack: t, prevTrack: prevTrack ?? undefined }
         }
+      }
+
+      if (shouldSpeak && req) {
+        void triggerDjSpeech(req)
       }
     }
   }
 
   for (const el of decks) {
+    const syncBufferedFromDeck = (): void => {
+      if (!isActiveAudio(el)) return
+      const nextBuf = readAudioBufferedEnd(el)
+      const prevBuf = get().buffered
+      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : get().duration
+      if (Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)) {
+        set({ buffered: nextBuf })
+      }
+    }
+    el.addEventListener('progress', syncBufferedFromDeck)
+    el.addEventListener('loadeddata', syncBufferedFromDeck)
+    el.addEventListener('canplay', syncBufferedFromDeck)
+    el.addEventListener('canplaythrough', syncBufferedFromDeck)
     el.addEventListener('timeupdate', () => {
       if (!isActiveAudio(el)) return
       const cur = el.currentTime
       const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : get().duration
-      set({ progress: cur })
+      const nextBuf = readAudioBufferedEnd(el)
+      const prevBuf = get().buffered
+      if (Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)) {
+        set({ progress: cur, buffered: nextBuf })
+      } else {
+        set({ progress: cur })
+      }
       syncMiniPlayer(false)
       const s = get()
       // A-B Loop between two saved bookmarks
@@ -865,8 +1087,8 @@ export const useStore = create<State>((set, get) => {
   const eq = rawEq.length === 10 ? rawEq : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   setEqGains(eq)
   const crossfade = load('crossfade', 4)
-  const sinkId = load('sinkId', '')
-  if (sinkId) void setAudioOutputDevice(sinkId)
+  const rawSavedSink = load<string>('sinkId', 'default')
+  const sinkId = rawSavedSink && rawSavedSink.trim() ? rawSavedSink.trim() : 'default'
   const savedEffects = load<AudioEffectsState>('audioEffects', DEFAULT_AUDIO_EFFECTS)
   const audioEffects: AudioEffectsState = {
     slowedReverb: Boolean(savedEffects?.slowedReverb),
@@ -877,12 +1099,18 @@ export const useStore = create<State>((set, get) => {
 
   return {
     view: 'home',
+    navHistory: ['home'],
+    navIndex: 0,
+    globalSearchQuery: '',
+    libraryTab: 'liked',
+    sidebarCollapsed: load<boolean>('sidebarCollapsed', false),
     queue: [],
     index: -1,
     current: null,
     playing: false,
     loading: false,
     progress: 0,
+    buffered: 0,
     duration: 0,
     volume,
     crossfade,
@@ -891,15 +1119,36 @@ export const useStore = create<State>((set, get) => {
     waveMode: false,
     waveSource: load<WaveSource>('waveSource', 'auto'),
     activeVibe: '',
-    wavePrompt: null,
-    wavePromptBusy: false,
+    recentRadios: [],
+    activeRadio: null,
+    activeRadioSeed: null,
+    activeRadioLoading: false,
+    playingRadio: null,
+    followedArtists: [],
+    followedArtistsLoaded: false,
+    activeDjAlbum: null,
+    djAlbumLoading: false,
+    djAlbumPromptHint: '',
+    playingDjAlbumId: null,
+    djAlbumModalOpen: false,
+    activeArtist: null,
+    activeArtistHint: null,
+    activeArtistLoading: false,
+    playingArtistId: null,
     blendFriend: null,
     activeReactions: [],
     waveBlacklist: [],
     dislikePrompt: null,
     manualWaveIds: new Set(),
+    djChatOpen: false,
+    djChatFocusSeq: 0,
+    djChatMessages: [],
+    djChatBusy: false,
     djSpeaking: false,
+    djVoicePreviewBusy: false,
     djCaption: '',
+    djRemainingRequests: null,
+    djDailyLimit: 20,
     prefetchInfo: prefetchManager.getInfo(),
     sleepTimer: { mode: 'off' },
     sinkId,
@@ -920,19 +1169,40 @@ export const useStore = create<State>((set, get) => {
       superWaveMix: { yandex: 35, spotify: 30, soundcloud: 20, local: 15 },
       minimizeToTray: true,
       aiDjEnabled: false,
+      aiDjVoiceEnabled: true,
+      aiDjPersona: 'night_host',
       aiDjFrequency: 3,
-      aiDjVoice: 'male',
-      aiDjLlmProvider: 'auto',
-      aiDjApiKey: '',
+      aiDjVoice: 'dmitry',
+      aiDjProvider: 'wave_builtin',
+      aiDjModel: 'wave-ai',
+      aiDjHasKey: false,
+      aiDjKeyMasked: '',
       discordRpcEnabled: true,
       autoGainEnabled: true,
       autoGainLevel: 'standard',
+      audioOutputDeviceId: 'default',
+      customBgEnabled: false,
+      customBgFile: '',
+      customBgVersion: 0,
+      customBgBlur: 16,
+      customBgDim: 55,
+      customBgGlassOpacity: 55,
+      customBgPauseOnHide: true,
+      newYearThemeEnabled: false,
+      snowEnabled: false,
+      snowIntensity: 65,
+      snowSpeed: 1.0,
+      snowScale: 1.0,
       discoveryMode: 'balanced',
       waveTimeAdapt: true
     },
     downloadProgress: null,
     transferProgress: null,
     localPlaylists: [],
+    openedLocalPlaylistId: null,
+    openedLocalPlaylistTracks: [],
+    editingPlaylist: null,
+    deletingPlaylist: null,
     spotify: { connected: false },
     spotifyBusy: false,
     spotifyPlaylists: [],
@@ -947,7 +1217,7 @@ export const useStore = create<State>((set, get) => {
     authModalOpen: false,
     unlockModalOpen: false,
     discordStatus: { enabled: true, connected: false },
-    updateStatus: { state: 'idle', currentVersion: '1.4.0' },
+    updateStatus: { state: 'idle', currentVersion: '2.0.0' },
     updateDismissed: false,
     jam: jamManager.getState(),
     jamOpen: false,
@@ -957,7 +1227,64 @@ export const useStore = create<State>((set, get) => {
     eq,
     toast: '',
 
-    setView: (view) => set({ view, lyricsOpen: false }),
+    setView: (view) =>
+      set((s) => {
+        if (s.view === view) return { lyricsOpen: false }
+        const trimmed = s.navHistory.slice(0, s.navIndex + 1)
+        const nextHistory = [...trimmed, view].slice(-40)
+        return {
+          view,
+          lyricsOpen: false,
+          navHistory: nextHistory,
+          navIndex: nextHistory.length - 1
+        }
+      }),
+
+    goBack: () =>
+      set((s) => {
+        if (s.navIndex <= 0) return s
+        const nextIdx = s.navIndex - 1
+        return {
+          view: s.navHistory[nextIdx],
+          navIndex: nextIdx,
+          lyricsOpen: false
+        }
+      }),
+
+    goForward: () =>
+      set((s) => {
+        if (s.navIndex >= s.navHistory.length - 1) return s
+        const nextIdx = s.navIndex + 1
+        return {
+          view: s.navHistory[nextIdx],
+          navIndex: nextIdx,
+          lyricsOpen: false
+        }
+      }),
+
+    setGlobalSearchQuery: (globalSearchQuery) => set({ globalSearchQuery }),
+
+    openGlobalSearch: (q) => {
+      if (q !== undefined) set({ globalSearchQuery: q })
+      get().setView('search')
+    },
+
+    setLibraryTab: (libraryTab) => set({ libraryTab }),
+
+    openLibraryTab: (libraryTab) => {
+      set({
+        libraryTab,
+        ...(libraryTab !== 'playlists' ? { openedLocalPlaylistId: null, openedLocalPlaylistTracks: [] } : {})
+      })
+      get().setView('library')
+    },
+
+    toggleSidebarCollapsed: () =>
+      set((s) => {
+        const next = !s.sidebarCollapsed
+        save('sidebarCollapsed', next)
+        return { sidebarCollapsed: next }
+      }),
 
     addBookmark: async (timestampSec, label) => {
       const cur = get().current
@@ -1055,23 +1382,24 @@ export const useStore = create<State>((set, get) => {
     },
 
     checkUpdates: async () => {
-      set({ updateDismissed: false })
+      set((s) => ({
+        updateStatus: { ...s.updateStatus, state: 'checking', error: undefined }
+      }))
       const st = await window.api.checkUpdates()
       set({ updateStatus: st })
       if (st.state === 'not-available') {
-        get().notify(`Установлена актуальная версия v${st.currentVersion}`)
+        get().notify(
+          st.isPackaged === false
+            ? `Версия v${st.currentVersion} (автообновления активны в установленной сборке)`
+            : `Установлена актуальная версия v${st.currentVersion}`
+        )
       } else if (st.state === 'available' && st.latestVersion) {
-        get().notify(`Доступно обновление v${st.latestVersion}`)
-      }
-    },
-
-    downloadUpdate: async () => {
-      const st = await window.api.downloadUpdate()
-      set({ updateStatus: st })
-      if (st.state === 'downloaded') {
-        get().notify(`Обновление v${st.latestVersion ?? ''} скачано`)
+        get().notify(`Найдена версия v${st.latestVersion} — скачиваю в фоне…`)
+      } else if (st.state === 'downloaded' && st.latestVersion) {
+        set({ updateDismissed: false })
+        get().notify(`Версия v${st.latestVersion} готова к установке`)
       } else if (st.state === 'error' && st.error) {
-        get().notify(st.error)
+        get().notify(`Ошибка проверки обновлений: ${st.error}`)
       }
     },
 
@@ -1093,13 +1421,96 @@ export const useStore = create<State>((set, get) => {
     },
 
     updateSettings: async (patch) => {
+      const seq = ++settingsUpdateSeq
+      // Optimistically apply visual/slider patches immediately for smooth 60fps real-time preview
+      set((st) => ({ settings: { ...st.settings, ...patch } }))
+      const bgChanged =
+        patch.customBgEnabled !== undefined ||
+        patch.customBgFile !== undefined ||
+        patch.customBgVersion !== undefined ||
+        patch.customBgBlur !== undefined ||
+        patch.customBgDim !== undefined ||
+        patch.customBgGlassOpacity !== undefined ||
+        patch.customBgPauseOnHide !== undefined ||
+        patch.newYearThemeEnabled !== undefined ||
+        patch.snowEnabled !== undefined ||
+        patch.snowIntensity !== undefined ||
+        patch.snowSpeed !== undefined ||
+        patch.snowScale !== undefined
+      if (bgChanged) syncMiniPlayer(true)
+
       const next = await window.api.updateSettings(patch)
-      set({ settings: next })
+      if (seq === settingsUpdateSeq) {
+        set({ settings: next })
+        if (bgChanged) syncMiniPlayer(true)
+      }
+      if (patch.aiDjVoiceEnabled === false) {
+        cancelDjSpeech(true)
+      }
       if (patch.autoGainEnabled !== undefined || patch.autoGainLevel !== undefined) {
         setAutoGainConfig(next.autoGainEnabled, next.autoGainLevel)
       }
       if (patch.discordRpcEnabled) {
         setTimeout(() => syncDiscord(), 600)
+      }
+    },
+
+    selectCustomBg: async () => {
+      try {
+        const res = await window.api.selectCustomBg()
+        if (!res) return
+        set({ settings: res.settings })
+        syncMiniPlayer(true)
+        const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1)
+        get().notify(`Кастомный фон загружен (${mb} МБ)`)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось загрузить фон')
+      }
+    },
+
+    clearCustomBg: async () => {
+      try {
+        await window.api.clearCustomBg()
+        const next = await window.api.getSettings()
+        set({ settings: next })
+        syncMiniPlayer(true)
+        get().notify('Кастомный фон сброшен')
+      } catch {
+        get().notify('Не удалось сбросить фон')
+      }
+    },
+
+    toggleNewYearTheme: async (enabled) => {
+      const cur = get().settings
+      if (enabled) {
+        // Save previous glass/blur values so turning the preset off restores user's custom setup cleanly
+        save('wave_pre_ny_glass', {
+          blur: cur.customBgBlur,
+          dim: cur.customBgDim,
+          glassOpacity: cur.customBgGlassOpacity
+        })
+        await get().updateSettings({
+          newYearThemeEnabled: true,
+          snowEnabled: true,
+          customBgBlur: 12,
+          customBgDim: 40,
+          customBgGlassOpacity: 52
+        })
+        get().notify('Тема «Новогодняя ночь» включена 🎄')
+      } else {
+        const prev = load<{ blur?: number; dim?: number; glassOpacity?: number } | null>('wave_pre_ny_glass', null)
+        await get().updateSettings({
+          newYearThemeEnabled: false,
+          snowEnabled: false,
+          ...(prev && typeof prev.blur === 'number' ? { customBgBlur: prev.blur } : {}),
+          ...(prev && typeof prev.dim === 'number' ? { customBgDim: prev.dim } : {}),
+          ...(prev && typeof prev.glassOpacity === 'number' ? { customBgGlassOpacity: prev.glassOpacity } : {})
+        })
+        get().notify(
+          cur.customBgEnabled && cur.customBgFile
+            ? 'Новогодняя тема отключена — возвращён ваш кастомный фон'
+            : 'Новогодняя тема отключена'
+        )
       }
     },
 
@@ -1387,7 +1798,11 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
-    toggleFriendsDrawer: () => set((s) => ({ friendsOpen: !s.friendsOpen })),
+    toggleFriendsDrawer: () =>
+      set((s) => ({
+        friendsOpen: !s.friendsOpen,
+        djChatOpen: !s.friendsOpen ? false : s.djChatOpen
+      })),
     setAuthModalOpen: (authModalOpen) => set({ authModalOpen }),
     setUnlockModalOpen: (unlockModalOpen) => set({ unlockModalOpen }),
     refreshWaveProfile: async () => {
@@ -1439,108 +1854,210 @@ export const useStore = create<State>((set, get) => {
     },
 
     init: async () => {
-      const [
-        f,
-        localPlaylists,
-        spotify,
-        yandex,
-        soundcloud,
-        settings,
-        discordStatus,
-        updateStatus,
-        waveBlacklist,
-        offlineTracks,
-        offlineCacheStats
-      ] = await Promise.all([
-        window.api.flags(),
-        window.api.localPlaylists(),
-        window.api.spotifyStatus(),
-        window.api.yandexStatus(),
-        window.api.soundcloudStatus(),
-        window.api.getSettings(),
-        window.api.discordStatus(),
-        window.api.getUpdateStatus(),
-        window.api.listWaveBlacklist(),
-        window.api.listOfflineTracks(),
-        window.api.getOfflineCacheStats()
-      ])
-      set({
-        liked: new Set(f.liked),
-        cached: new Set(f.cached),
-        offlineKeys: new Set(f.offlineKeys),
-        offlineTracks,
-        offlineCacheStats,
-        localPlaylists,
-        spotify,
-        yandex,
-        soundcloud,
-        settings,
-        discordStatus,
-        updateStatus,
-        waveBlacklist
-      })
-      setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
-      void get().refreshPlaylists()
-      void socialManager.init()
-      syncMiniPlayer(true)
-      window.api.onMiniOpen((miniOpen) => {
-        set({ miniOpen })
-        if (miniOpen) syncMiniPlayer(true)
-      })
-      window.api.onMiniCommand((cmd) => {
-        const s = get()
-        if (cmd.type === 'toggle') s.toggle()
-        else if (cmd.type === 'next') void s.next(false)
-        else if (cmd.type === 'prev') s.prev()
-        else if (cmd.type === 'seek') s.seek(cmd.sec)
-        else if (cmd.type === 'toggleLike' && s.current) void s.toggleLike(s.current)
-      })
-      window.api.onDiscordStatus((discordStatus) => set({ discordStatus }))
-      window.api.onUpdateStatus((updateStatus) => {
-        set((st) => ({
+      if (initPromise) return initPromise
+      initPromise = (async () => {
+        const [
+          f,
+          localPlaylists,
+          spotify,
+          yandex,
+          soundcloud,
+          settings,
+          discordStatus,
           updateStatus,
-          updateDismissed: updateStatus.state === 'available' ? false : st.updateDismissed
+          waveBlacklist,
+          offlineTracks,
+          offlineCacheStats,
+          recentRadios,
+          followedArtistsResult
+        ] = await Promise.all([
+          window.api.flags(),
+          window.api.localPlaylists(),
+          window.api.spotifyStatus(),
+          window.api.yandexStatus(),
+          window.api.soundcloudStatus(),
+          window.api.getSettings(),
+          window.api.discordStatus(),
+          window.api.getUpdateStatus(),
+          window.api.listWaveBlacklist(),
+          window.api.listOfflineTracks(),
+          window.api.getOfflineCacheStats(),
+          window.api.listRecentRadios(6).catch(() => [] as TrackRadioStation[]),
+          window.api
+            .listFollowedArtists()
+            .then((list) => ({ ok: true as const, list }))
+            .catch(() => ({ ok: false as const, list: [] as FollowedArtist[] }))
+        ])
+        set((st) => ({
+          liked: new Set(f.liked),
+          cached: new Set(f.cached),
+          offlineKeys: new Set(f.offlineKeys),
+          offlineTracks,
+          offlineCacheStats,
+          localPlaylists,
+          spotify,
+          yandex,
+          soundcloud,
+          settings,
+          discordStatus,
+          updateStatus,
+          waveBlacklist,
+          recentRadios,
+          // Never overwrite already-loaded followedArtists with [] on transient IPC failure
+          followedArtists: followedArtistsResult.ok ? followedArtistsResult.list : st.followedArtists,
+          followedArtistsLoaded: true
         }))
-      })
-      window.api.onSpotifyAuth((s) => {
-        set({ spotify: s })
-        void get().refreshPlaylists()
-      })
-      window.api.onYandexAuth((s) => {
-        set({ yandex: s })
-        void get().refreshPlaylists()
-      })
-      window.api.onSoundCloudAuth((s) => {
-        set({ soundcloud: s })
-        void get().refreshPlaylists()
-      })
-      window.api.onFallback((ev) => {
-        set((st) => ({ fallbacks: { ...st.fallbacks, [ev.trackId]: ev } }))
-      })
-      window.api.onDownloadProgress((p) => {
-        set({ downloadProgress: p })
-        if (p.done > 0) {
-          void get().refreshOfflineCache()
+        setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
+        const legacySink = get().sinkId
+        const desiredOutput =
+          settings.audioOutputDeviceId && settings.audioOutputDeviceId !== 'default'
+            ? settings.audioOutputDeviceId
+            : legacySink && legacySink !== 'default'
+              ? legacySink
+              : 'default'
+        void setAudioOutputDevice(desiredOutput).then(({ appliedId }) => {
+          save('sinkId', appliedId)
+          set({ sinkId: appliedId })
+          if (appliedId !== settings.audioOutputDeviceId) {
+            void window.api
+              .updateSettings({ audioOutputDeviceId: appliedId })
+              .then((updated) => set({ settings: updated }))
+              .catch(() => undefined)
+          }
+        })
+        if (navigator.mediaDevices?.addEventListener) {
+          navigator.mediaDevices.addEventListener('devicechange', () => {
+            const activeId = get().sinkId || get().settings.audioOutputDeviceId || 'default'
+            if (activeId === 'default') return
+            void setAudioOutputDevice(activeId).then(({ appliedId, fellBackToDefault }) => {
+              if (fellBackToDefault) {
+                save('sinkId', appliedId)
+                set({ sinkId: appliedId })
+                void window.api
+                  .updateSettings({ audioOutputDeviceId: appliedId })
+                  .then((updated) => set({ settings: updated }))
+                  .catch(() => undefined)
+              }
+            })
+          })
         }
-      })
-      window.api.onTransferProgress((p) => set({ transferProgress: p }))
-      window.api.onMedia((c) => {
-        const s = get()
-        if (c === 'play-pause') s.toggle()
-        else if (c === 'next') void s.next(false)
-        else if (c === 'prev') s.prev()
-        else if (c === 'stop') {
-          const el = getActiveAudio()
-          el.pause()
-          el.currentTime = 0
-        }
-      })
+        void get().refreshPlaylists()
+        void socialManager.init()
+        syncMiniPlayer(true)
+        if (ipcListenersBound) return
+        ipcListenersBound = true
+        window.api.onMiniOpen((miniOpen) => {
+          set({ miniOpen })
+          if (miniOpen) syncMiniPlayer(true)
+        })
+        window.api.onMiniCommand((cmd) => {
+          const s = get()
+          if (cmd.type === 'toggle') s.toggle()
+          else if (cmd.type === 'next') void s.next(false)
+          else if (cmd.type === 'prev') s.prev()
+          else if (cmd.type === 'seek') s.seek(cmd.sec)
+          else if (cmd.type === 'toggleLike' && s.current) void s.toggleLike(s.current)
+        })
+        window.api.onDiscordStatus((discordStatus) => set({ discordStatus }))
+        window.api.onUpdateAvailable((ev) => {
+          set((st) => ({
+            updateStatus: {
+              ...st.updateStatus,
+              state: 'available',
+              latestVersion: ev.version,
+              releaseName: ev.releaseName ?? `Wave v${ev.version}`,
+              progress: 0,
+              error: undefined
+            }
+          }))
+        })
+        window.api.onUpdateProgress((ev) => {
+          set((st) => ({
+            updateStatus: {
+              ...st.updateStatus,
+              state: 'downloading',
+              progress: ev.percent,
+              bytesPerSecond: ev.bytesPerSecond,
+              error: undefined
+            }
+          }))
+        })
+        window.api.onUpdateDownloaded((ev) => {
+          set((st) => ({
+            updateDismissed: false,
+            updateStatus: {
+              ...st.updateStatus,
+              state: 'downloaded',
+              latestVersion: ev.version || st.updateStatus.latestVersion,
+              progress: 100,
+              bytesPerSecond: undefined,
+              error: undefined
+            }
+          }))
+        })
+        window.api.onUpdateNotAvailable((ev) => {
+          set((st) => ({
+            updateStatus:
+              st.updateStatus.state === 'downloaded'
+                ? st.updateStatus
+                : {
+                    ...st.updateStatus,
+                    state: 'not-available',
+                    latestVersion: ev.version ?? st.updateStatus.currentVersion,
+                    error: undefined
+                  }
+          }))
+        })
+        window.api.onUpdateError((ev) => {
+          set((st) => ({
+            updateStatus: {
+              ...st.updateStatus,
+              state: 'error',
+              error: ev.message
+            }
+          }))
+        })
+        window.api.onSpotifyAuth((s) => {
+          set({ spotify: s })
+          void get().refreshPlaylists()
+        })
+        window.api.onYandexAuth((s) => {
+          set({ yandex: s })
+          void get().refreshPlaylists()
+        })
+        window.api.onSoundCloudAuth((s) => {
+          set({ soundcloud: s })
+          void get().refreshPlaylists()
+        })
+        window.api.onFallback((ev) => {
+          set((st) => ({ fallbacks: { ...st.fallbacks, [ev.trackId]: ev } }))
+        })
+        window.api.onDownloadProgress((p) => {
+          set({ downloadProgress: p })
+          if (p.done > 0) {
+            void get().refreshOfflineCache()
+          }
+        })
+        window.api.onTransferProgress((p) => set({ transferProgress: p }))
+        window.api.onMedia((c) => {
+          const s = get()
+          if (c === 'play-pause') s.toggle()
+          else if (c === 'next') void s.next(false)
+          else if (c === 'prev') s.prev()
+          else if (c === 'stop') {
+            const el = getActiveAudio()
+            el.pause()
+            el.currentTime = 0
+          }
+        })
+      })()
+      return initPromise
     },
 
     playList: (tracks, i, wave = false) => {
       void report(false)
       waveGenSeq++
-      set({ waveMode: wave })
+      set({ waveMode: wave, playingRadio: null, playingArtistId: null, playingDjAlbumId: null })
       playAt(tracks, i, false)
     },
 
@@ -1579,57 +2096,6 @@ export const useStore = create<State>((set, get) => {
       await get().updateSettings({ waveTimeAdapt: next })
       get().notify(next ? 'Адаптация под время суток включена' : 'Адаптация под время суток отключена')
       const s = get()
-      if (s.waveMode && s.index >= 0 && !s.wavePrompt) {
-        void regenerateWaveTail(s.index)
-      }
-    },
-
-    applyWavePrompt: async (promptText) => {
-      const clean = promptText.trim()
-      if (!clean || get().wavePromptBusy) return
-      set({ wavePromptBusy: true })
-      try {
-        const profile = await window.api.parseWavePrompt(clean)
-        set({ wavePrompt: profile, activeVibe: '' })
-        const s = get()
-        const seq = ++waveGenSeq
-        const historyHead = s.waveMode && s.index >= 0 ? s.queue.slice(0, s.index + 1) : []
-        const keptManual =
-          s.waveMode && s.index >= 0 ? s.queue.slice(s.index + 1).filter((t) => s.manualWaveIds.has(t.id)) : []
-        const preserved = [...historyHead, ...keptManual]
-        const fresh = await window.api.waveNext(
-          WAVE_BATCH_SIZE,
-          preserved.map((t) => t.id),
-          s.waveSource,
-          s.settings.superWaveMix,
-          buildWaveOptions(preserved, { promptProfile: profile, timeAdapt: false })
-        )
-        if (seq !== waveGenSeq) return
-        if (!fresh.length) {
-          get().notify('Не удалось подобрать треки под этот запрос — попробуйте переформулировать')
-          return
-        }
-        if (s.waveMode && s.index >= 0) {
-          // Smoothly rebuild unplayed tail while preserving history, current track, and manual tracks
-          const merged = [...preserved, ...fresh]
-          set({ queue: merged })
-          syncPrefetch(merged, s.index)
-          get().notify(`Волна настроена: «${profile.mood_label}» (${profile.via === 'llm' ? 'AI' : 'Локальный'})`)
-        } else {
-          void report(false)
-          set({ waveMode: true, queue: fresh })
-          playAt(fresh, 0, false, { event: 'vibe', vibeLabel: profile.mood_label })
-          get().notify(`Волна запущена: «${profile.mood_label}»`)
-        }
-      } finally {
-        set({ wavePromptBusy: false })
-      }
-    },
-
-    clearWavePrompt: async () => {
-      set({ wavePrompt: null })
-      get().notify('Текстовый фильтр волны сброшен')
-      const s = get()
       if (s.waveMode && s.index >= 0) {
         void regenerateWaveTail(s.index)
       }
@@ -1654,7 +2120,7 @@ export const useStore = create<State>((set, get) => {
         topGenres: friendTaste?.topGenres ?? [],
         compatibilityPercent: compat?.percent
       }
-      set({ blendFriend: blend, wavePrompt: null, activeVibe: '', view: 'wave', friendsOpen: false })
+      set({ blendFriend: blend, activeVibe: '', view: 'wave', friendsOpen: false })
       get().notify(`Запускаю Общий микс (Blend) с @${friend.username}…`)
 
       const seq = ++waveGenSeq
@@ -1671,7 +2137,7 @@ export const useStore = create<State>((set, get) => {
         return
       }
       void report(false)
-      set({ waveMode: true, queue: fresh })
+      set({ waveMode: true, queue: fresh, playingRadio: null })
       playAt(fresh, 0, false, { event: 'vibe', vibeLabel: `Общий микс с @${friend.username}` })
     },
 
@@ -1735,7 +2201,7 @@ export const useStore = create<State>((set, get) => {
       }
       void report(false)
       waveGenSeq++
-      set({ waveMode: false })
+      set({ waveMode: false, playingRadio: null })
       playAt([first], 0, false)
 
       // Resolve remaining shared playlist tracks in background in playback order so playback continues smoothly
@@ -1840,29 +2306,450 @@ export const useStore = create<State>((set, get) => {
     },
 
     toggleAiDj: async () => {
-      const next = !get().settings.aiDjEnabled
+      const s = get()
+      const djReady = s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey
+      if (!djReady) {
+        set({ djChatOpen: true, friendsOpen: false })
+        get().notify('Подключите свой API-ключ или включите «Wave AI (Бесплатно)» в Настройках → AI Диджей')
+        return
+      }
+      const next = !s.settings.aiDjEnabled
       await get().updateSettings({ aiDjEnabled: next })
       if (!next) {
-        clearTimeout(djIntroTimer)
-        stopDjVoice()
-        set({ djSpeaking: false, djCaption: '' })
-        get().notify('AI DJ выключен')
+        cancelDjSpeech(true)
+        get().notify('Реплики AI DJ в эфире выключены')
         return
       }
       djTracksCounter = 0
       get().notify('AI DJ в эфире!')
       const cur = get().current
-      if (cur) {
+      if (cur && isDjVoiceActive(get().settings)) {
         void triggerDjSpeech({ event: 'intro', nextTrack: cur })
-      } else {
-        await get().startWave()
       }
+    },
+
+    skipDjSpeech: () => {
+      cancelDjSpeech(true)
+    },
+
+    previewDjVoice: async (voice) => {
+      if (voice === 'off') {
+        cancelDjSpeech(false)
+        return
+      }
+      if (get().djVoicePreviewBusy) return
+      cancelDjSpeech(false)
+
+      const preset =
+        voice === 'svetlana'
+          ? {
+              edgeVoice: 'ru-RU-SvetlanaNeural',
+              rate: '+3%',
+              text: 'Привет! Ты в эфире Wave. Подобрала для тебя атмосферную музыку — приятного прослушивания.'
+            }
+          : {
+              edgeVoice: 'ru-RU-DmitryNeural',
+              rate: '+5%',
+              text: 'Привет! Это прямой эфир Wave. Настраиваю идеальную волну под твоё настроение — погнали!'
+            }
+
+      set({ djVoicePreviewBusy: true })
+      try {
+        const res = await window.api.tts.synthesize({
+          text: preset.text,
+          voice: preset.edgeVoice,
+          rate: preset.rate
+        })
+        if (!res.ok || (!res.audio && !res.audioDataUrl)) {
+          get().notify('Не удалось синтезировать голос (Edge Neural TTS недоступен или нет сети)')
+          return
+        }
+        speakWithDucking({
+          text: preset.text,
+          audio: res.audio,
+          audioDataUrl: res.audioDataUrl,
+          voice,
+          persona: get().settings.aiDjPersona,
+          engine: 'edge-tts'
+        })
+      } catch {
+        get().notify('Не удалось синтезировать голос — проверьте подключение к интернету')
+      } finally {
+        set({ djVoicePreviewBusy: false })
+      }
+    },
+
+    toggleDjChat: () =>
+      set((s) => ({
+        djChatOpen: !s.djChatOpen,
+        friendsOpen: !s.djChatOpen ? false : s.friendsOpen
+      })),
+
+    setDjChatOpen: (open) =>
+      set((s) => ({
+        djChatOpen: open,
+        friendsOpen: open ? false : s.friendsOpen
+      })),
+
+    openDjChatWithFocus: () =>
+      set((s) => ({
+        djChatOpen: true,
+        friendsOpen: false,
+        djChatFocusSeq: s.djChatFocusSeq + 1
+      })),
+
+    setDjAlbumModalOpen: (djAlbumModalOpen) => set({ djAlbumModalOpen }),
+
+    openDjAlbum: (album) => {
+      set({ activeDjAlbum: album, djAlbumLoading: false })
+      get().setView('dj-album')
+    },
+
+    generateDjAlbum: async (prompt) => {
+      const clean = prompt.trim().slice(0, 400)
+      if (!clean) return null
+      const s = get()
+      const djReady = s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey
+      if (!djReady) {
+        get().notify('Включите бесплатный Wave AI или укажите API-ключ в Настройках → AI Диджей')
+        return null
+      }
+      const seq = ++djAlbumGenSeq
+      set({
+        djAlbumLoading: true,
+        djAlbumPromptHint: clean,
+        activeDjAlbum: null
+      })
+      get().setView('dj-album')
+
+      try {
+        const curState = get()
+        const res = await window.api.djGenerateAlbum({
+          prompt: clean,
+          persona: curState.settings.aiDjPersona,
+          currentTrack: curState.current
+            ? {
+                id: curState.current.id,
+                artist: curState.current.artist,
+                title: curState.current.title,
+                genre: curState.current.genre,
+                bpm: curState.current.bpm
+              }
+            : null
+        })
+        if (seq !== djAlbumGenSeq) return null
+
+        if (!res.ok) {
+          set({ djAlbumLoading: false })
+          if (res.limitExceeded || res.remainingRequests === 0) {
+            set({ djRemainingRequests: 0 })
+          }
+          get().notify(res.error || 'Не удалось создать DJ-альбом')
+          return null
+        }
+
+        if (res.album.remainingRequests != null) {
+          set({
+            djRemainingRequests: res.album.remainingRequests,
+            ...(res.album.dailyLimit ? { djDailyLimit: res.album.dailyLimit } : {})
+          })
+        }
+
+        set({
+          activeDjAlbum: res.album,
+          djAlbumLoading: false
+        })
+        get().notify(`DJ-альбом «${res.album.title}» готов (${res.album.tracks.length} тр.)`)
+
+        const afterSettings = get().settings
+        if (isDjVoiceActive(afterSettings) && res.reply && (res.audio || res.audioDataUrl)) {
+          speakWithDucking({
+            text: res.reply,
+            audio: res.audio,
+            audioDataUrl: res.audioDataUrl,
+            voice: afterSettings.aiDjVoice,
+            persona: afterSettings.aiDjPersona,
+            engine: res.engine
+          })
+        }
+        return res.album
+      } catch (e) {
+        if (seq !== djAlbumGenSeq) return null
+        set({ djAlbumLoading: false })
+        get().notify(e instanceof Error ? e.message : 'Не удалось создать DJ-альбом')
+        return null
+      }
+    },
+
+    playDjAlbum: (album, startIndex = 0, shuffleStart = false) => {
+      if (!album.tracks.length) return
+      const list = [...album.tracks]
+      let idx = Math.max(0, Math.min(startIndex, list.length - 1))
+      if (shuffleStart && list.length > 1) {
+        for (let i = list.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1))
+          ;[list[i], list[j]] = [list[j], list[i]]
+        }
+        idx = 0
+      }
+      void report(false)
+      waveGenSeq++
+      // Strictly finite album playback — NEVER hijack My Wave infinite radio mode
+      set({
+        waveMode: false,
+        playingRadio: null,
+        playingArtistId: null,
+        playingDjAlbumId: album.id
+      })
+      playAt(list, idx, false)
+    },
+
+    saveDjAlbumToLibrary: async (album) => {
+      if (!album.tracks.length) return null
+      const created = await get().createLocalPlaylist(album.title, album.tracks, album.description)
+      if (!created) return null
+      set((st) => ({
+        activeDjAlbum:
+          st.activeDjAlbum?.id === album.id
+            ? { ...st.activeDjAlbum, savedPlaylistId: created.id }
+            : st.activeDjAlbum,
+        djChatMessages: st.djChatMessages.map((m) =>
+          m.album?.id === album.id ? { ...m, album: { ...m.album, savedPlaylistId: created.id } } : m
+        )
+      }))
+      return created
+    },
+
+    createLocalPlaylist: async (title, tracks, description = '') => {
+      const cleanTitle = title.trim()
+      if (!cleanTitle) {
+        get().notify('Введите название плейлиста')
+        return null
+      }
+      try {
+        const created = await window.api.createLocalPlaylist(cleanTitle, tracks, description)
+        await get().refreshPlaylists()
+        get().notify(`Плейлист «${created.title}» создан (${created.count} тр.)`)
+        return created
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось создать плейлист')
+        return null
+      }
+    },
+
+    clearDjChat: () => {
+      set({ djChatMessages: [] })
+      get().notify('Диалог очищен (история прослушанных треков сохранена)')
+    },
+
+    saveDjApiKey: async (apiKey) => {
+      const next = await window.api.djSaveKey(apiKey)
+      set({ settings: next })
+      if (!next.aiDjHasKey) {
+        clearTimeout(djIntroTimer)
+        stopDjVoice()
+        set({ djSpeaking: false, djCaption: '' })
+        get().notify('API-ключ AI Диджея удалён')
+      } else {
+        get().notify('API-ключ сохранён локально (зашифрован через safeStorage)')
+      }
+    },
+
+    testDjApiKey: async (req) => {
+      return window.api.djTestKey(req)
+    },
+
+    sendDjChatMessage: async (text, intent) => {
+      const clean = text.trim().slice(0, 400)
+      if (!clean || get().djChatBusy) return
+      const s = get()
+      const djReady = s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey
+      if (!djReady) {
+        set({ djChatOpen: true })
+        get().notify('Сначала укажите свой API-ключ или выберите «Wave AI (Бесплатно)» в Настройках')
+        return
+      }
+
+      const userMsg: DjChatMessage = {
+        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        text: clean,
+        timestamp: Date.now()
+      }
+      const historyForAi = s.djChatMessages
+        .filter((m) => !m.error)
+        .slice(-8)
+        .map((m) => ({ role: m.role, text: m.text }))
+
+      set((st) => ({
+        djChatMessages: [...st.djChatMessages, userMsg],
+        djChatBusy: true
+      }))
+
+      try {
+        const curState = get()
+        const res = await window.api.djChat({
+          message: clean,
+          history: historyForAi,
+          persona: curState.settings.aiDjPersona,
+          intent,
+          currentTrack: curState.current
+            ? {
+                id: curState.current.id,
+                artist: curState.current.artist,
+                title: curState.current.title,
+                genre: curState.current.genre,
+                bpm: curState.current.bpm
+              }
+            : null,
+          queueTracks: curState.queue.map((q) => ({ id: q.id, artist: q.artist, title: q.title }))
+        })
+
+        if (!res.ok) {
+          const errText = res.error || 'Не удалось получить ответ от AI Диджея'
+          const errMsg: DjChatMessage = {
+            id: `err-${Date.now()}`,
+            role: 'dj',
+            text: errText,
+            persona: get().settings.aiDjPersona,
+            mode: 'chat_only',
+            tracks: [],
+            timestamp: Date.now(),
+            error: true,
+            openSettingsCta: Boolean(res.openSettingsCta || res.limitExceeded)
+          }
+          set((st) => ({
+            djChatMessages: [...st.djChatMessages, errMsg],
+            ...(res.limitExceeded || res.remainingRequests === 0 ? { djRemainingRequests: 0 } : {})
+          }))
+          get().notify(errText)
+          return
+        }
+
+        if (res.remainingRequests != null) {
+          set({
+            djRemainingRequests: res.remainingRequests,
+            ...(res.dailyLimit ? { djDailyLimit: res.dailyLimit } : {})
+          })
+        }
+
+        // If Main Process auto-switched to a working BYOK model on HTTP 404 fallback, mirror it in UI immediately
+        if (
+          get().settings.aiDjProvider !== 'wave_builtin' &&
+          res.usedModel &&
+          res.usedModel !== get().settings.aiDjModel
+        ) {
+          set((st) => ({ settings: { ...st.settings, aiDjModel: res.usedModel! } }))
+        }
+
+        const afterSettings = get().settings
+        const willSpeak = Boolean(
+          isDjVoiceActive(afterSettings) && res.reply && (res.audio || res.audioDataUrl)
+        )
+        const latest = get()
+
+        // DJ Album Mode: open full album view (cover, title, description, tracklist, Play & Save) — DO NOT hijack My Wave!
+        if (res.mode === 'album' && res.album) {
+          get().openDjAlbum(res.album)
+        } else if (res.mode !== 'chat_only' && res.tracks.length > 0) {
+          // Radio / Wave Stream Mode: insert returned unique tracks into "My Wave" and play under smooth ducking
+          const nextManual = new Set(latest.manualWaveIds)
+          for (const tr of res.tracks) nextManual.add(tr.id)
+
+          if (!latest.queue.length || latest.index < 0) {
+            set({ waveMode: true, playingDjAlbumId: null, queue: res.tracks, index: 0, current: res.tracks[0], manualWaveIds: nextManual })
+            syncPrefetch(res.tracks, 0)
+            startTrackPlayback(res.tracks, 0, res.tracks[0], null, false)
+          } else if (res.mode === 'replace_next') {
+            const head = latest.queue.slice(0, latest.index + 1)
+            const merged = [...head, ...res.tracks]
+            const targetIdx = head.length
+            set({ waveMode: true, playingDjAlbumId: null, queue: merged, manualWaveIds: nextManual })
+            syncPrefetch(merged, targetIdx)
+            void report(false)
+            startTrackPlayback(merged, targetIdx, merged[targetIdx], latest.current, false)
+          } else {
+            const merged = [...latest.queue, ...res.tracks]
+            set({ waveMode: true, playingDjAlbumId: null, queue: merged, manualWaveIds: nextManual })
+            syncPrefetch(merged, latest.index)
+          }
+        }
+
+        const djMsg: DjChatMessage = {
+          id: `dj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'dj',
+          text: res.reply,
+          persona: get().settings.aiDjPersona,
+          mode: res.mode,
+          tracks: res.tracks,
+          album: res.album ?? null,
+          timestamp: Date.now()
+        }
+        set((st) => ({
+          djChatMessages: [...st.djChatMessages, djMsg]
+        }))
+
+        if (willSpeak) {
+          speakWithDucking({
+            text: res.reply,
+            audio: res.audio,
+            audioDataUrl: res.audioDataUrl,
+            voice: afterSettings.aiDjVoice,
+            persona: afterSettings.aiDjPersona,
+            engine: res.engine
+          })
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Не удалось получить ответ от AI Диджея'
+        const errMsg: DjChatMessage = {
+          id: `err-${Date.now()}`,
+          role: 'dj',
+          text: msg,
+          persona: get().settings.aiDjPersona,
+          mode: 'chat_only',
+          tracks: [],
+          timestamp: Date.now(),
+          error: true
+        }
+        set((st) => ({
+          djChatMessages: [...st.djChatMessages, errMsg]
+        }))
+        get().notify(msg)
+      } finally {
+        set({ djChatBusy: false })
+      }
+    },
+
+    playDjTrackNow: (track) => {
+      cancelDjSpeech(false)
+      const s = get()
+      const existingIdx = s.queue.findIndex((q) => q.id === track.id)
+      if (existingIdx >= 0) {
+        if (existingIdx === s.index && s.playing) {
+          return
+        }
+        void report(false)
+        set({ waveMode: true })
+        playAt(s.queue, existingIdx, false, undefined, true)
+        return
+      }
+      void report(false)
+      const nextManual = new Set(s.manualWaveIds).add(track.id)
+      if (!s.queue.length || s.index < 0) {
+        set({ waveMode: true, queue: [track], manualWaveIds: nextManual })
+        playAt([track], 0, false, undefined, true)
+        return
+      }
+      const insertPos = s.index + 1
+      const nextQueue = [...s.queue.slice(0, insertPos), track, ...s.queue.slice(insertPos)]
+      set({ waveMode: true, queue: nextQueue, manualWaveIds: nextManual })
+      playAt(nextQueue, insertPos, false, undefined, true)
     },
 
     changeWaveVibe: async () => {
       vibeCursor = (vibeCursor + 1) % WAVE_VIBES.length
       const vibe = WAVE_VIBES[vibeCursor]
-      set({ activeVibe: vibe, wavePrompt: null })
+      set({ activeVibe: vibe })
       get().notify(`Меняю вайб: ${vibe}…`)
       const s = get()
       const seq = ++waveGenSeq
@@ -1888,7 +2775,7 @@ export const useStore = create<State>((set, get) => {
       const s = get()
       const manual = new Set(s.manualWaveIds).add(t.id)
       if (!s.queue.length || s.index < 0) {
-        set({ waveMode: true, manualWaveIds: manual })
+        set({ waveMode: true, manualWaveIds: manual, playingRadio: null })
         playAt([t], 0, false)
         get().notify('Трек добавлен в поток «Моей волны»')
         return
@@ -1899,7 +2786,7 @@ export const useStore = create<State>((set, get) => {
         insertPos++
       }
       const nextQueue = [...s.queue.slice(0, insertPos), t, ...s.queue.slice(insertPos)]
-      set({ queue: nextQueue, waveMode: true, manualWaveIds: manual })
+      set({ queue: nextQueue, waveMode: true, manualWaveIds: manual, playingRadio: null })
       syncPrefetch(nextQueue, s.index)
       void ensureWave()
       get().notify('Трек добавлен в поток «Моей волны»')
@@ -1916,14 +2803,20 @@ export const useStore = create<State>((set, get) => {
       if (!s.queue.length || s.index < 0) {
         baseQueue = [t]
         trackIdx = 0
-        set({ waveMode: true, manualWaveIds: manual, activeVibe: `По треку «${t.title}»` })
+        set({ waveMode: true, manualWaveIds: manual, activeVibe: `По треку «${t.title}»`, playingRadio: null })
         playAt(baseQueue, 0, false, { event: 'tuned' })
       } else {
         // Keep history up to current track, insert seed track right next, drop old stale tail
         const head = s.queue.slice(0, s.index + 1)
         baseQueue = [...head, t]
         trackIdx = head.length
-        set({ queue: baseQueue, waveMode: true, manualWaveIds: manual, activeVibe: `По треку «${t.title}»` })
+        set({
+          queue: baseQueue,
+          waveMode: true,
+          manualWaveIds: manual,
+          activeVibe: `По треку «${t.title}»`,
+          playingRadio: null
+        })
         syncPrefetch(baseQueue, s.index)
       }
 
@@ -1951,6 +2844,315 @@ export const useStore = create<State>((set, get) => {
         }
       } finally {
         waveLoading = false
+      }
+    },
+
+    openTrackRadio: async (seedTrack, opts = {}) => {
+      const seq = ++radioGenSeq
+      const refresh = Boolean(opts.refresh)
+      const cachedMatch = !refresh
+        ? get().recentRadios.find(
+            (r) =>
+              r.seedTrack.id === seedTrack.id ||
+              (r.seedTrack.artist.trim().toLowerCase() === seedTrack.artist.trim().toLowerCase() &&
+                r.seedTrack.title.trim().toLowerCase() === seedTrack.title.trim().toLowerCase())
+          ) ?? null
+        : null
+
+      get().setView('radio')
+      set({
+        activeRadioSeed: seedTrack,
+        activeRadio: refresh ? get().activeRadio : cachedMatch,
+        activeRadioLoading: true
+      })
+
+      try {
+        const station = await window.api.generateTrackRadio(seedTrack, { refresh })
+        if (seq !== radioGenSeq) return
+        const recentRadios = await window.api.listRecentRadios(6).catch(() => get().recentRadios)
+        set({
+          activeRadio: station,
+          activeRadioSeed: station.seedTrack,
+          activeRadioLoading: false,
+          recentRadios
+        })
+        if (refresh) {
+          get().notify(`Подборка «${station.seedTrack.title} Radio» обновлена (${station.tracks.length} треков)`)
+        }
+        if (opts.autoPlay && station.tracks.length > 0) {
+          get().playRadioStation(station, 0, false)
+        }
+      } catch (e) {
+        if (seq !== radioGenSeq) return
+        set({ activeRadioLoading: false })
+        get().notify(e instanceof Error ? e.message : 'Не удалось создать радио по треку')
+      }
+    },
+
+    openRecentRadio: (station) => {
+      radioGenSeq++
+      get().setView('radio')
+      set({
+        activeRadio: station,
+        activeRadioSeed: station.seedTrack,
+        activeRadioLoading: false
+      })
+    },
+
+    returnToPlayingRadio: () => {
+      const pr = get().playingRadio
+      if (!pr) return
+      const cur = get().activeRadio
+      if (cur && cur.id === pr.id) {
+        set({ view: 'radio', lyricsOpen: false })
+        return
+      }
+      const fromRecent = get().recentRadios.find((r) => r.id === pr.id)
+      if (fromRecent) {
+        get().openRecentRadio(fromRecent)
+      } else {
+        void get().openTrackRadio(pr.seedTrack)
+      }
+    },
+
+    playRadioStation: (station, startIndex = 0, shuffleStart = false) => {
+      if (!station.tracks.length) return
+      let list = [...station.tracks]
+      let idx = Math.max(0, Math.min(startIndex, list.length - 1))
+      if (shuffleStart && list.length > 1) {
+        for (let i = list.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1))
+          ;[list[i], list[j]] = [list[j], list[i]]
+        }
+        idx = 0
+      }
+      void report(false)
+      waveGenSeq++
+      set({
+        waveMode: false,
+        playingArtistId: null,
+        playingDjAlbumId: null,
+        playingRadio: {
+          id: station.id,
+          title: station.customTitle ? station.customTitle.replace(/\s+Radio$/i, '') : station.seedTrack.title,
+          artist: station.seedTrack.artist,
+          seedTrack: station.seedTrack
+        }
+      })
+      playAt(list, idx, false)
+    },
+
+    removeTrackFromActiveRadio: async (track) => {
+      const s = get()
+      const curRadio = s.activeRadio
+      if (!curRadio) return
+      if (curRadio.tracks.length <= 1) {
+        get().notify('Нельзя удалить единственный трек радиостанции')
+        return
+      }
+
+      const nextTracks = curRadio.tracks.filter((t) => t.id !== track.id)
+      const nextDuration = nextTracks.reduce((sum, t) => sum + Math.max(0, Number(t.duration) || 0), 0)
+      const updatedStation: TrackRadioStation = {
+        ...curRadio,
+        tracks: nextTracks,
+        totalDurationSec: nextDuration,
+        updatedAt: Date.now()
+      }
+
+      set({ activeRadio: updatedStation })
+
+      // Persist blacklist entry + updated recent radio station in SQLite
+      await window.api.upsert([track]).catch(() => undefined)
+      await window.api.addWaveBlacklist('track', track.id, `${track.artist} — ${track.title}`).catch(() => undefined)
+      await window.api.record(track.id, 0, track.duration || 0, 'dislike').catch(() => undefined)
+      const [waveBlacklist, recentRadios] = await Promise.all([
+        window.api.listWaveBlacklist().catch(() => get().waveBlacklist),
+        window.api.updateRecentRadio(updatedStation).catch(() => get().recentRadios)
+      ])
+      set({ waveBlacklist, recentRadios })
+
+      // Keep active playback queue in sync if user is listening to this radio
+      const latest = get()
+      if (latest.playingRadio?.id === curRadio.id) {
+        if (latest.current?.id === track.id) {
+          void latest.next(false)
+        } else {
+          const filteredQueue = latest.queue.filter((q, idx) => idx === latest.index || q.id !== track.id)
+          const newIdx = latest.current ? filteredQueue.findIndex((q) => q.id === latest.current!.id) : latest.index
+          set({ queue: filteredQueue, index: Math.max(0, newIdx) })
+        }
+      }
+      get().notify(`Убрано из радио и скрыто: «${track.title}»`)
+    },
+
+    saveActiveRadioAsPlaylist: async () => {
+      const station = get().activeRadio
+      if (!station || !station.tracks.length) return null
+      const title = station.customTitle || `${station.seedTrack.title} Radio`
+      try {
+        const created = await window.api.saveRadioAsPlaylist(title, station.tracks)
+        await get().refreshPlaylists()
+        get().notify(`Плейлист «${title}» сохранён в «Мою медиатеку»`)
+        return created
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось сохранить радио как плейлист')
+        return null
+      }
+    },
+
+    openArtistPage: async (ref) => {
+      const cleanName = (ref.artistName || '').trim()
+      if (!ref.artistId && !cleanName) return
+      const seq = ++artistLoadSeq
+      const cur = get().activeArtist
+      const sameArtist =
+        Boolean(cur) &&
+        ((ref.artistId && cur!.artist.id === ref.artistId) ||
+          (cleanName && cur!.artist.name.trim().toLowerCase() === cleanName.toLowerCase()))
+
+      get().setView('artist')
+      set({
+        activeArtistHint: {
+          artistId: ref.artistId,
+          artistName: cleanName || cur?.artist.name || 'Исполнитель',
+          picture: ref.picture,
+          fans: ref.fans
+        },
+        activeArtist: sameArtist ? cur : null,
+        activeArtistLoading: !sameArtist
+      })
+
+      try {
+        const data = await window.api.getArtistPage({ artistId: ref.artistId, artistName: cleanName })
+        if (seq !== artistLoadSeq) return
+        if (!data) {
+          set({ activeArtistLoading: false })
+          get().notify(`Исполнитель «${cleanName || ref.artistId}» не найден в Deezer`)
+          return
+        }
+        set({
+          activeArtist: data,
+          activeArtistHint: {
+            artistId: data.artist.id,
+            artistName: data.artist.name,
+            picture: data.artist.picture,
+            fans: data.artist.fans
+          },
+          activeArtistLoading: false
+        })
+      } catch {
+        if (seq !== artistLoadSeq) return
+        set({ activeArtistLoading: false })
+        get().notify('Не удалось загрузить страницу исполнителя')
+      }
+    },
+
+    playArtistTracks: (artistId, tracks, startIndex = 0, shuffleStart = false) => {
+      if (!tracks.length) return
+      const list = [...tracks]
+      let idx = Math.max(0, Math.min(startIndex, list.length - 1))
+      if (shuffleStart && list.length > 1) {
+        for (let i = list.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1))
+          ;[list[i], list[j]] = [list[j], list[i]]
+        }
+        idx = 0
+      }
+      void report(false)
+      waveGenSeq++
+      set({ waveMode: false, playingRadio: null, playingDjAlbumId: null, playingArtistId: artistId })
+      playAt(list, idx, false)
+    },
+
+    toggleFollowArtist: async (artist) => {
+      const cleanName = String(artist?.name || '').trim()
+      if (!cleanName) return
+      // Guarantee SQLite hydration completes before any write so empty initial [] never races persistence
+      if (initPromise && !get().followedArtistsLoaded) {
+        await initPromise.catch(() => undefined)
+      }
+      const normName = cleanName.toLowerCase()
+      const existing = get().followedArtists.find(
+        (a) =>
+          (artist.id > 0 && (a.deezerId === artist.id || a.id === String(artist.id))) ||
+          a.name.trim().toLowerCase() === normName
+      )
+      try {
+        const next = existing
+          ? await window.api.unfollowArtist(existing.id || existing.deezerId || artist.id)
+          : await window.api.followArtist(artist)
+        set({ followedArtists: next })
+        get().notify(existing ? `Вы отписались от ${cleanName}` : `Вы подписались на ${cleanName}`)
+      } catch {
+        get().notify('Не удалось обновить подписку')
+      }
+    },
+
+    unfollowArtistById: async (artistId, name) => {
+      if (initPromise && !get().followedArtistsLoaded) {
+        await initPromise.catch(() => undefined)
+      }
+      try {
+        const next = await window.api.unfollowArtist(artistId)
+        set({ followedArtists: next })
+        get().notify(name ? `Вы отписались от ${name}` : 'Вы отписались от исполнителя')
+      } catch {
+        get().notify('Не удалось отписаться')
+      }
+    },
+
+    playFollowedArtist: async (artist) => {
+      get().notify(`Включаю популярные треки ${artist.name}…`)
+      try {
+        const data = await window.api.getArtistPage({
+          artistId: artist.deezerId > 0 ? artist.deezerId : undefined,
+          artistName: artist.name
+        })
+        if (!data || !data.topTracks.length) {
+          get().notify(`Не удалось найти треки ${artist.name}`)
+          return
+        }
+        get().playArtistTracks(data.artist.id, data.topTracks, 0, false)
+      } catch {
+        get().notify(`Ошибка загрузки треков ${artist.name}`)
+      }
+    },
+
+    openArtistRadio: async (artist) => {
+      const seq = ++radioGenSeq
+      const previewSeed: Track = {
+        id: `artist-seed:${artist.id}`,
+        title: artist.name,
+        artist: artist.name,
+        artistId: artist.id,
+        album: '',
+        duration: 0,
+        cover: artist.picture || '',
+        genre: '',
+        source: 'deezer',
+        ref: String(artist.id)
+      }
+      get().setView('radio')
+      set({
+        activeRadioSeed: previewSeed,
+        activeRadio: null,
+        activeRadioLoading: true
+      })
+      try {
+        const station = await window.api.generateArtistRadio(artist)
+        if (seq !== radioGenSeq) return
+        const recentRadios = await window.api.listRecentRadios(6).catch(() => get().recentRadios)
+        set({
+          activeRadio: station,
+          activeRadioSeed: station.seedTrack,
+          activeRadioLoading: false,
+          recentRadios
+        })
+      } catch (e) {
+        if (seq !== radioGenSeq) return
+        set({ activeRadioLoading: false })
+        get().notify(e instanceof Error ? e.message : 'Не удалось создать радио по исполнителю')
       }
     },
 
@@ -1991,10 +3193,16 @@ export const useStore = create<State>((set, get) => {
     },
 
     setOutputDevice: async (id, label) => {
-      const ok = await setAudioOutputDevice(id)
-      save('sinkId', id)
-      set({ sinkId: id })
-      get().notify(ok ? `Вывод звука: ${label || 'По умолчанию'}` : 'Не удалось переключить аудиоустройство')
+      const requested = (id || '').trim() || 'default'
+      const { appliedId, fellBackToDefault } = await setAudioOutputDevice(requested)
+      save('sinkId', appliedId)
+      const next = await window.api.updateSettings({ audioOutputDeviceId: appliedId }).catch(() => get().settings)
+      set({ sinkId: appliedId, settings: { ...next, audioOutputDeviceId: appliedId } })
+      if (fellBackToDefault) {
+        get().notify('Выбранное устройство недоступно — переключено на системное по умолчанию')
+      } else {
+        get().notify(`Вывод звука: ${appliedId === 'default' ? 'По умолчанию' : label || 'Выбрано устройство'}`)
+      }
     },
 
     startWave: async (source) => {
@@ -2017,7 +3225,7 @@ export const useStore = create<State>((set, get) => {
         return
       }
       void report(false)
-      set({ waveMode: true, activeVibe: '' })
+      set({ waveMode: true, activeVibe: '', playingRadio: null })
       playAt(first, 0, false, get().settings.aiDjEnabled ? { event: 'intro' } : undefined)
     },
 
@@ -2030,7 +3238,7 @@ export const useStore = create<State>((set, get) => {
       }
       void report(false)
       waveGenSeq++
-      set({ waveMode: false })
+      set({ waveMode: false, playingRadio: null })
       playAt(tracks, 0, false)
     },
 
@@ -2161,11 +3369,78 @@ export const useStore = create<State>((set, get) => {
       get().notify(`Добавлено в избранное: ${tracks.length} треков`)
     },
 
+    openLocalPlaylist: async (pl) => {
+      get().setView('library')
+      set({ libraryTab: 'playlists', openedLocalPlaylistId: pl.id })
+      try {
+        const tracks = await window.api.localPlaylistTracks(pl.id)
+        if (get().openedLocalPlaylistId === pl.id) {
+          set({ openedLocalPlaylistTracks: tracks })
+        }
+      } catch {
+        if (get().openedLocalPlaylistId === pl.id) {
+          set({ openedLocalPlaylistTracks: [] })
+        }
+      }
+    },
+
+    clearOpenedLocalPlaylist: () => set({ openedLocalPlaylistId: null, openedLocalPlaylistTracks: [] }),
+
+    openEditPlaylistModal: (pl) => set({ editingPlaylist: pl }),
+
+    closeEditPlaylistModal: () => set({ editingPlaylist: null }),
+
+    openDeletePlaylistModal: (pl) => set({ deletingPlaylist: pl }),
+
+    closeDeletePlaylistModal: () => set({ deletingPlaylist: null }),
+
+    updateLocalPlaylist: async (id, payload) => {
+      try {
+        const updated = await window.api.updatePlaylist(id, payload)
+        const localPlaylists = await window.api.localPlaylists()
+        set({ localPlaylists, editingPlaylist: null })
+        get().notify(`Плейлист «${updated.title}» обновлён`)
+        return updated
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось обновить плейлист')
+        return null
+      }
+    },
+
+    removeTrackFromPlaylist: async (playlistId, trackId) => {
+      try {
+        const res = await window.api.removeTrackFromPlaylist(playlistId, trackId)
+        const localPlaylists = await window.api.localPlaylists()
+        set((s) => ({
+          localPlaylists,
+          ...(s.openedLocalPlaylistId === playlistId ? { openedLocalPlaylistTracks: res.tracks } : {})
+        }))
+        get().notify('Трек удалён из плейлиста')
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось удалить трек из плейлиста')
+      }
+    },
+
     deletePlaylist: async (id) => {
-      await window.api.deleteLocalPlaylist(id)
-      const localPlaylists = await window.api.localPlaylists()
-      set({ localPlaylists })
-      get().notify('Плейлист удалён')
+      const wasOpened = get().openedLocalPlaylistId === id
+      try {
+        await window.api.deletePlaylist(id)
+        const localPlaylists = await window.api.localPlaylists()
+        set({
+          localPlaylists,
+          deletingPlaylist: null,
+          ...(wasOpened
+            ? {
+                openedLocalPlaylistId: null,
+                openedLocalPlaylistTracks: [],
+                view: 'home'
+              }
+            : {})
+        })
+        get().notify('Плейлист удалён')
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось удалить плейлист')
+      }
     },
 
     download: async (t) => {

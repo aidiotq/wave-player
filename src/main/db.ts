@@ -1,14 +1,21 @@
 import Database from 'better-sqlite3'
+import { randomUUID } from 'crypto'
 import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type {
   AppSettings,
+  ArtistSummary,
   BlacklistEntityType,
   CloudBookmarkInput,
+  DjLlmProvider,
+  DjPersona,
+  DjVoice,
+  FollowedArtist,
   LocalPlaylist,
   Track,
   TrackBookmark,
+  TrackRadioStation,
   UserTasteSummary,
   WaveBlacklistEntry
 } from '../shared/types'
@@ -35,6 +42,8 @@ CREATE TABLE IF NOT EXISTS tracks(
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_liked ON tracks(liked);
 CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source);
+CREATE INDEX IF NOT EXISTS idx_tracks_added_at ON tracks(added_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tracks_artist_title ON tracks(artist, title);
 CREATE TABLE IF NOT EXISTS play_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   track_id TEXT NOT NULL,
@@ -44,6 +53,7 @@ CREATE TABLE IF NOT EXISTS play_history(
   event TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_history_time ON play_history(played_at);
+CREATE INDEX IF NOT EXISTS idx_history_track_time ON play_history(track_id, played_at DESC);
 CREATE TABLE IF NOT EXISTS user_preferences(
   kind TEXT NOT NULL,
   key TEXT NOT NULL,
@@ -64,6 +74,7 @@ CREATE INDEX IF NOT EXISTS idx_wave_blacklist_type ON wave_blacklist(entity_type
 CREATE TABLE IF NOT EXISTS playlists(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,
+  description TEXT DEFAULT '',
   cover TEXT DEFAULT '',
   source_url TEXT DEFAULT '',
   created_at INTEGER NOT NULL
@@ -74,6 +85,9 @@ CREATE TABLE IF NOT EXISTS playlist_tracks(
   position INTEGER NOT NULL,
   PRIMARY KEY(playlist_id, track_id)
 );
+CREATE INDEX IF NOT EXISTS idx_playlists_created_at ON playlists(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist_pos ON playlist_tracks(playlist_id, position ASC);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track_id ON playlist_tracks(track_id);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -102,13 +116,105 @@ CREATE TABLE IF NOT EXISTS offline_tracks(
 );
 CREATE INDEX IF NOT EXISTS idx_offline_tracks_downloaded ON offline_tracks(downloaded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_offline_tracks_id ON offline_tracks(track_id);
+CREATE TABLE IF NOT EXISTS dj_played_history(
+  track_key TEXT PRIMARY KEY,
+  artist TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  played_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dj_played_history_time ON dj_played_history(played_at DESC);
+CREATE TABLE IF NOT EXISTS recent_radios(
+  id TEXT PRIMARY KEY,
+  seed_track_json TEXT NOT NULL,
+  tracks_json TEXT NOT NULL,
+  featured_artists_json TEXT NOT NULL,
+  side_covers_json TEXT NOT NULL,
+  total_duration_sec INTEGER DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recent_radios_time ON recent_radios(updated_at DESC);
+CREATE TABLE IF NOT EXISTS followed_artists(
+  id TEXT PRIMARY KEY,
+  deezer_id INTEGER DEFAULT 0,
+  name TEXT NOT NULL,
+  picture TEXT DEFAULT '',
+  fans INTEGER DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
 `
+
+function migrateFollowedArtistsSchema(database: Database.Database): void {
+  const cols = database.prepare("PRAGMA table_info('followed_artists')").all() as {
+    name: string
+    type: string
+  }[]
+  const colNames = new Set(cols.map((c) => c.name))
+  const idCol = cols.find((c) => c.name === 'id')
+  const isLegacySchema =
+    !colNames.has('created_at') ||
+    colNames.has('picture_url') ||
+    (idCol && /int/i.test(idCol.type || ''))
+
+  if (isLegacySchema) {
+    database.transaction(() => {
+      database.exec('ALTER TABLE followed_artists RENAME TO followed_artists_legacy')
+      database.exec(`
+        CREATE TABLE followed_artists(
+          id TEXT PRIMARY KEY,
+          deezer_id INTEGER DEFAULT 0,
+          name TEXT NOT NULL,
+          picture TEXT DEFAULT '',
+          fans INTEGER DEFAULT 0,
+          created_at INTEGER NOT NULL
+        )
+      `)
+      const picExpr = colNames.has('picture')
+        ? "COALESCE(picture, '')"
+        : colNames.has('picture_url')
+          ? "COALESCE(picture_url, '')"
+          : "''"
+      const timeExpr = colNames.has('created_at')
+        ? 'COALESCE(created_at, ?)'
+        : colNames.has('added_at')
+          ? 'COALESCE(added_at, ?)'
+          : '?'
+      const dzExpr = colNames.has('deezer_id') ? 'COALESCE(deezer_id, 0)' : '0'
+      const fansExpr = colNames.has('fans') ? 'COALESCE(fans, 0)' : '0'
+      const idExpr = colNames.has('deezer_id')
+        ? "CASE WHEN COALESCE(deezer_id, 0) > 0 THEN CAST(deezer_id AS TEXT) ELSE 'name:' || LOWER(TRIM(name)) END"
+        : "CASE WHEN TRIM(CAST(id AS TEXT)) != '' THEN TRIM(CAST(id AS TEXT)) ELSE 'name:' || LOWER(TRIM(name)) END"
+      database
+        .prepare(
+          `INSERT OR IGNORE INTO followed_artists(id, deezer_id, name, picture, fans, created_at)
+           SELECT ${idExpr}, ${dzExpr}, name, ${picExpr}, ${fansExpr}, ${timeExpr}
+           FROM followed_artists_legacy
+           WHERE TRIM(COALESCE(name, '')) != ''`
+        )
+        .run(Date.now())
+      database.exec('DROP TABLE followed_artists_legacy')
+    })()
+  } else {
+    if (!colNames.has('deezer_id')) {
+      database.exec('ALTER TABLE followed_artists ADD COLUMN deezer_id INTEGER DEFAULT 0')
+    }
+    if (!colNames.has('picture')) {
+      database.exec("ALTER TABLE followed_artists ADD COLUMN picture TEXT DEFAULT ''")
+    }
+    if (!colNames.has('fans')) {
+      database.exec('ALTER TABLE followed_artists ADD COLUMN fans INTEGER DEFAULT 0')
+    }
+  }
+  database.exec('CREATE INDEX IF NOT EXISTS idx_followed_artists_time ON followed_artists(created_at DESC)')
+}
 
 export function db(): Database.Database {
   if (!_db) {
     _db = new Database(join(app.getPath('userData'), 'wave.db'))
     _db.pragma('journal_mode = WAL')
+    _db.pragma('synchronous = NORMAL')
+    _db.pragma('temp_store = MEMORY')
     _db.exec(SCHEMA)
+    migrateFollowedArtistsSchema(_db)
     const cols = _db.prepare("PRAGMA table_info('tracks')").all() as { name: string }[]
     if (!cols.some((c) => c.name === 'bpm')) {
       _db.exec('ALTER TABLE tracks ADD COLUMN bpm REAL DEFAULT 0')
@@ -120,8 +226,48 @@ export function db(): Database.Database {
     if (!prefCols.some((c) => c.name === 'genre')) {
       _db.exec("ALTER TABLE user_preferences ADD COLUMN genre TEXT DEFAULT ''")
     }
+    const radioCols = _db.prepare("PRAGMA table_info('recent_radios')").all() as { name: string }[]
+    if (!radioCols.some((c) => c.name === 'custom_title')) {
+      _db.exec("ALTER TABLE recent_radios ADD COLUMN custom_title TEXT DEFAULT ''")
+    }
+    const playlistCols = _db.prepare("PRAGMA table_info('playlists')").all() as { name: string }[]
+    if (!playlistCols.some((c) => c.name === 'description')) {
+      _db.exec("ALTER TABLE playlists ADD COLUMN description TEXT DEFAULT ''")
+    }
+    const existingDevice = _db.prepare("SELECT value FROM settings WHERE key='device_id'").get() as
+      | { value: string }
+      | undefined
+    if (!existingDevice?.value || !/^[0-9a-f-]{36}$/i.test(existingDevice.value.trim())) {
+      _db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('device_id', ?)").run(randomUUID())
+    }
   }
   return _db
+}
+
+export function closeDb(): void {
+  if (!_db) return
+  try {
+    _db.pragma('wal_checkpoint(TRUNCATE)')
+  } catch {
+    /* ignore checkpoint error on shutdown */
+  }
+  try {
+    _db.close()
+  } catch {
+    /* ignore */
+  }
+  _db = null
+}
+
+export function getOrCreateDeviceId(): string {
+  const row = db().prepare("SELECT value FROM settings WHERE key='device_id'").get() as { value: string } | undefined
+  const existing = row?.value?.trim() ?? ''
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(existing)) {
+    return existing
+  }
+  const fresh = randomUUID()
+  db().prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('device_id', ?)").run(fresh)
+  return fresh
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -343,6 +489,99 @@ export function makeOfflineTrackKey(t: { id?: string; artist?: string; title?: s
   return artist && title ? `${artist}::${title}` : (t.id || '').trim()
 }
 
+export function normalizeDjPrimaryArtist(artist: string): string {
+  return (artist || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\((?:feat\.?|ft\.?|featuring)[^)]*\)/gi, ' ')
+    .replace(/\[(?:feat\.?|ft\.?|featuring)[^\]]*\]/gi, ' ')
+    .split(/\s*(?:\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|,|&|×|\bx\b|;)\s*/i)[0]
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Normalizes artist + title so the same song across platforms or with suffixes like
+ * "(Official Audio)", "[Lyric Video]", "feat. ...", "- Remastered 2021" maps to the exact same key.
+ */
+export function normalizeDjTrackKey(artist: string, title: string): string {
+  const cleanArtist = normalizeDjPrimaryArtist(artist)
+  const cleanTitle = (title || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\s*[\(\[](?:[^)\]]*(?:feat\.?|ft\.?|featuring|official|audio|video|lyric|remaster|radio edit|explicit|clean|version|live|hd|hq|4k|prod\.?|bonus|deluxe)[^)\]]*)[\)\]]/gi, ' ')
+    .replace(/\s*[\(\[][^)\]]*[\)\]]\s*$/g, ' ')
+    .replace(/\s*(?:\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s+.+$/i, ' ')
+    .replace(/\s*[-–—]\s*(?:remaster(?:ed)?|radio edit|single version|album version|original mix|official.*|live.*|acoustic.*|instrumental.*|extended.*)$/i, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleanArtist && !cleanTitle) return ''
+  return `${cleanArtist}::${cleanTitle}`
+}
+
+export function recordDjPlayedTrack(artist: string, title: string): void {
+  const key = normalizeDjTrackKey(artist, title)
+  if (!key || key === '::') return
+  const now = Date.now()
+  db()
+    .prepare(
+      `INSERT INTO dj_played_history(track_key, artist, title, played_at) VALUES(?,?,?,?)
+       ON CONFLICT(track_key) DO UPDATE SET
+         artist=CASE WHEN excluded.artist!='' THEN excluded.artist ELSE artist END,
+         title=CASE WHEN excluded.title!='' THEN excluded.title ELSE title END,
+         played_at=excluded.played_at`
+    )
+    .run(key, (artist || '').trim(), (title || '').trim(), now)
+}
+
+export function recordDjPlayedBatch(items: { artist: string; title: string }[]): void {
+  if (!items.length) return
+  const now = Date.now()
+  const stmt = db().prepare(
+    `INSERT INTO dj_played_history(track_key, artist, title, played_at) VALUES(?,?,?,?)
+     ON CONFLICT(track_key) DO UPDATE SET
+       artist=CASE WHEN excluded.artist!='' THEN excluded.artist ELSE artist END,
+       title=CASE WHEN excluded.title!='' THEN excluded.title ELSE title END,
+       played_at=excluded.played_at`
+  )
+  db().transaction((rows: { artist: string; title: string }[]) => {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]
+      const key = normalizeDjTrackKey(r.artist, r.title)
+      if (!key || key === '::') continue
+      stmt.run(key, (r.artist || '').trim(), (r.title || '').trim(), now + i)
+    }
+    // Keep table compact (most recent 600 unique tracks)
+    db()
+      .prepare(
+        `DELETE FROM dj_played_history
+         WHERE track_key NOT IN (SELECT track_key FROM dj_played_history ORDER BY played_at DESC LIMIT 600)`
+      )
+      .run()
+  })(items)
+}
+
+export function listDjPlayedHistory(limit = 200): {
+  trackKey: string
+  artist: string
+  title: string
+  playedAt: number
+}[] {
+  const safeLimit = Math.max(1, Math.min(500, Math.round(limit)))
+  return (
+    db()
+      .prepare('SELECT track_key, artist, title, played_at FROM dj_played_history ORDER BY played_at DESC LIMIT ?')
+      .all(safeLimit) as { track_key: string; artist: string; title: string; played_at: number }[]
+  ).map((r) => ({
+    trackKey: r.track_key,
+    artist: r.artist,
+    title: r.title,
+    playedAt: r.played_at
+  }))
+}
+
 export function hydrateTracks(tracks: Track[]): Track[] {
   if (!tracks.length) return tracks
   upsertTracks(tracks)
@@ -377,26 +616,51 @@ export function getTrack(id: string): (Track & { cachedPath?: string }) | null {
   return { ...toTrack(r), cachedPath: r.cached_path ?? undefined }
 }
 
-export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = ''): LocalPlaylist {
+export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = '', description = ''): LocalPlaylist {
   upsertTracks(tracks)
   const cover = tracks.find((t) => t.cover)?.cover ?? ''
   const now = Date.now()
+  const cleanTitle = title.trim().slice(0, 80) || 'Мой плейлист'
+  const cleanDesc = description.trim().slice(0, 250)
   const info = db()
-    .prepare('INSERT INTO playlists(title,cover,source_url,created_at) VALUES(?,?,?,?)')
-    .run(title, cover, sourceUrl, now)
+    .prepare('INSERT INTO playlists(title,description,cover,source_url,created_at) VALUES(?,?,?,?,?)')
+    .run(cleanTitle, cleanDesc, cover, sourceUrl, now)
   const id = Number(info.lastInsertRowid)
   const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position) VALUES(?,?,?)')
   db().transaction((list: Track[]) => {
     list.forEach((t, pos) => ins.run(id, t.id, pos))
   })(tracks)
   const count = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(id) as { c: number }).c
-  return { id, title, cover, sourceUrl, count, createdAt: now }
+  return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now }
+}
+
+export function getLocalPlaylistById(id: number): LocalPlaylist | null {
+  const cleanId = Math.round(Number(id) || 0)
+  if (cleanId <= 0) return null
+  const r = db()
+    .prepare(
+      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, COUNT(pt.track_id) count
+       FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
+       WHERE p.id=?
+       GROUP BY p.id`
+    )
+    .get(cleanId) as any
+  if (!r) return null
+  return {
+    id: r.id,
+    title: r.title,
+    description: r.description ?? '',
+    cover: r.cover ?? '',
+    sourceUrl: r.source_url ?? '',
+    count: r.count ?? 0,
+    createdAt: r.created_at
+  }
 }
 
 export function listLocalPlaylists(): LocalPlaylist[] {
   return db()
     .prepare(
-      `SELECT p.id, p.title, p.cover, p.source_url, p.created_at, COUNT(pt.track_id) count
+      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, COUNT(pt.track_id) count
        FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
        GROUP BY p.id ORDER BY p.created_at DESC`
     )
@@ -404,6 +668,7 @@ export function listLocalPlaylists(): LocalPlaylist[] {
     .map((r: any) => ({
       id: r.id,
       title: r.title,
+      description: r.description ?? '',
       cover: r.cover ?? '',
       sourceUrl: r.source_url ?? '',
       count: r.count ?? 0,
@@ -421,9 +686,255 @@ export function getLocalPlaylistTracks(id: number): Track[] {
     .map(toTrack)
 }
 
+export function updateLocalPlaylist(
+  id: number,
+  patch: { title: string; description: string; cover?: string }
+): LocalPlaylist | null {
+  const cleanId = Math.round(Number(id) || 0)
+  if (cleanId <= 0) return null
+  const existing = getLocalPlaylistById(cleanId)
+  if (!existing) return null
+  const nextTitle = patch.title.trim().slice(0, 80)
+  if (!nextTitle) return null
+  const nextDesc = patch.description.trim().slice(0, 250)
+  const nextCover = patch.cover !== undefined ? patch.cover : existing.cover
+  db()
+    .prepare('UPDATE playlists SET title=?, description=?, cover=? WHERE id=?')
+    .run(nextTitle, nextDesc, nextCover, cleanId)
+  return getLocalPlaylistById(cleanId)
+}
+
 export function deleteLocalPlaylist(id: number): void {
-  db().prepare('DELETE FROM playlist_tracks WHERE playlist_id=?').run(id)
-  db().prepare('DELETE FROM playlists WHERE id=?').run(id)
+  const cleanId = Math.round(Number(id) || 0)
+  if (cleanId <= 0) return
+  db().transaction((playlistId: number) => {
+    db().prepare('DELETE FROM playlist_tracks WHERE playlist_id=?').run(playlistId)
+    db().prepare('DELETE FROM playlists WHERE id=?').run(playlistId)
+  })(cleanId)
+}
+
+export function removeTrackFromLocalPlaylist(
+  playlistId: number,
+  trackId: string
+): { tracks: Track[]; playlist: LocalPlaylist | null } {
+  const cleanId = Math.round(Number(playlistId) || 0)
+  const cleanTrackId = String(trackId || '').trim()
+  if (cleanId <= 0 || !cleanTrackId) {
+    return { tracks: cleanId > 0 ? getLocalPlaylistTracks(cleanId) : [], playlist: getLocalPlaylistById(cleanId) }
+  }
+  db().transaction((pid: number, tid: string) => {
+    db().prepare('DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id=?').run(pid, tid)
+  })(cleanId, cleanTrackId)
+  const tracks = getLocalPlaylistTracks(cleanId)
+  const cur = getLocalPlaylistById(cleanId)
+  // If cover was NOT a custom user cover and is now empty or broken, refresh fallback cover from remaining tracks
+  if (cur && !cur.cover.startsWith('wave://playlist-cover/')) {
+    const firstCover = tracks.find((t) => t.cover)?.cover ?? ''
+    if (!cur.cover || (tracks.length > 0 && !tracks.some((t) => t.cover === cur.cover))) {
+      db().prepare('UPDATE playlists SET cover=? WHERE id=?').run(firstCover, cleanId)
+    }
+  }
+  return { tracks, playlist: getLocalPlaylistById(cleanId) }
+}
+
+export function saveRecentRadio(station: TrackRadioStation, maxKeep = 6): TrackRadioStation[] {
+  const safeId = String(station.id || station.seedTrack?.id || '').trim()
+  if (!safeId || !station.seedTrack) return listRecentRadios(maxKeep)
+  const now = station.updatedAt || Date.now()
+  db()
+    .prepare(
+      `INSERT INTO recent_radios(
+         id, custom_title, seed_track_json, tracks_json, featured_artists_json, side_covers_json, total_duration_sec, updated_at
+       ) VALUES(?,?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+         custom_title=excluded.custom_title,
+         seed_track_json=excluded.seed_track_json,
+         tracks_json=excluded.tracks_json,
+         featured_artists_json=excluded.featured_artists_json,
+         side_covers_json=excluded.side_covers_json,
+         total_duration_sec=excluded.total_duration_sec,
+         updated_at=excluded.updated_at`
+    )
+    .run(
+      safeId,
+      String(station.customTitle || '').trim(),
+      JSON.stringify(station.seedTrack),
+      JSON.stringify(station.tracks ?? []),
+      JSON.stringify(station.featuredArtists ?? []),
+      JSON.stringify(station.sideCovers ?? []),
+      Math.max(0, Math.round(station.totalDurationSec || 0)),
+      now
+    )
+
+  // Keep only the most recent `maxKeep` (default 6) radio stations
+  db()
+    .prepare(
+      `DELETE FROM recent_radios
+       WHERE id NOT IN (SELECT id FROM recent_radios ORDER BY updated_at DESC LIMIT ?)`
+    )
+    .run(Math.max(1, Math.min(20, maxKeep)))
+
+  return listRecentRadios(maxKeep)
+}
+
+export function listRecentRadios(limit = 6): TrackRadioStation[] {
+  const safeLimit = Math.max(1, Math.min(20, Math.round(limit)))
+  const rows = db()
+    .prepare(
+      `SELECT id, custom_title, seed_track_json, tracks_json, featured_artists_json, side_covers_json, total_duration_sec, updated_at
+       FROM recent_radios
+       ORDER BY updated_at DESC
+       LIMIT ?`
+    )
+    .all(safeLimit) as {
+    id: string
+    custom_title?: string
+    seed_track_json: string
+    tracks_json: string
+    featured_artists_json: string
+    side_covers_json: string
+    total_duration_sec: number
+    updated_at: number
+  }[]
+
+  const out: TrackRadioStation[] = []
+  for (const r of rows) {
+    try {
+      const rawSeed = JSON.parse(r.seed_track_json) as Track
+      const rawTracks = JSON.parse(r.tracks_json) as Track[]
+      const featuredArtists = JSON.parse(r.featured_artists_json) as string[]
+      const sideCovers = JSON.parse(r.side_covers_json) as string[]
+      if (!rawSeed?.id || !Array.isArray(rawTracks)) continue
+      const hydratedSeed = hydrateTracks([rawSeed])[0] ?? rawSeed
+      const hydratedTracks = rawTracks.length ? hydrateTracks(rawTracks) : [hydratedSeed]
+      out.push({
+        id: r.id,
+        customTitle: r.custom_title ? String(r.custom_title) : undefined,
+        seedTrack: hydratedSeed,
+        tracks: hydratedTracks,
+        featuredArtists: Array.isArray(featuredArtists) ? featuredArtists : [],
+        sideCovers: Array.isArray(sideCovers) ? sideCovers : [],
+        totalDurationSec:
+          Number(r.total_duration_sec) || hydratedTracks.reduce((sum, t) => sum + Math.max(0, Number(t.duration) || 0), 0),
+        updatedAt: Number(r.updated_at) || Date.now()
+      })
+    } catch {
+      /* skip corrupt row */
+    }
+  }
+  return out
+}
+
+function resolveFollowedArtistKey(artist: {
+  id?: string | number
+  deezerId?: number
+  name?: string
+}): { id: string; deezerId: number; nameKey: string } {
+  const cleanName = String(artist?.name || '').trim()
+  const nameKey = cleanName ? `name:${cleanName.toLowerCase()}` : ''
+  const rawDz = Number(artist?.deezerId ?? artist?.id)
+  if (Number.isFinite(rawDz) && rawDz > 0) {
+    const dzId = Math.round(rawDz)
+    return { id: String(dzId), deezerId: dzId, nameKey }
+  }
+  const rawStrId = typeof artist?.id === 'string' ? artist.id.trim() : ''
+  if (rawStrId && rawStrId !== '0') {
+    const parsedNum = /^\d+$/.test(rawStrId) ? Number(rawStrId) : 0
+    return {
+      id: rawStrId,
+      deezerId: Number.isFinite(parsedNum) && parsedNum > 0 ? Math.round(parsedNum) : 0,
+      nameKey
+    }
+  }
+  return { id: nameKey, deezerId: 0, nameKey }
+}
+
+export function listFollowedArtists(): FollowedArtist[] {
+  const rows = db()
+    .prepare(
+      `SELECT id, deezer_id, name, picture, fans, created_at
+       FROM followed_artists
+       ORDER BY created_at DESC, name COLLATE NOCASE ASC`
+    )
+    .all() as {
+    id: string
+    deezer_id: number
+    name: string
+    picture: string
+    fans: number
+    created_at: number
+  }[]
+  return rows.map((r) => {
+    const id = String(r.id || '')
+    const parsedDz = Number(r.deezer_id) || (/^\d+$/.test(id) ? Number(id) : 0)
+    const pic = String(r.picture || '')
+    const ts = Number(r.created_at) || 0
+    return {
+      id,
+      deezerId: parsedDz,
+      name: String(r.name || ''),
+      picture: pic,
+      pictureUrl: pic,
+      fans: Number(r.fans) || 0,
+      createdAt: ts,
+      addedAt: ts
+    }
+  })
+}
+
+export function followArtist(
+  artist: ArtistSummary | { id?: string | number; deezerId?: number; name: string; picture?: string; pictureUrl?: string; fans?: number }
+): FollowedArtist[] {
+  const name = String(artist?.name || '').trim().slice(0, 160)
+  if (!name) return listFollowedArtists()
+  const key = resolveFollowedArtistKey(artist)
+  if (!key.id) return listFollowedArtists()
+  const picture = String(('picture' in artist ? artist.picture : '') || ('pictureUrl' in artist ? artist.pictureUrl : '') || '').trim()
+  const fans = Math.max(0, Math.round(Number(artist?.fans) || 0))
+  const now = Date.now()
+
+  db().transaction(() => {
+    // If artist was previously stored under fallback name: key and now has a Deezer ID, deduplicate cleanly
+    if (key.deezerId > 0 && key.nameKey && key.nameKey !== key.id) {
+      db().prepare('DELETE FROM followed_artists WHERE id=?').run(key.nameKey)
+    }
+    db()
+      .prepare(
+        `INSERT INTO followed_artists(id, deezer_id, name, picture, fans, created_at)
+         VALUES(?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           deezer_id=CASE WHEN excluded.deezer_id>0 THEN excluded.deezer_id ELSE deezer_id END,
+           name=excluded.name,
+           picture=CASE WHEN excluded.picture!='' THEN excluded.picture ELSE picture END,
+           fans=CASE WHEN excluded.fans>0 THEN excluded.fans ELSE fans END,
+           created_at=excluded.created_at`
+      )
+      .run(key.id, key.deezerId, name, picture, fans, now)
+  })()
+
+  try {
+    db().pragma('wal_checkpoint(PASSIVE)')
+  } catch {
+    /* ignore */
+  }
+  return listFollowedArtists()
+}
+
+export function unfollowArtist(artistId: string | number): FollowedArtist[] {
+  const rawStr = String(artistId ?? '').trim()
+  if (!rawStr) return listFollowedArtists()
+  const numId = /^\d+$/.test(rawStr) ? Math.round(Number(rawStr)) : 0
+  if (numId > 0) {
+    db().prepare('DELETE FROM followed_artists WHERE id=? OR deezer_id=?').run(rawStr, numId)
+  } else {
+    db().prepare('DELETE FROM followed_artists WHERE id=? OR LOWER(name)=LOWER(?)').run(rawStr, rawStr.replace(/^name:/i, ''))
+  }
+  try {
+    db().pragma('wal_checkpoint(PASSIVE)')
+  } catch {
+    /* ignore */
+  }
+  return listFollowedArtists()
 }
 
 export function listTrackBookmarks(trackKey: string): TrackBookmark[] {
@@ -523,19 +1034,92 @@ export function likeTracksBatch(tracks: Track[]): string[] {
   return (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
 }
 
+export function getDefaultDjModel(provider: DjLlmProvider): string {
+  if (provider === 'wave_builtin') return 'wave-ai'
+  if (provider === 'openai') return 'gpt-4o-mini'
+  if (provider === 'groq') return 'llama-3.3-70b-versatile'
+  if (provider === 'openrouter') return 'openrouter/auto'
+  return 'gemini-3.8-flash'
+}
+
+export function sanitizeDjModelName(provider: DjLlmProvider, raw: unknown): string {
+  if (provider === 'wave_builtin') return 'wave-ai'
+  const s = typeof raw === 'string' ? raw.trim().slice(0, 120) : ''
+  if (!s) return getDefaultDjModel(provider)
+  if (provider === 'gemini') {
+    const clean = s
+      .replace(/^\/+/, '')
+      .replace(/^(?:models\/)+/i, '')
+      .replace(/\s+/g, '')
+      .trim()
+    return clean || getDefaultDjModel('gemini')
+  }
+  return s
+}
+
+function normalizeDjProvider(raw: unknown): DjLlmProvider {
+  if (
+    raw === 'wave_builtin' ||
+    raw === 'openai' ||
+    raw === 'groq' ||
+    raw === 'openrouter' ||
+    raw === 'gemini'
+  ) {
+    return raw
+  }
+  return 'wave_builtin'
+}
+
+function normalizeDjPersona(raw: unknown): DjPersona {
+  if (raw === 'sassy_critic' || raw === 'music_geek' || raw === 'night_host') return raw
+  return 'night_host'
+}
+
+function normalizeDjVoice(raw: unknown, voiceEnabled?: unknown): DjVoice {
+  if (voiceEnabled === false && raw !== 'dmitry' && raw !== 'svetlana') return 'off'
+  if (raw === 'off') return 'off'
+  if (raw === 'svetlana' || raw === 'female') return 'svetlana'
+  if (raw === 'dmitry' || raw === 'male') return 'dmitry'
+  return voiceEnabled === false ? 'off' : 'dmitry'
+}
+
+function maskApiKey(key: string): string {
+  const clean = key.trim()
+  if (!clean) return ''
+  if (clean.length <= 8) return '••••••••'
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   crossSyncLikes: false,
   yandexQuality: '320',
   superWaveMix: { yandex: 35, spotify: 30, soundcloud: 20, local: 15 },
   minimizeToTray: true,
   aiDjEnabled: false,
+  aiDjVoiceEnabled: true,
+  aiDjPersona: 'night_host',
   aiDjFrequency: 3,
-  aiDjVoice: 'male',
-  aiDjLlmProvider: 'auto',
-  aiDjApiKey: '',
+  aiDjVoice: 'dmitry',
+  aiDjProvider: 'wave_builtin',
+  aiDjModel: getDefaultDjModel('wave_builtin'),
+  aiDjHasKey: false,
+  aiDjKeyMasked: '',
   discordRpcEnabled: true,
   autoGainEnabled: true,
   autoGainLevel: 'standard',
+  audioOutputDeviceId: 'default',
+  customBgEnabled: false,
+  customBgFile: '',
+  customBgVersion: 0,
+  customBgBlur: 16,
+  customBgDim: 55,
+  customBgGlassOpacity: 55,
+  customBgPauseOnHide: true,
+  newYearThemeEnabled: false,
+  snowEnabled: false,
+  snowIntensity: 65,
+  snowSpeed: 1.0,
+  snowScale: 1.0,
   discoveryMode: 'balanced',
   waveTimeAdapt: true
 }
@@ -544,15 +1128,16 @@ function djKeyFilePath(): string {
   return join(app.getPath('userData'), 'ai-dj-key.bin')
 }
 
-function loadDjApiKey(): string {
+/** Main-process-only helper to decrypt the BYOK API key from safeStorage. Never pass this to renderer! */
+export function getDjApiKey(): string {
   const fp = djKeyFilePath()
   if (!existsSync(fp)) return ''
   try {
     const buf = readFileSync(fp)
     const tag = buf.subarray(0, 4).toString('ascii')
     const payload = buf.subarray(4)
-    if (tag === 'ENC1' && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(payload)
-    if (tag === 'RAW1') return payload.toString('utf-8')
+    if (tag === 'ENC1' && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(payload).trim()
+    if (tag === 'RAW1') return payload.toString('utf-8').trim()
   } catch {
     /* ignore */
   }
@@ -574,22 +1159,45 @@ function saveDjApiKey(key: string): void {
   }
   try {
     if (safeStorage.isEncryptionAvailable()) {
-      writeFileSync(fp, Buffer.concat([Buffer.from('ENC1'), safeStorage.encryptString(clean)]))
+      writeFileSync(fp, Buffer.concat([Buffer.from('ENC1'), safeStorage.encryptString(clean)]), { mode: 0o600 })
     } else {
-      writeFileSync(fp, Buffer.concat([Buffer.from('RAW1'), Buffer.from(clean, 'utf-8')]))
+      writeFileSync(fp, Buffer.concat([Buffer.from('RAW1'), Buffer.from(clean, 'utf-8')]), { mode: 0o600 })
     }
   } catch {
     /* ignore */
   }
 }
 
+export function setDjApiKey(rawKey: string): AppSettings {
+  const clean = (rawKey || '').trim()
+  saveDjApiKey(clean)
+  if (!clean && getSettings().aiDjProvider !== 'wave_builtin') {
+    return updateSettings({ aiDjEnabled: false })
+  }
+  return getSettings()
+}
+
 export function getSettings(): AppSettings {
   const row = db().prepare("SELECT value FROM settings WHERE key='app'").get() as { value: string } | undefined
-  const aiDjApiKey = loadDjApiKey()
-  if (!row) return { ...DEFAULT_SETTINGS, superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix }, aiDjApiKey }
+  const rawKey = getDjApiKey()
+  const aiDjHasKey = Boolean(rawKey)
+  const aiDjKeyMasked = maskApiKey(rawKey)
+  if (!row) {
+    return {
+      ...DEFAULT_SETTINGS,
+      superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix },
+      aiDjHasKey,
+      aiDjKeyMasked
+    }
+  }
   try {
-    const parsed = JSON.parse(row.value) as Partial<AppSettings>
+    const parsed = JSON.parse(row.value) as Partial<AppSettings> & { aiDjLlmProvider?: string }
     const freq = parsed.aiDjFrequency === 5 || parsed.aiDjFrequency === 8 ? parsed.aiDjFrequency : 3
+    const provider = normalizeDjProvider(parsed.aiDjProvider ?? parsed.aiDjLlmProvider)
+    const model = sanitizeDjModelName(provider, parsed.aiDjModel)
+    const djReady = provider === 'wave_builtin' || aiDjHasKey
+    const aiDjVoice = normalizeDjVoice(parsed.aiDjVoice, parsed.aiDjVoiceEnabled)
+    const aiDjVoiceEnabled = aiDjVoice !== 'off'
     return {
       crossSyncLikes: Boolean(parsed.crossSyncLikes),
       yandexQuality: parsed.yandexQuality === '192' ? '192' : '320',
@@ -600,47 +1208,145 @@ export function getSettings(): AppSettings {
         local: Number(parsed.superWaveMix?.local ?? DEFAULT_SETTINGS.superWaveMix.local)
       },
       minimizeToTray: parsed.minimizeToTray ?? DEFAULT_SETTINGS.minimizeToTray,
-      aiDjEnabled: Boolean(parsed.aiDjEnabled),
+      aiDjEnabled: djReady ? Boolean(parsed.aiDjEnabled) : false,
+      aiDjVoiceEnabled,
+      aiDjPersona: normalizeDjPersona(parsed.aiDjPersona),
       aiDjFrequency: freq,
-      aiDjVoice: parsed.aiDjVoice === 'female' ? 'female' : 'male',
-      aiDjLlmProvider:
-        parsed.aiDjLlmProvider === 'gemini' || parsed.aiDjLlmProvider === 'openai' ? parsed.aiDjLlmProvider : 'auto',
-      aiDjApiKey,
+      aiDjVoice,
+      aiDjProvider: provider,
+      aiDjModel: model,
+      aiDjHasKey,
+      aiDjKeyMasked,
       discordRpcEnabled: parsed.discordRpcEnabled ?? DEFAULT_SETTINGS.discordRpcEnabled,
       autoGainEnabled: parsed.autoGainEnabled ?? DEFAULT_SETTINGS.autoGainEnabled,
       autoGainLevel:
         parsed.autoGainLevel === 'quiet' || parsed.autoGainLevel === 'loud' ? parsed.autoGainLevel : 'standard',
+      audioOutputDeviceId:
+        typeof parsed.audioOutputDeviceId === 'string' && parsed.audioOutputDeviceId.trim()
+          ? parsed.audioOutputDeviceId.trim()
+          : 'default',
+      customBgEnabled: Boolean(parsed.customBgEnabled),
+      customBgFile:
+        typeof parsed.customBgFile === 'string' && /^background\.(?:gif|webp|png|jpe?g)$/i.test(parsed.customBgFile.trim())
+          ? parsed.customBgFile.trim()
+          : '',
+      customBgVersion: Number.isFinite(Number(parsed.customBgVersion)) ? Number(parsed.customBgVersion) : 0,
+      customBgBlur: Math.max(0, Math.min(40, Math.round(Number(parsed.customBgBlur ?? DEFAULT_SETTINGS.customBgBlur)))),
+      customBgDim: Math.max(10, Math.min(85, Math.round(Number(parsed.customBgDim ?? DEFAULT_SETTINGS.customBgDim)))),
+      customBgGlassOpacity: Math.max(
+        20,
+        Math.min(90, Math.round(Number(parsed.customBgGlassOpacity ?? DEFAULT_SETTINGS.customBgGlassOpacity)))
+      ),
+      customBgPauseOnHide: parsed.customBgPauseOnHide ?? DEFAULT_SETTINGS.customBgPauseOnHide,
+      newYearThemeEnabled: Boolean(parsed.newYearThemeEnabled),
+      snowEnabled: Boolean(parsed.snowEnabled),
+      snowIntensity: Math.max(20, Math.min(150, Math.round(Number(parsed.snowIntensity ?? DEFAULT_SETTINGS.snowIntensity)))),
+      snowSpeed: Math.max(
+        0.5,
+        Math.min(2.5, Math.round(Number(parsed.snowSpeed ?? DEFAULT_SETTINGS.snowSpeed) * 100) / 100)
+      ),
+      snowScale: Math.max(
+        0.5,
+        Math.min(1.5, Math.round(Number(parsed.snowScale ?? DEFAULT_SETTINGS.snowScale) * 100) / 100)
+      ),
       discoveryMode:
         parsed.discoveryMode === 'familiar' || parsed.discoveryMode === 'discovery' ? parsed.discoveryMode : 'balanced',
       waveTimeAdapt: parsed.waveTimeAdapt ?? DEFAULT_SETTINGS.waveTimeAdapt
     }
   } catch {
-    return { ...DEFAULT_SETTINGS, superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix }, aiDjApiKey }
+    return {
+      ...DEFAULT_SETTINGS,
+      superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix },
+      aiDjHasKey,
+      aiDjKeyMasked
+    }
   }
 }
 
 export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   const cur = getSettings()
-  if (typeof patch.aiDjApiKey === 'string') {
-    saveDjApiKey(patch.aiDjApiKey)
+  const rawKey = getDjApiKey()
+  const aiDjHasKey = Boolean(rawKey)
+  const aiDjKeyMasked = maskApiKey(rawKey)
+  const nextProvider = patch.aiDjProvider !== undefined ? normalizeDjProvider(patch.aiDjProvider) : cur.aiDjProvider
+  const nextModel =
+    typeof patch.aiDjModel === 'string' && patch.aiDjModel.trim()
+      ? sanitizeDjModelName(nextProvider, patch.aiDjModel)
+      : patch.aiDjProvider !== undefined && patch.aiDjProvider !== cur.aiDjProvider
+        ? getDefaultDjModel(nextProvider)
+        : sanitizeDjModelName(nextProvider, cur.aiDjModel)
+  let nextVoice: DjVoice = cur.aiDjVoice
+  let nextVoiceEnabled: boolean = cur.aiDjVoiceEnabled
+  if (patch.aiDjVoice !== undefined) {
+    nextVoice = normalizeDjVoice(patch.aiDjVoice)
+    nextVoiceEnabled = nextVoice !== 'off'
+  } else if (patch.aiDjVoiceEnabled !== undefined) {
+    nextVoiceEnabled = Boolean(patch.aiDjVoiceEnabled)
+    nextVoice = nextVoiceEnabled ? (cur.aiDjVoice === 'off' ? 'dmitry' : cur.aiDjVoice) : 'off'
   }
   const next: AppSettings = {
     crossSyncLikes: patch.crossSyncLikes ?? cur.crossSyncLikes,
     yandexQuality: patch.yandexQuality ?? cur.yandexQuality,
     superWaveMix: patch.superWaveMix ? { ...cur.superWaveMix, ...patch.superWaveMix } : cur.superWaveMix,
     minimizeToTray: patch.minimizeToTray ?? cur.minimizeToTray,
-    aiDjEnabled: patch.aiDjEnabled ?? cur.aiDjEnabled,
+    aiDjEnabled: nextProvider === 'wave_builtin' || aiDjHasKey ? (patch.aiDjEnabled ?? cur.aiDjEnabled) : false,
+    aiDjVoiceEnabled: nextVoiceEnabled,
+    aiDjPersona: patch.aiDjPersona !== undefined ? normalizeDjPersona(patch.aiDjPersona) : cur.aiDjPersona,
     aiDjFrequency: patch.aiDjFrequency ?? cur.aiDjFrequency,
-    aiDjVoice: patch.aiDjVoice ?? cur.aiDjVoice,
-    aiDjLlmProvider: patch.aiDjLlmProvider ?? cur.aiDjLlmProvider,
-    aiDjApiKey: typeof patch.aiDjApiKey === 'string' ? patch.aiDjApiKey.trim() : cur.aiDjApiKey,
+    aiDjVoice: nextVoice,
+    aiDjProvider: nextProvider,
+    aiDjModel: nextModel,
+    aiDjHasKey,
+    aiDjKeyMasked,
     discordRpcEnabled: patch.discordRpcEnabled ?? cur.discordRpcEnabled,
     autoGainEnabled: patch.autoGainEnabled ?? cur.autoGainEnabled,
     autoGainLevel: patch.autoGainLevel ?? cur.autoGainLevel,
+    audioOutputDeviceId:
+      typeof patch.audioOutputDeviceId === 'string' && patch.audioOutputDeviceId.trim()
+        ? patch.audioOutputDeviceId.trim()
+        : cur.audioOutputDeviceId,
+    customBgEnabled: patch.customBgEnabled ?? cur.customBgEnabled,
+    customBgFile:
+      typeof patch.customBgFile === 'string'
+        ? /^background\.(?:gif|webp|png|jpe?g)$/i.test(patch.customBgFile.trim())
+          ? patch.customBgFile.trim()
+          : ''
+        : cur.customBgFile,
+    customBgVersion:
+      typeof patch.customBgVersion === 'number' && Number.isFinite(patch.customBgVersion)
+        ? patch.customBgVersion
+        : cur.customBgVersion,
+    customBgBlur:
+      typeof patch.customBgBlur === 'number' && Number.isFinite(patch.customBgBlur)
+        ? Math.max(0, Math.min(40, Math.round(patch.customBgBlur)))
+        : cur.customBgBlur,
+    customBgDim:
+      typeof patch.customBgDim === 'number' && Number.isFinite(patch.customBgDim)
+        ? Math.max(10, Math.min(85, Math.round(patch.customBgDim)))
+        : cur.customBgDim,
+    customBgGlassOpacity:
+      typeof patch.customBgGlassOpacity === 'number' && Number.isFinite(patch.customBgGlassOpacity)
+        ? Math.max(20, Math.min(90, Math.round(patch.customBgGlassOpacity)))
+        : cur.customBgGlassOpacity,
+    customBgPauseOnHide: patch.customBgPauseOnHide ?? cur.customBgPauseOnHide,
+    newYearThemeEnabled: patch.newYearThemeEnabled ?? cur.newYearThemeEnabled,
+    snowEnabled: patch.snowEnabled ?? cur.snowEnabled,
+    snowIntensity:
+      typeof patch.snowIntensity === 'number' && Number.isFinite(patch.snowIntensity)
+        ? Math.max(20, Math.min(150, Math.round(patch.snowIntensity)))
+        : cur.snowIntensity,
+    snowSpeed:
+      typeof patch.snowSpeed === 'number' && Number.isFinite(patch.snowSpeed)
+        ? Math.max(0.5, Math.min(2.5, Math.round(patch.snowSpeed * 100) / 100))
+        : cur.snowSpeed,
+    snowScale:
+      typeof patch.snowScale === 'number' && Number.isFinite(patch.snowScale)
+        ? Math.max(0.5, Math.min(1.5, Math.round(patch.snowScale * 100) / 100))
+        : cur.snowScale,
     discoveryMode: patch.discoveryMode ?? cur.discoveryMode,
     waveTimeAdapt: patch.waveTimeAdapt ?? cur.waveTimeAdapt
   }
-  const { aiDjApiKey: _secret, ...safeToStore } = next
+  const { aiDjHasKey: _has, aiDjKeyMasked: _mask, ...safeToStore } = next
   db()
     .prepare("INSERT INTO settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(JSON.stringify(safeToStore))

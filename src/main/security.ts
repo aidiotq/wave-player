@@ -1,8 +1,10 @@
 import { shell } from 'electron'
+import { closeSync, openSync, readSync } from 'fs'
 import { basename, extname, isAbsolute, relative, resolve } from 'path'
 
 const AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus', '.wma', '.webm'])
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
+const CUSTOM_BG_EXTS = new Set(['.gif', '.webp', '.png', '.jpg', '.jpeg'])
 
 function normForCompare(p: string): string {
   const abs = resolve(p)
@@ -52,6 +54,64 @@ export function isAllowedAudioFile(filePath: string): boolean {
 export function isAllowedImageFile(filePath: string): boolean {
   if (!filePath || filePath.includes('\0')) return false
   return IMAGE_EXTS.has(extname(filePath).toLowerCase())
+}
+
+export function isAllowedBgFile(filePath: string): boolean {
+  if (!filePath || filePath.includes('\0')) return false
+  return CUSTOM_BG_EXTS.has(extname(filePath).toLowerCase())
+}
+
+/**
+ * Verifies the real file magic bytes (PNG, JPEG, WebP, and optionally GIF)
+ * so renamed executables/HTML/scripts cannot bypass extension validation.
+ */
+export function hasValidImageMagicBytes(filePath: string, allowGif = false): boolean {
+  if (!filePath || filePath.includes('\0')) return false
+  let fd = -1
+  try {
+    fd = openSync(filePath, 'r')
+    const buf = Buffer.alloc(16)
+    const bytesRead = readSync(fd, buf, 0, 16, 0)
+    if (bytesRead < 12) return false
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    const isPng =
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    if (isPng) return true
+
+    // JPEG: FF D8 FF
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+    if (isJpeg) return true
+
+    // WebP: "RIFF" .... "WEBP"
+    const isWebp = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    if (isWebp) return true
+
+    // GIF: "GIF87a" or "GIF89a" (allowed only for custom backgrounds)
+    if (allowGif) {
+      const hdr = buf.subarray(0, 6).toString('ascii')
+      if (hdr === 'GIF87a' || hdr === 'GIF89a') return true
+    }
+
+    return false
+  } catch {
+    return false
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /**

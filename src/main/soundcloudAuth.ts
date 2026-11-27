@@ -425,7 +425,7 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
       modal: false,
       autoHideMenuBar: true,
       backgroundColor: '#121212',
-      title: 'Вход в SoundCloud — Wave Player',
+      title: 'Вход в SoundCloud — Wave',
       webPreferences: {
         partition: SC_PARTITION,
         nodeIntegration: false,
@@ -438,6 +438,11 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
     })
     win.setMenuBarVisibility(false)
     win.webContents.setUserAgent(SC_UA)
+    win.webContents.on('will-navigate', (event, url) => {
+      if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+        event.preventDefault()
+      }
+    })
     // Allow only HTTPS OAuth popups (e.g., Sign in with Google/Apple) with strict sandboxed preferences
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (!isSafeHttpUrl(url, { httpsOnly: true })) return { action: 'deny' }
@@ -455,6 +460,14 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
           }
         }
       }
+    })
+    win.webContents.on('did-create-window', (childWin) => {
+      childWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      childWin.webContents.on('will-navigate', (event, url) => {
+        if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+          event.preventDefault()
+        }
+      })
     })
     win.webContents.on('devtools-opened', () => {
       if (!win.isDestroyed()) win.webContents.closeDevTools()
@@ -940,6 +953,28 @@ export async function searchSoundCloudTrack(artist: string, title: string): Prom
     return mapped ? (hydrateTracks([mapped])[0] ?? mapped) : null
   } catch {
     return null
+  }
+}
+
+/** Searches SoundCloud and returns top N tracks with real provider metadata (title, artist, cover, duration). */
+export async function searchSoundCloudTracks(artist: string, title: string, limit = 5): Promise<Track[]> {
+  if (!auth) return []
+  const q = `${artist} ${title}`.trim()
+  if (!q) return []
+  const safeLimit = Math.max(1, Math.min(10, limit))
+  try {
+    const data = await scJson(
+      `/search/tracks?q=${encodeURIComponent(q)}&limit=${safeLimit}`,
+      auth.oauthToken,
+      auth.clientId
+    )
+    const items: any[] = Array.isArray(data?.collection) ? data.collection : []
+    return items
+      .slice(0, safeLimit)
+      .map((item) => mapSoundCloudTrack(item))
+      .filter((t): t is Track => Boolean(t))
+  } catch {
+    return []
   }
 }
 

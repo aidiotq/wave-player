@@ -1,11 +1,15 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowLeftRight,
+  ArrowUpDown,
   Ban,
   Bookmark,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   CloudDownload,
   Coffee,
@@ -28,11 +32,15 @@ import {
   Moon,
   MoreHorizontal,
   Music2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   PictureInPicture2,
+  Pin,
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Repeat,
   Repeat1,
   Search,
@@ -44,120 +52,861 @@ import {
   Sparkles,
   Square,
   Trash2,
+  User,
+  UserMinus,
   Users,
   Volume2,
   VolumeX,
   X
 } from 'lucide-react'
 import { SUPPORT_CONFIG } from '../../config/support'
-import type { AutoGainLevel, LyricsData, Track, TrackBookmark } from '../../shared/types'
+import type {
+  AutoGainLevel,
+  FollowedArtist,
+  LocalPlaylist,
+  LyricsData,
+  OfflineTrackItem,
+  Track,
+  TrackBookmark
+} from '../../shared/types'
 import { EQ_LABELS, EQ_PRESETS, fmt, getAnalyser } from './audio'
-import { getOfflineTrackKey, useStore, type AbLoopState, type View } from './store'
+import { PlaylistContextMenu } from './PlaylistModals'
+import { getCustomBgUrl, getOfflineTrackKey, useStore, type AbLoopState } from './store'
+
+export function CustomBackground() {
+  const settings = useStore((s) => s.settings)
+  const [hidden, setHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
+  const [broken, setBroken] = useState(false)
+
+  const bgUrl = getCustomBgUrl(settings)
+  const active = Boolean(settings.customBgEnabled && bgUrl && !broken)
+
+  useEffect(() => {
+    setBroken(false)
+  }, [bgUrl])
+
+  useEffect(() => {
+    let docHidden = document.hidden
+    let winHidden = false
+    const sync = (): void => setHidden(docHidden || winHidden)
+    const onVis = (): void => {
+      docHidden = document.hidden
+      sync()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    const unsubWin = window.api.onWindowHidden((isHidden) => {
+      winHidden = isHidden
+      sync()
+    })
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      unsubWin()
+    }
+  }, [])
+
+  if (!active) return null
+  const shouldPause = Boolean(settings.customBgPauseOnHide && hidden)
+
+  return (
+    <div
+      className="fixed inset-0 z-0 pointer-events-none overflow-hidden select-none"
+      aria-hidden="true"
+    >
+      {!shouldPause && (
+        <img
+          src={bgUrl}
+          alt=""
+          onError={() => setBroken(true)}
+          className="w-full h-full object-cover"
+          style={{
+            filter: 'blur(var(--bg-blur, 16px))',
+            transform: 'scale(1.12)',
+            willChange: 'transform'
+          }}
+        />
+      )}
+      <div
+        className="absolute inset-0 transition-colors duration-200"
+        style={{ background: 'rgba(8, 8, 12, var(--bg-dim, 0.55))' }}
+      />
+    </div>
+  )
+}
+
+function TopProfileMenuPopover({
+  triggerRef,
+  onClose,
+  onOpenSupport
+}: {
+  triggerRef: React.RefObject<HTMLButtonElement | null>
+  onClose: () => void
+  onOpenSupport: () => void
+}) {
+  const popoverRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ top: number; right: number }>({ top: 56, right: 14 })
+  const {
+    view,
+    setView,
+    social,
+    setAuthModalOpen,
+    setUnlockModalOpen,
+    waveSignOut,
+    toggleFriendsDrawer,
+    openDjChatWithFocus,
+    djSpeaking,
+    offlineCount,
+    yandex,
+    yandexBusy,
+    loginYandex,
+    logoutYandex,
+    spotify,
+    spotifyBusy,
+    loginSpotify,
+    logoutSpotify,
+    soundcloud,
+    soundcloudBusy,
+    loginSoundCloud,
+    logoutSoundCloud,
+    updateStatus,
+    installUpdate
+  } = useStore(
+    useShallow((s) => ({
+      view: s.view,
+      setView: s.setView,
+      social: s.social,
+      setAuthModalOpen: s.setAuthModalOpen,
+      setUnlockModalOpen: s.setUnlockModalOpen,
+      waveSignOut: s.waveSignOut,
+      toggleFriendsDrawer: s.toggleFriendsDrawer,
+      openDjChatWithFocus: s.openDjChatWithFocus,
+      djSpeaking: s.djSpeaking,
+      offlineCount: s.offlineCacheStats.trackCount,
+      yandex: s.yandex,
+      yandexBusy: s.yandexBusy,
+      loginYandex: s.loginYandex,
+      logoutYandex: s.logoutYandex,
+      spotify: s.spotify,
+      spotifyBusy: s.spotifyBusy,
+      loginSpotify: s.loginSpotify,
+      logoutSpotify: s.logoutSpotify,
+      soundcloud: s.soundcloud,
+      soundcloudBusy: s.soundcloudBusy,
+      loginSoundCloud: s.loginSoundCloud,
+      logoutSoundCloud: s.logoutSoundCloud,
+      updateStatus: s.updateStatus,
+      installUpdate: s.installUpdate
+    }))
+  )
+
+  const servicesUnlocked = Boolean(social.userId && social.profile?.tgSubscribed === true)
+
+  useLayoutEffect(() => {
+    const update = (): void => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (!rect) return
+      setPos({
+        top: Math.round(rect.bottom + 8),
+        right: Math.max(12, Math.round(window.innerWidth - rect.right))
+      })
+    }
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [triggerRef])
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent): void => {
+      const target = e.target as Node | null
+      if (popoverRef.current?.contains(target) || triggerRef.current?.contains(target)) return
+      onClose()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [onClose, triggerRef])
+
+  const go = (target: 'downloads' | 'import' | 'settings'): void => {
+    setView(target)
+    onClose()
+  }
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      style={{ top: pos.top, right: pos.right }}
+      className="wave-glass-modal fixed z-[100] w-[308px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-80px)] overflow-y-auto rounded-2xl bg-zinc-950/94 backdrop-blur-2xl border border-white/15 shadow-[0_20px_60px_rgba(0,0,0,0.72)] p-2.5 flex flex-col gap-2"
+    >
+      {/* Wave Cloud / Account */}
+      {social.profile ? (
+        <div className="rounded-xl bg-white/5 border border-white/10 p-2.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              toggleFriendsDrawer()
+            }}
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-lg hover:bg-white/5 p-0.5 transition-colors"
+          >
+            {social.profile.avatarUrl ? (
+              <img
+                src={social.profile.avatarUrl}
+                alt={social.profile.username}
+                loading="lazy"
+                decoding="async"
+                className="w-9 h-9 rounded-full object-cover border border-[#00F5D4]/40 shrink-0"
+              />
+            ) : (
+              <span className="w-9 h-9 rounded-full bg-gradient-to-br from-[#1DB954] via-[#00F5D4] to-indigo-500 text-black font-black text-sm flex items-center justify-center shrink-0 shadow">
+                {social.profile.username.charAt(0).toUpperCase()}
+              </span>
+            )}
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white truncate">@{social.profile.username}</div>
+              <div className="text-[10.5px] text-[#00F5D4] truncate">
+                Wave Cloud ·{' '}
+                {social.profile.jamPrivacy === 'open'
+                  ? 'Джем открыт'
+                  : social.profile.jamPrivacy === 'closed'
+                    ? 'Джем закрыт'
+                    : 'По запросу'}
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              void waveSignOut()
+            }}
+            className="text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0"
+            title="Выйти из Wave аккаунта"
+          >
+            <LogOut size={14} />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            onClose()
+            setAuthModalOpen(true)
+          }}
+          className="w-full rounded-xl bg-gradient-to-r from-[#1DB954]/18 via-white/5 to-[#00F5D4]/18 hover:from-[#1DB954]/28 hover:to-[#00F5D4]/28 border border-[#00F5D4]/30 p-2.5 flex items-center gap-2.5 text-left active:scale-[0.98] transition-all"
+        >
+          <span className="w-8 h-8 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] flex items-center justify-center shrink-0">
+            <LogIn size={15} />
+          </span>
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-white truncate">Войти в Wave аккаунт</div>
+            <div className="text-[10.5px] text-zinc-400 truncate">Облако, друзья и Jam</div>
+          </div>
+        </button>
+      )}
+
+      {/* Secondary / Utility Navigation */}
+      <div className="flex flex-col gap-0.5">
+        <button
+          type="button"
+          onClick={() => go('downloads')}
+          className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold transition-all active:scale-[0.99] ${
+            view === 'downloads'
+              ? 'bg-white/12 text-white'
+              : 'text-zinc-200 hover:text-white hover:bg-white/8'
+          }`}
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Download size={15} className="text-[#1ED760] shrink-0" />
+            <span className="truncate">Скачанное</span>
+          </span>
+          {offlineCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] font-bold text-zinc-200 tabular-nums shrink-0">
+              {offlineCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => go('import')}
+          className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
+            view === 'import'
+              ? 'bg-white/12 text-white'
+              : 'text-zinc-200 hover:text-white hover:bg-white/8'
+          }`}
+        >
+          <CloudDownload size={15} className="text-sky-400 shrink-0" />
+          <span className="truncate">Импорт музыки</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onClose()
+            openDjChatWithFocus()
+          }}
+          className="w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-zinc-200 hover:text-white hover:bg-white/8 transition-all active:scale-[0.99]"
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Radio size={15} className="text-[#00F5D4] shrink-0" />
+            <span className="truncate">Чат AI Диджея</span>
+          </span>
+          {djSpeaking && (
+            <span className="px-1.5 py-0.5 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] text-[10px] font-bold shrink-0">
+              В эфире
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => go('settings')}
+          className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
+            view === 'settings'
+              ? 'bg-white/12 text-white'
+              : 'text-zinc-200 hover:text-white hover:bg-white/8'
+          }`}
+        >
+          <Sparkles size={15} className="text-violet-400 shrink-0" />
+          <span className="truncate">AI Диджей (настройки)</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => go('settings')}
+          className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
+            view === 'settings'
+              ? 'bg-white/12 text-white'
+              : 'text-zinc-200 hover:text-white hover:bg-white/8'
+          }`}
+        >
+          <Settings size={15} className="text-zinc-300 shrink-0" />
+          <span className="truncate">Настройки</span>
+        </button>
+      </div>
+
+      {/* Music Services */}
+      <div className="pt-2 border-t border-white/10 flex flex-col gap-1.5">
+        <div className="px-2 text-[10px] font-bold uppercase tracking-widest text-zinc-500">
+          Музыкальные сервисы
+        </div>
+
+        {yandex.connected ? (
+          <div className="rounded-xl bg-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 border border-[#FFCC00]/25">
+            <div className="flex items-center gap-2 min-w-0">
+              {yandex.profile?.avatar ? (
+                <img
+                  src={yandex.profile.avatar}
+                  alt="Яндекс"
+                  className="w-6 h-6 rounded-full object-cover shrink-0"
+                  loading="lazy"
+                  decoding="async"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-[#FFCC00] text-black font-extrabold text-[11px] flex items-center justify-center shrink-0">
+                  Я
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-semibold text-white truncate">
+                  {yandex.profile?.name ?? 'Яндекс'}
+                </div>
+                <div className="text-[10px] text-[#FFCC00] truncate">Яндекс Музыка</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void logoutYandex()}
+              className="text-zinc-400 hover:text-rose-400 p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              title="Выйти из Яндекс Музыки"
+            >
+              <LogOut size={13} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              if (servicesUnlocked) void loginYandex()
+              else setUnlockModalOpen(true)
+            }}
+            disabled={yandexBusy}
+            className="bg-[#FFCC00]/90 hover:bg-[#FFCC00] disabled:opacity-60 text-black rounded-xl px-2.5 py-1.5 flex items-center justify-center gap-1.5 font-bold text-xs active:scale-[0.98] transition-all"
+          >
+            {yandexBusy ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : servicesUnlocked ? (
+              <LogIn size={13} />
+            ) : (
+              <Lock size={12} />
+            )}
+            <span className="truncate">
+              {yandexBusy ? 'Вход в Яндекс…' : servicesUnlocked ? 'Войти через Яндекс Музыку' : 'Яндекс Музыка · Открыть'}
+            </span>
+          </button>
+        )}
+
+        {spotify.connected ? (
+          <div className="rounded-xl bg-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 border border-[#1DB954]/25">
+            <div className="flex items-center gap-2 min-w-0">
+              {spotify.profile?.avatar ? (
+                <img
+                  src={spotify.profile.avatar}
+                  alt="Spotify"
+                  className="w-6 h-6 rounded-full object-cover shrink-0"
+                  loading="lazy"
+                  decoding="async"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-[#1DB954] text-black font-bold text-[10px] flex items-center justify-center shrink-0">
+                  SP
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-semibold text-white truncate">
+                  {spotify.profile?.name ?? 'Spotify'}
+                </div>
+                <div className="text-[10px] text-[#1DB954] truncate">Spotify подключён</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void logoutSpotify()}
+              className="text-zinc-400 hover:text-rose-400 p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              title="Выйти из Spotify"
+            >
+              <LogOut size={13} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              if (servicesUnlocked) void loginSpotify()
+              else setUnlockModalOpen(true)
+            }}
+            disabled={spotifyBusy}
+            className="bg-[#1DB954]/90 hover:bg-[#1ed760] disabled:opacity-60 text-black rounded-xl px-2.5 py-1.5 flex items-center justify-center gap-1.5 font-bold text-xs active:scale-[0.98] transition-all"
+          >
+            {spotifyBusy ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : servicesUnlocked ? (
+              <LogIn size={13} />
+            ) : (
+              <Lock size={12} />
+            )}
+            <span className="truncate">
+              {spotifyBusy ? 'Ожидание входа…' : servicesUnlocked ? 'Войти через Spotify' : 'Spotify · Открыть'}
+            </span>
+          </button>
+        )}
+
+        {soundcloud.connected ? (
+          <div className="rounded-xl bg-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 border border-[#FF5500]/30">
+            <div className="flex items-center gap-2 min-w-0">
+              {soundcloud.profile?.avatar ? (
+                <img
+                  src={soundcloud.profile.avatar}
+                  alt="SoundCloud"
+                  className="w-6 h-6 rounded-full object-cover shrink-0"
+                  loading="lazy"
+                  decoding="async"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-[#FF5500] text-white font-bold text-[10px] flex items-center justify-center shrink-0">
+                  SC
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-semibold text-white truncate">
+                  {soundcloud.profile?.name ?? 'SoundCloud'}
+                </div>
+                <div className="text-[10px] text-[#FF7733] truncate">SoundCloud подключён</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void logoutSoundCloud()}
+              className="text-zinc-400 hover:text-rose-400 p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              title="Выйти из SoundCloud"
+            >
+              <LogOut size={13} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              if (servicesUnlocked) void loginSoundCloud()
+              else setUnlockModalOpen(true)
+            }}
+            disabled={soundcloudBusy}
+            className="bg-[#FF5500]/90 hover:bg-[#FF661A] disabled:opacity-60 text-white rounded-xl px-2.5 py-1.5 flex items-center justify-center gap-1.5 font-bold text-xs active:scale-[0.98] transition-all"
+          >
+            {soundcloudBusy ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : servicesUnlocked ? (
+              <LogIn size={13} />
+            ) : (
+              <Lock size={12} />
+            )}
+            <span className="truncate">
+              {soundcloudBusy ? 'Вход в SoundCloud…' : servicesUnlocked ? 'Войти через SoundCloud' : 'SoundCloud · Открыть'}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {/* Update ready + Support */}
+      <div className="pt-2 border-t border-white/10 flex flex-col gap-1.5">
+        {updateStatus.state === 'downloaded' && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              void installUpdate()
+            }}
+            className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 shadow-md"
+          >
+            <RefreshCw size={13} strokeWidth={2.5} />
+            <span>Обновить до v{updateStatus.latestVersion ?? 'новой'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            onClose()
+            onOpenSupport()
+          }}
+          className="rounded-xl bg-white/5 hover:bg-white/10 p-2 flex items-center gap-2.5 text-left active:scale-[0.98] transition-all group border border-white/5"
+        >
+          <span className="w-7 h-7 rounded-lg bg-amber-400/15 text-amber-300 flex items-center justify-center shrink-0 group-hover:bg-amber-400 group-hover:text-black transition-colors">
+            <Coffee size={14} />
+          </span>
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-white truncate">Поддержать проект</div>
+            <div className="text-[10.5px] text-zinc-400 group-hover:text-amber-300 transition-colors truncate">
+              {SUPPORT_CONFIG.authorHandle} · Кофе
+            </div>
+          </div>
+        </button>
+      </div>
+    </div>,
+    document.body
+  )
+}
 
 export function TitleBar() {
   const [maximized, setMaximized] = useState(false)
-  const current = useStore((s) => s.current)
-  const jam = useStore((s) => s.jam)
-  const jamOpen = useStore((s) => s.jamOpen)
-  const toggleJamPanel = useStore((s) => s.toggleJamPanel)
-  const social = useStore((s) => s.social)
-  const friendsOpen = useStore((s) => s.friendsOpen)
-  const toggleFriendsDrawer = useStore((s) => s.toggleFriendsDrawer)
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const [supportOpen, setSupportOpen] = useState(false)
+  const profileBtnRef = useRef<HTMLButtonElement>(null)
+  const {
+    view,
+    setView,
+    navHistory,
+    navIndex,
+    goBack,
+    goForward,
+    globalSearchQuery,
+    setGlobalSearchQuery,
+    openGlobalSearch,
+    jam,
+    jamOpen,
+    toggleJamPanel,
+    social,
+    friendsOpen,
+    toggleFriendsDrawer,
+    updateStatus,
+    updateDismissed
+  } = useStore(
+    useShallow((s) => ({
+      view: s.view,
+      setView: s.setView,
+      navHistory: s.navHistory,
+      navIndex: s.navIndex,
+      goBack: s.goBack,
+      goForward: s.goForward,
+      globalSearchQuery: s.globalSearchQuery,
+      setGlobalSearchQuery: s.setGlobalSearchQuery,
+      openGlobalSearch: s.openGlobalSearch,
+      jam: s.jam,
+      jamOpen: s.jamOpen,
+      toggleJamPanel: s.toggleJamPanel,
+      social: s.social,
+      friendsOpen: s.friendsOpen,
+      toggleFriendsDrawer: s.toggleFriendsDrawer,
+      updateStatus: s.updateStatus,
+      updateDismissed: s.updateDismissed
+    }))
+  )
 
   useEffect(() => {
     void window.api.winIsMaximized().then(setMaximized).catch(() => undefined)
     return window.api.onMaximized(setMaximized)
   }, [])
 
+  const canGoBack = navIndex > 0
+  const canGoForward = navIndex < navHistory.length - 1
   const jamActive = jam.role !== 'off'
   const participantCount = jam.role === 'host' ? jam.peers.length + 1 : jam.role === 'guest' ? Math.max(2, jam.peers.length + 1) : 0
   const onlineFriendsCount = social.friends.filter((f) => Boolean(social.onlineMap[f.profile.id])).length
   const pendingCount = social.incomingRequests.length + social.incomingJamRequests.length
   const cloudJamActive = social.cloudJam.role !== 'off'
+  const hasUpdateDot = updateStatus.state === 'downloaded' && !updateDismissed
 
   return (
-    <header className="drag-region relative z-30 h-10 px-4 flex items-center justify-between shrink-0">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#1ED760] to-[#00F5D4] text-black flex items-center justify-center shadow-[0_0_12px_rgba(30,215,96,0.45)] shrink-0">
-          <Music2 size={14} strokeWidth={2.5} />
-        </span>
-        <span className="font-bold text-sm tracking-tight text-white">Wave Player</span>
-        {current && (
-          <span className="hidden md:inline-block text-xs text-zinc-400 truncate max-w-sm pl-2 border-l border-white/10">
-            {current.artist} — {current.title}
-          </span>
-        )}
-      </div>
+    <>
+      <header className="drag-region relative z-30 h-14 px-3.5 flex items-center justify-between gap-2 shrink-0">
+        {/* Left: Logo + Back/Forward + Circular Home + My Wave */}
+        <div className="no-drag flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setView('home')}
+            className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#1ED760] to-[#00F5D4] text-black flex items-center justify-center shadow-[0_0_14px_rgba(30,215,96,0.45)] hover:brightness-110 active:scale-95 transition-all shrink-0 mr-1"
+            title="Wave — Главная"
+          >
+            <Music2 size={16} strokeWidth={2.5} />
+          </button>
 
-      <div className="no-drag flex items-center gap-1.5">
-        <button
-          onClick={toggleFriendsDrawer}
-          className={`relative h-7 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition-all border ${
-            cloudJamActive
-              ? 'bg-[#1DB954]/20 text-[#1ED760] border-[#1DB954]/45 shadow-[0_0_14px_rgba(30,215,96,0.3)]'
-              : friendsOpen
-                ? 'bg-white/15 text-white border-white/25'
-                : 'bg-white/5 text-zinc-300 hover:text-white hover:bg-white/10 border-white/10'
-          }`}
-          title="Друзья, живой статус и облачный Jam"
-        >
-          <Users size={13} />
-          <span>Друзья</span>
-          {onlineFriendsCount > 0 && (
-            <span className="px-1.5 py-0.2 rounded-full bg-[#1ED760]/20 text-[#1ED760] text-[10px] font-bold tabular-nums">
-              {onlineFriendsCount}
+          <button
+            type="button"
+            onClick={goBack}
+            disabled={!canGoBack}
+            className="w-8 h-8 rounded-full bg-white/6 hover:bg-white/14 disabled:opacity-30 disabled:hover:bg-white/6 border border-white/10 flex items-center justify-center text-zinc-200 hover:text-white active:scale-95 transition-all shrink-0"
+            title="Назад"
+            aria-label="Назад"
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={goForward}
+            disabled={!canGoForward}
+            className="w-8 h-8 rounded-full bg-white/6 hover:bg-white/14 disabled:opacity-30 disabled:hover:bg-white/6 border border-white/10 flex items-center justify-center text-zinc-200 hover:text-white active:scale-95 transition-all shrink-0"
+            title="Вперёд"
+            aria-label="Вперёд"
+          >
+            <ChevronRight size={16} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('home')}
+            className={`w-9 h-9 rounded-full flex items-center justify-center border active:scale-95 transition-all shrink-0 ml-1 ${
+              view === 'home'
+                ? 'bg-white/18 text-white border-white/25 shadow-[0_0_16px_rgba(255,255,255,0.12)]'
+                : 'bg-zinc-900/70 hover:bg-white/12 text-zinc-300 hover:text-white border-white/10'
+            }`}
+            title="Главная"
+            aria-label="Главная"
+          >
+            <Home size={17} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('wave')}
+            className={`h-9 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold border active:scale-95 transition-all shrink-0 ${
+              view === 'wave'
+                ? 'bg-gradient-to-r from-[#1DB954]/25 to-[#00F5D4]/25 text-[#00F5D4] border-[#00F5D4]/45 shadow-[0_0_16px_rgba(0,245,212,0.22)]'
+                : 'bg-zinc-900/70 hover:bg-white/12 text-zinc-300 hover:text-white border-white/10'
+            }`}
+            title="Моя волна"
+          >
+            <Sparkles size={14} className={view === 'wave' ? 'text-[#00F5D4] shrink-0' : 'text-[#1ED760] shrink-0'} />
+            <span className="hidden lg:inline whitespace-nowrap">Моя волна</span>
+          </button>
+        </div>
+
+        {/* Center: Global Spotify-style Search Pill */}
+        <div className="no-drag flex-1 min-w-0 max-w-md lg:max-w-lg mx-1">
+          <div
+            className={`h-10 rounded-full bg-zinc-900/75 hover:bg-zinc-800/80 focus-within:bg-zinc-900/95 backdrop-blur-xl border transition-all flex items-center pl-3.5 pr-2 gap-2 shadow-inner ${
+              view === 'search'
+                ? 'border-[#00F5D4]/50 shadow-[0_0_18px_rgba(0,245,212,0.12)]'
+                : 'border-white/10 focus-within:border-[#00F5D4]/55'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => openGlobalSearch(globalSearchQuery)}
+              className={`shrink-0 transition-colors ${
+                view === 'search' ? 'text-[#00F5D4]' : 'text-zinc-400 hover:text-white'
+              }`}
+              title="Открыть глобальный поиск"
+              aria-label="Поиск"
+            >
+              <Search size={16} />
+            </button>
+            <input
+              type="text"
+              value={globalSearchQuery}
+              onChange={(e) => {
+                const nextVal = e.target.value
+                setGlobalSearchQuery(nextVal)
+                if (view !== 'search') setView('search')
+              }}
+              onFocus={() => {
+                if (globalSearchQuery.trim().length > 0 && view !== 'search') {
+                  setView('search')
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  openGlobalSearch(globalSearchQuery)
+                }
+              }}
+              placeholder="Что хочешь послушать?"
+              className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-white placeholder:text-zinc-400 outline-none"
+            />
+            {globalSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setGlobalSearchQuery('')}
+                className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 active:scale-90 transition-all shrink-0"
+                title="Очистить поиск"
+                aria-label="Очистить поиск"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Friends, Jam, Profile/Menu + Window Controls */}
+        <div className="no-drag flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={toggleFriendsDrawer}
+            className={`relative h-8 px-2.5 rounded-full flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition-all border shrink-0 ${
+              cloudJamActive
+                ? 'bg-[#1DB954]/20 text-[#1ED760] border-[#1DB954]/45 shadow-[0_0_14px_rgba(30,215,96,0.3)]'
+                : friendsOpen
+                  ? 'bg-white/15 text-white border-white/25'
+                  : 'bg-white/6 text-zinc-300 hover:text-white hover:bg-white/12 border-white/10'
+            }`}
+            title="Друзья, живой статус и облачный Jam"
+          >
+            <Users size={14} className="shrink-0" />
+            <span className="hidden xl:inline whitespace-nowrap">Друзья</span>
+            {onlineFriendsCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-[#1ED760]/20 text-[#1ED760] text-[10px] font-bold tabular-nums">
+                {onlineFriendsCount}
+              </span>
+            )}
+            {pendingCount > 0 && (
+              <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleJamPanel}
+            className={`h-8 px-2.5 rounded-full flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition-all border shrink-0 ${
+              jamActive
+                ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45 shadow-[0_0_14px_rgba(0,245,212,0.3)]'
+                : jamOpen
+                  ? 'bg-white/15 text-white border-white/20'
+                  : 'bg-white/6 text-zinc-300 hover:text-white hover:bg-white/12 border-white/10'
+            }`}
+            title="P2P Jam-комнаты по коду (6 символов)"
+          >
+            <Headphones size={14} className="shrink-0" />
+            <span className={`${jamActive ? 'inline' : 'hidden xl:inline'} whitespace-nowrap`}>
+              {jamActive ? `Jam · ${jam.code}` : 'Jam'}
             </span>
-          )}
-          {pendingCount > 0 && (
-            <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse" />
-          )}
-        </button>
+            {jamActive && (
+              <span className="px-1.5 py-0.2 rounded-full bg-[#00F5D4]/20 text-[10px] font-bold tabular-nums">
+                {participantCount}
+              </span>
+            )}
+          </button>
 
-        <button
-          onClick={toggleJamPanel}
-          className={`h-7 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition-all border ${
-            jamActive
-              ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45 shadow-[0_0_14px_rgba(0,245,212,0.3)]'
-              : jamOpen
-                ? 'bg-white/15 text-white border-white/20'
-                : 'bg-white/5 text-zinc-300 hover:text-white hover:bg-white/10 border-white/10'
-          }`}
-          title="P2P Jam-комнаты по коду (6 символов)"
-        >
-          <Headphones size={13} />
-          <span>{jamActive ? `Jam · ${jam.code}` : 'Jam'}</span>
-          {jamActive && (
-            <span className="px-1.5 py-0.2 rounded-full bg-[#00F5D4]/20 text-[10px] font-bold tabular-nums">
-              {participantCount}
-            </span>
-          )}
-        </button>
+          {/* Compact Profile / Menu trigger */}
+          <button
+            ref={profileBtnRef}
+            type="button"
+            onClick={() => setProfileMenuOpen((v) => !v)}
+            aria-expanded={profileMenuOpen}
+            aria-label="Профиль и меню"
+            title="Профиль, Настройки, AI Диджей, Скачанное и сервисы"
+            className={`relative h-9 pl-1.5 pr-2.5 rounded-full flex items-center gap-1.5 border active:scale-95 transition-all shrink-0 ${
+              profileMenuOpen
+                ? 'bg-white/18 text-white border-white/30 shadow-[0_0_16px_rgba(0,245,212,0.2)]'
+                : 'bg-zinc-900/75 hover:bg-white/14 text-zinc-200 hover:text-white border-white/12'
+            }`}
+          >
+            {social.profile?.avatarUrl ? (
+              <img
+                src={social.profile.avatarUrl}
+                alt={social.profile.username}
+                loading="lazy"
+                decoding="async"
+                className="w-6 h-6 rounded-full object-cover border border-[#00F5D4]/45 shrink-0"
+              />
+            ) : social.profile ? (
+              <span className="w-6 h-6 rounded-full bg-gradient-to-br from-[#1DB954] via-[#00F5D4] to-indigo-500 text-black font-black text-[11px] flex items-center justify-center shrink-0">
+                {social.profile.username.charAt(0).toUpperCase()}
+              </span>
+            ) : (
+              <span className="w-6 h-6 rounded-full bg-white/12 text-zinc-200 flex items-center justify-center shrink-0">
+                <User size={13} />
+              </span>
+            )}
+            <MoreHorizontal size={15} className="text-zinc-300 shrink-0" />
+            {hasUpdateDot && (
+              <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#1ED760] ring-2 ring-[#09090b]" />
+            )}
+          </button>
 
-        <div className="w-px h-4 bg-white/10 mx-0.5" />
+          <div className="w-px h-4 bg-white/10 mx-0.5 shrink-0" />
 
-        <button
-          onClick={() => void window.api.winMinimize()}
-          className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all"
-          title="Свернуть"
-        >
-          <Minus size={14} />
-        </button>
-        <button
-          onClick={() => void window.api.winToggleMaximize()}
-          className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all"
-          title={maximized ? 'Восстановить' : 'Развернуть'}
-        >
-          {maximized ? <Copy size={12} /> : <Square size={12} />}
-        </button>
-        <button
-          onClick={() => void window.api.winClose()}
-          className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-rose-500/80 active:scale-95 transition-all"
-          title="Закрыть"
-        >
-          <X size={14} />
-        </button>
-      </div>
-    </header>
+          <button
+            type="button"
+            onClick={() => void window.api.winMinimize()}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all shrink-0"
+            title="Свернуть"
+          >
+            <Minus size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() => void window.api.winToggleMaximize()}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all shrink-0"
+            title={maximized ? 'Восстановить' : 'Развернуть'}
+          >
+            {maximized ? <Copy size={12} /> : <Square size={12} />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void window.api.winClose()}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-rose-500/80 active:scale-95 transition-all shrink-0"
+            title="Закрыть"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </header>
+
+      {profileMenuOpen && (
+        <TopProfileMenuPopover
+          triggerRef={profileBtnRef}
+          onClose={() => setProfileMenuOpen(false)}
+          onOpenSupport={() => setSupportOpen(true)}
+        />
+      )}
+      {supportOpen && <SupportModal onClose={() => setSupportOpen(false)} />}
+    </>
   )
 }
 
@@ -188,7 +937,7 @@ export function JamPanel() {
   }
 
   return (
-    <div className="fixed top-12 right-4 z-50 w-[350px] max-w-[92vw] rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-2xl p-4 flex flex-col gap-3.5">
+    <div className="wave-glass-modal fixed top-16 right-4 z-50 w-[350px] max-w-[92vw] rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 shadow-2xl p-4 flex flex-col gap-3.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="w-8 h-8 rounded-xl bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 flex items-center justify-center">
@@ -336,84 +1085,58 @@ export function JamPanel() {
   )
 }
 
-export function UpdateBanner() {
-  const { updateStatus, updateDismissed, downloadUpdate, installUpdate, dismissUpdateBanner } = useStore()
-  if (updateDismissed) return null
-  if (
-    updateStatus.state !== 'available' &&
-    updateStatus.state !== 'downloading' &&
-    updateStatus.state !== 'downloaded' &&
-    updateStatus.state !== 'error'
-  ) {
-    return null
-  }
+function SidebarUpdatePill({ compact = false }: { compact?: boolean }) {
+  const updateStatus = useStore((s) => s.updateStatus)
+  const updateDismissed = useStore((s) => s.updateDismissed)
+  const installUpdate = useStore((s) => s.installUpdate)
+  const dismissUpdateBanner = useStore((s) => s.dismissUpdateBanner)
+
+  // Stay silent during background download; show pill only when update is fully downloaded
+  if (updateDismissed || updateStatus.state !== 'downloaded') return null
 
   const ver = updateStatus.latestVersion ? `v${updateStatus.latestVersion}` : ''
-  const pct = updateStatus.progress ?? 0
+
+  if (compact) {
+    return (
+      <button
+        type="button"
+        onClick={() => void installUpdate()}
+        title={`Доступна версия ${ver} — перезапустить и обновить`}
+        className="wave-glass-panel mx-auto w-12 h-12 rounded-2xl bg-gradient-to-br from-[#1DB954]/25 to-[#00F5D4]/25 border border-[#1ED760]/45 text-[#1ED760] hover:brightness-110 active:scale-95 transition-all flex items-center justify-center shadow-lg shrink-0"
+      >
+        <RefreshCw size={18} strokeWidth={2.3} />
+      </button>
+    )
+  }
 
   return (
-    <div className="mb-4 rounded-2xl bg-gradient-to-r from-[#1DB954]/15 via-zinc-900/80 to-[#00F5D4]/15 backdrop-blur-xl border border-[#00F5D4]/30 px-4 py-3 flex flex-col gap-2 shadow-lg">
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-xl bg-[#00F5D4]/15 text-[#00F5D4] flex items-center justify-center shrink-0">
-            {updateStatus.state === 'downloading' ? (
-              <Loader2 size={16} className="animate-spin" />
-            ) : updateStatus.state === 'downloaded' ? (
-              <CheckCircle2 size={16} className="text-[#1ED760]" />
-            ) : (
-              <Download size={16} />
-            )}
+    <div className="wave-glass-panel rounded-2xl bg-gradient-to-br from-[#1DB954]/18 via-zinc-900/80 to-[#00F5D4]/15 backdrop-blur-xl border border-[#1ED760]/40 p-2.5 flex flex-col gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-7 h-7 rounded-xl bg-[#1ED760]/20 border border-[#1ED760]/40 text-[#1ED760] flex items-center justify-center shrink-0">
+            <Download size={14} />
           </span>
           <div className="min-w-0">
-            <div className="text-sm font-bold text-white truncate">
-              {updateStatus.state === 'available' && `Доступно обновление Wave Player ${ver}`}
-              {updateStatus.state === 'downloading' && `Скачиваю обновление ${ver}… ${pct}%`}
-              {updateStatus.state === 'downloaded' && `Обновление ${ver} готово к установке`}
-              {updateStatus.state === 'error' && `Ошибка обновления: ${updateStatus.error || 'попробуйте позже'}`}
-            </div>
-            <div className="text-xs text-zinc-400">
-              Текущая версия: v{updateStatus.currentVersion} · GitHub Releases (aidiotq/wave-player)
-            </div>
+            <div className="text-xs font-bold text-white truncate">Доступна версия {ver}</div>
+            <div className="text-[10px] text-zinc-300 truncate">Готово к установке</div>
           </div>
         </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {updateStatus.state === 'available' && (
-            <button
-              onClick={() => void downloadUpdate()}
-              className="px-4 py-1.5 rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 active:scale-95 transition-all shadow-md"
-            >
-              Обновить до {ver}
-            </button>
-          )}
-          {updateStatus.state === 'downloaded' && (
-            <button
-              onClick={() => void installUpdate()}
-              className="px-4 py-1.5 rounded-full bg-[#1ED760] text-black font-bold text-xs hover:brightness-110 active:scale-95 transition-all shadow-md"
-            >
-              {updateStatus.mode === 'native' ? 'Установить и перезапустить' : 'Открыть скачанный файл'}
-            </button>
-          )}
-          {updateStatus.state !== 'downloading' && (
-            <button
-              onClick={dismissUpdateBanner}
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all"
-              title="Скрыть"
-            >
-              <X size={15} />
-            </button>
-          )}
-        </div>
+        <button
+          type="button"
+          onClick={dismissUpdateBanner}
+          className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 active:scale-95 transition-all shrink-0"
+          title="Установить позже при выходе"
+        >
+          <X size={13} />
+        </button>
       </div>
-
-      {updateStatus.state === 'downloading' && (
-        <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] shadow-[0_0_8px_rgba(0,245,212,0.65)] transition-all duration-150"
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-      )}
+      <button
+        type="button"
+        onClick={() => void installUpdate()}
+        className="w-full py-1.5 px-3 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-[11.5px] hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-1.5 shadow-md"
+      >
+        <RefreshCw size={12} strokeWidth={2.5} /> Перезапустить и обновить
+      </button>
     </div>
   )
 }
@@ -440,7 +1163,7 @@ export function PlayingBars({ playing }: { playing: boolean }) {
   )
 }
 
-export function SourceBadge({
+export const SourceBadge = memo(function SourceBadge({
   source,
   compact = false
 }: {
@@ -463,21 +1186,115 @@ export function SourceBadge({
       {compact ? item.short : item.label}
     </span>
   )
-}
+})
 
-export function Cover({ src, className = '' }: { src?: string; className?: string }) {
+export const Cover = memo(function Cover({ src, className = '' }: { src?: string; className?: string }) {
   const [bad, setBad] = useState(false)
   useEffect(() => setBad(false), [src])
   return src && !bad ? (
-    <img src={src} onError={() => setBad(true)} className={`object-cover bg-zinc-800/80 ${className}`} loading="lazy" />
+    <img
+      src={src}
+      alt=""
+      onError={() => setBad(true)}
+      className={`object-cover bg-zinc-800/80 ${className}`}
+      loading="lazy"
+      decoding="async"
+    />
   ) : (
     <div className={`bg-zinc-800/80 flex items-center justify-center text-zinc-500 ${className}`}>
       <Music2 size={20} />
     </div>
   )
+})
+
+/** Renders clickable artist name(s) that open ArtistView cleanly without triggering parent row clicks. */
+export function ArtistNameLinks({
+  artist,
+  artistId,
+  className = ''
+}: {
+  artist?: string
+  artistId?: number
+  className?: string
+}) {
+  const openArtistPage = useStore((s) => s.openArtistPage)
+  const raw = (artist || '').trim()
+  if (!raw) return null
+
+  const tokens = raw.split(/(\s*(?:,|&|\bfeat\.?|\bft\.?|\bfeaturing|\bx\b)\s*)/i).filter((t) => t !== '')
+  const isSep = (s: string): boolean => /^(?:\s*(?:,|&|\bfeat\.?|\bft\.?|\bfeaturing|\bx\b)\s*)$/i.test(s)
+  const nameTokens = tokens.filter((t) => !isSep(t) && t.trim().length > 0)
+
+  if (nameTokens.length <= 1) {
+    return (
+      <span
+        role="button"
+        tabIndex={0}
+        onClick={(e) => {
+          e.stopPropagation()
+          void openArtistPage({ artistId, artistName: raw })
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            e.stopPropagation()
+            void openArtistPage({ artistId, artistName: raw })
+          }
+        }}
+        className={`hover:underline hover:text-white cursor-pointer transition-colors ${className}`}
+        title={`Открыть страницу исполнителя ${raw}`}
+      >
+        {raw}
+      </span>
+    )
+  }
+
+  let artistIdx = 0
+  return (
+    <span className={className}>
+      {tokens.map((tok, i) => {
+        if (isSep(tok)) {
+          return <span key={i}>{tok}</span>
+        }
+        const clean = tok.trim()
+        if (!clean) return <span key={i}>{tok}</span>
+        const curIdx = artistIdx++
+        return (
+          <span
+            key={i}
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              e.stopPropagation()
+              void openArtistPage({
+                artistId: curIdx === 0 ? artistId : undefined,
+                artistName: clean
+              })
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                e.stopPropagation()
+                void openArtistPage({
+                  artistId: curIdx === 0 ? artistId : undefined,
+                  artistName: clean
+                })
+              }
+            }}
+            className="hover:underline hover:text-white cursor-pointer transition-colors"
+            title={`Открыть страницу исполнителя ${clean}`}
+          >
+            {clean}
+          </span>
+        )
+      })}
+    </span>
+  )
 }
 
-export function PlaylistCard({
+export const PlaylistCard = memo(function PlaylistCard({
   title,
   subtitle,
   cover,
@@ -486,6 +1303,7 @@ export function PlaylistCard({
   borderClass = 'border-white/10',
   onOpen,
   onPlay,
+  onContextMenu,
   footer
 }: {
   title: string
@@ -496,11 +1314,13 @@ export function PlaylistCard({
   borderClass?: string
   onOpen: () => void
   onPlay?: () => void
+  onContextMenu?: (e: React.MouseEvent<HTMLDivElement>) => void
   footer?: React.ReactNode
 }) {
   return (
     <div
-      className={`group relative rounded-2xl bg-zinc-900/50 hover:bg-zinc-800/60 backdrop-blur-xl border ${borderClass} hover:border-white/20 p-3.5 transition-all duration-200 flex flex-col gap-2.5 shadow-lg`}
+      onContextMenu={onContextMenu}
+      className={`group relative rounded-2xl bg-zinc-900/60 hover:bg-zinc-800/70 border ${borderClass} hover:border-white/20 p-3.5 transition-colors duration-200 flex flex-col gap-2.5 shadow-lg`}
     >
       <div className="relative cursor-pointer" onClick={onOpen}>
         {customCover ?? <Cover src={cover} className="w-full aspect-square rounded-xl shadow-md" />}
@@ -527,7 +1347,7 @@ export function PlaylistCard({
       {footer}
     </div>
   )
-}
+})
 
 export function ContrastSlider({
   value,
@@ -542,23 +1362,95 @@ export function ContrastSlider({
   onChange: (v: number) => void
   className?: string
 }) {
-  const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0
+  const trackRef = useRef<HTMLDivElement>(null)
+  const [dragging, setDragging] = useState(false)
+  const [dragVal, setDragVal] = useState<number | null>(null)
+  const safeMax = max > 0 ? max : 1
+  const shownValue = dragging && dragVal !== null ? dragVal : value
+  const pct = Math.max(0, Math.min(100, (shownValue / safeMax) * 100))
+
+  const valueFromClientX = (clientX: number): number => {
+    const rect = trackRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return value
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    const raw = ratio * safeMax
+    if (step > 0) {
+      const snapped = Math.round(raw / step) * step
+      return Math.max(0, Math.min(safeMax, Number(snapped.toFixed(6))))
+    }
+    return Math.max(0, Math.min(safeMax, raw))
+  }
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const next = valueFromClientX(e.clientX)
+    setDragging(true)
+    setDragVal(next)
+    onChange(next)
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!dragging) return
+    const next = valueFromClientX(e.clientX)
+    setDragVal(next)
+    onChange(next)
+  }
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!dragging) return
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    setDragging(false)
+    setDragVal(null)
+  }
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    const delta = step > 0 ? step : safeMax / 20
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      onChange(Math.min(safeMax, Number((value + delta).toFixed(6))))
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      onChange(Math.max(0, Number((value - delta).toFixed(6))))
+    }
+  }
+
   return (
-    <div className={`group slider-group relative h-4 flex items-center ${className}`}>
-      <div className="w-full h-1 group-hover:h-1.5 transition-all rounded-full bg-white/20 overflow-hidden pointer-events-none">
+    <div
+      ref={trackRef}
+      role="slider"
+      tabIndex={0}
+      aria-valuemin={0}
+      aria-valuemax={safeMax}
+      aria-valuenow={Number(shownValue.toFixed(2))}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      onKeyDown={handleKeyDown}
+      className={`group relative h-4 flex items-center cursor-pointer select-none touch-none outline-none ${className}`}
+    >
+      {/* Thin rounded track (4px) */}
+      <div className="relative w-full h-[4px] rounded-full bg-white/20 overflow-hidden pointer-events-none">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] shadow-[0_0_8px_rgba(29,185,84,0.65)]"
+          className={`h-full rounded-full transition-colors duration-150 ${
+            dragging ? 'bg-[#1ed760]' : 'bg-[#1db954]'
+          }`}
           style={{ width: `${pct}%` }}
         />
       </div>
-      <input
-        type="range"
-        min={0}
-        max={max || 1}
-        step={step}
-        value={Math.min(value, max || 1)}
-        onChange={(e) => onChange(Number(e.target.value))}
-        className="wave-slider absolute inset-0 w-full h-full m-0"
+
+      {/* Crisp white Spotify-style thumb: appears on hover/drag, slightly scales up on press */}
+      <span
+        className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.65)] transition-[opacity,transform] duration-150 ${
+          dragging
+            ? 'opacity-100 scale-[1.18]'
+            : 'opacity-0 scale-75 group-hover:opacity-100 group-hover:scale-100 group-focus-visible:opacity-100 group-focus-visible:scale-100'
+        }`}
+        style={{ left: `${pct}%` }}
       />
     </div>
   )
@@ -657,274 +1549,1096 @@ function SupportModal({ onClose }: { onClose: () => void }) {
   )
 }
 
-export function Sidebar() {
-  const [supportOpen, setSupportOpen] = useState(false)
-  const view = useStore((s) => s.view)
-  const setView = useStore((s) => s.setView)
-  const spotify = useStore((s) => s.spotify)
-  const spotifyBusy = useStore((s) => s.spotifyBusy)
-  const loginSpotify = useStore((s) => s.loginSpotify)
-  const logoutSpotify = useStore((s) => s.logoutSpotify)
-  const yandex = useStore((s) => s.yandex)
-  const yandexBusy = useStore((s) => s.yandexBusy)
-  const loginYandex = useStore((s) => s.loginYandex)
-  const logoutYandex = useStore((s) => s.logoutYandex)
-  const soundcloud = useStore((s) => s.soundcloud)
-  const soundcloudBusy = useStore((s) => s.soundcloudBusy)
-  const loginSoundCloud = useStore((s) => s.loginSoundCloud)
-  const logoutSoundCloud = useStore((s) => s.logoutSoundCloud)
-  const social = useStore((s) => s.social)
-  const offlineCount = useStore((s) => s.offlineCacheStats.trackCount)
-  const setAuthModalOpen = useStore((s) => s.setAuthModalOpen)
-  const setUnlockModalOpen = useStore((s) => s.setUnlockModalOpen)
-  const waveSignOut = useStore((s) => s.waveSignOut)
-  const toggleFriendsDrawer = useStore((s) => s.toggleFriendsDrawer)
-  const servicesUnlocked = Boolean(social.userId && social.profile?.tgSubscribed === true)
-  const items: { id: View; label: string; icon: typeof Home; badge?: number }[] = [
-    { id: 'home', label: 'Главная', icon: Home },
-    { id: 'search', label: 'Поиск', icon: Search },
-    { id: 'library', label: 'Моя медиатека', icon: Library },
-    { id: 'downloads', label: 'Скачанное', icon: Download, badge: offlineCount },
-    { id: 'wave', label: 'Моя волна', icon: Sparkles },
-    { id: 'import', label: 'Импорт музыки', icon: CloudDownload },
-    { id: 'settings', label: 'Настройки', icon: Settings }
-  ]
-  return (
-    <aside className="w-64 shrink-0 flex flex-col gap-2.5">
-      {/* Wave Player Cloud Profile Card (voluntary) */}
-      <div className="rounded-2xl bg-zinc-900/55 backdrop-blur-xl border border-white/10 p-2.5 shadow-xl">
-        {social.profile ? (
-          <div className="flex items-center justify-between gap-2">
-            <button
-              onClick={toggleFriendsDrawer}
-              className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-xl p-1 hover:bg-white/5 transition-colors"
-              title="Открыть панель друзей и настройки Jam"
-            >
-              {social.profile.avatarUrl ? (
-                <img
-                  src={social.profile.avatarUrl}
-                  className="w-9 h-9 rounded-full object-cover border border-[#00F5D4]/40 shrink-0"
-                />
-              ) : (
-                <span className="w-9 h-9 rounded-full bg-gradient-to-br from-[#1DB954] via-[#00F5D4] to-indigo-500 text-black font-black text-sm flex items-center justify-center shrink-0 shadow">
-                  {social.profile.username.charAt(0).toUpperCase()}
-                </span>
-              )}
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-white truncate">@{social.profile.username}</div>
-                <div className="text-[10px] text-[#00F5D4] truncate">
-                  Wave Cloud ·{' '}
-                  {social.profile.jamPrivacy === 'open'
-                    ? 'Джем открыт'
-                    : social.profile.jamPrivacy === 'closed'
-                      ? 'Джем закрыт'
-                      : 'По запросу'}
-                </div>
-              </div>
-            </button>
-            <button
-              onClick={() => void waveSignOut()}
-              className="text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/5 active:scale-95 transition-all shrink-0"
-              title="Выйти из аккаунта Wave Player"
-            >
-              <LogOut size={14} />
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={() => setAuthModalOpen(true)}
-            className="w-full rounded-xl bg-gradient-to-r from-[#1DB954]/15 via-white/5 to-[#00F5D4]/15 hover:from-[#1DB954]/25 hover:to-[#00F5D4]/25 border border-[#00F5D4]/25 p-2.5 flex items-center gap-2.5 text-left active:scale-95 transition-all"
-          >
-            <span className="w-8 h-8 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] flex items-center justify-center shrink-0">
-              <LogIn size={15} />
-            </span>
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-white truncate">Войти в Wave аккаунт</div>
-              <div className="text-[10px] text-zinc-400 truncate">Облако, друзья и Jam</div>
-            </div>
-          </button>
-        )}
-      </div>
+function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
+  const { current, liked, localPlaylists, createLocalPlaylist, setView } = useStore()
+  const [title, setTitle] = useState(() => `Мой плейлист #${localPlaylists.length + 1}`)
+  const [libraryTracks, setLibraryTracks] = useState<Track[]>([])
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(current ? [current.id] : []))
+  const [saving, setSaving] = useState(false)
 
-      <nav className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-3 flex flex-col gap-1 flex-1 min-h-0 overflow-y-auto shadow-xl">
-        <div className="px-3 pt-1 pb-2 text-[11px] font-bold uppercase tracking-widest text-zinc-500">Навигация</div>
-        {items.map(({ id, label, icon: Icon, badge }) => {
-          const active = view === id
-          return (
+  useEffect(() => {
+    void window.api
+      .library()
+      .then((all) => {
+        const favs = all.filter((t) => liked.has(t.id))
+        const pool = favs.length ? favs : all.slice(0, 40)
+        if (current && !pool.some((t) => t.id === current.id)) {
+          setLibraryTracks([current, ...pool])
+        } else {
+          setLibraryTracks(pool)
+        }
+      })
+      .catch(() => {
+        if (current) setLibraryTracks([current])
+      })
+  }, [current, liked])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const toggleTrack = (id: string): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const handleSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!title.trim() || saving) return
+    setSaving(true)
+    try {
+      const chosen = libraryTracks.filter((t) => selectedIds.has(t.id))
+      const created = await createLocalPlaylist(title.trim(), chosen)
+      if (created) {
+        setView('library')
+        onClose()
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return createPortal(
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        onClick={(e) => e.stopPropagation()}
+        className="wave-glass-modal w-full max-w-md bg-zinc-900/92 backdrop-blur-2xl border border-white/15 rounded-2xl p-5 shadow-2xl flex flex-col gap-4 max-h-[85vh]"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="w-10 h-10 rounded-full bg-white/10 border border-white/10 text-[#00F5D4] flex items-center justify-center shrink-0">
+              <ListPlus size={19} />
+            </span>
+            <div>
+              <h2 className="text-base font-bold text-white leading-tight">Новый плейлист</h2>
+              <div className="text-[11px] text-zinc-400">Сохранится в «Мою медиатеку»</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white active:scale-95 transition-all"
+            title="Закрыть"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-semibold text-zinc-400 mb-1.5">Название плейлиста</label>
+          <input
+            autoFocus
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Например: Ночная поездка"
+            maxLength={100}
+            className="w-full bg-black/45 border border-white/15 focus:border-[#00F5D4]/60 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 outline-none"
+          />
+        </div>
+
+        <div className="flex flex-col gap-2 min-h-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-zinc-400">
+              Добавить любимые треки ({selectedIds.size} выбрано)
+            </span>
+            {libraryTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedIds((prev) =>
+                    prev.size === libraryTracks.length ? new Set() : new Set(libraryTracks.map((t) => t.id))
+                  )
+                }
+                className="text-[11px] font-semibold text-[#00F5D4] hover:underline"
+              >
+                {selectedIds.size === libraryTracks.length ? 'Снять всё' : `Выбрать все (${libraryTracks.length})`}
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1 overflow-y-auto max-h-56 pr-1">
+            {libraryTracks.length === 0 ? (
+              <div className="rounded-xl bg-black/30 border border-white/5 px-3 py-4 text-center text-xs text-zinc-400">
+                Пока нет сохранённых треков — можно создать пустой плейлист и наполнить позже.
+              </div>
+            ) : (
+              libraryTracks.slice(0, 60).map((tr) => {
+                const checked = selectedIds.has(tr.id)
+                return (
+                  <button
+                    key={tr.id}
+                    type="button"
+                    onClick={() => toggleTrack(tr.id)}
+                    className={`w-full text-left px-2.5 py-1.5 rounded-xl border flex items-center gap-2.5 transition-all ${
+                      checked
+                        ? 'bg-accent/15 border-accent/35 text-white'
+                        : 'bg-white/[0.03] hover:bg-white/[0.08] border-transparent text-zinc-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                        checked ? 'bg-accent border-accent text-black' : 'border-white/25 bg-black/40'
+                      }`}
+                    >
+                      {checked && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <Cover src={tr.cover} className="w-8 h-8 rounded-lg shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold truncate">{tr.title}</div>
+                      <div className="text-[11px] text-zinc-400 truncate">{tr.artist}</div>
+                    </div>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-200 active:scale-95 transition-all"
+          >
+            Отмена
+          </button>
+          <button
+            type="submit"
+            disabled={!title.trim() || saving}
+            className="px-5 py-2 rounded-full bg-accent hover:bg-[#1ed760] disabled:opacity-45 text-black text-xs font-extrabold active:scale-95 transition-all shadow-[0_6px_20px_rgba(30,215,96,0.35)] flex items-center gap-1.5"
+          >
+            {saving && <Loader2 size={13} className="animate-spin" />}
+            Создать плейлист
+          </button>
+        </div>
+      </form>
+    </div>,
+    document.body
+  )
+}
+
+function CreateMenuPopover({
+  triggerRef,
+  onClose,
+  onOpenPlaylistModal
+}: {
+  triggerRef: React.RefObject<HTMLButtonElement>
+  onClose: () => void
+  onOpenPlaylistModal: () => void
+}) {
+  const { current, recentRadios, setView, setDjAlbumModalOpen, openTrackRadio, openRecentRadio, notify } = useStore()
+  const popoverRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({ left: 276, top: 88, ready: false })
+
+  useLayoutEffect(() => {
+    const updatePos = (): void => {
+      const btn = triggerRef.current
+      const pop = popoverRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const popH = pop?.getBoundingClientRect().height || 310
+      const popW = pop?.getBoundingClientRect().width || 336
+      const sidebarEl = btn.closest('aside')
+      const sidebarRight = sidebarEl ? sidebarEl.getBoundingClientRect().right : rect.right
+      const left = Math.min(window.innerWidth - popW - 12, sidebarRight + 12)
+      const maxTop = Math.max(48, window.innerHeight - popH - 104)
+      const top = Math.max(48, Math.min(rect.top - 10, maxTop))
+      setPos({ left, top, ready: true })
+    }
+    updatePos()
+    window.addEventListener('resize', updatePos)
+    return () => window.removeEventListener('resize', updatePos)
+  }, [triggerRef])
+
+  useEffect(() => {
+    const onMouseDown = (e: MouseEvent): void => {
+      const target = e.target as Node
+      if (popoverRef.current?.contains(target)) return
+      if (triggerRef.current?.contains(target)) return
+      onClose()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [onClose, triggerRef])
+
+  const handleTrackRadio = (): void => {
+    onClose()
+    if (current) {
+      void openTrackRadio(current)
+    } else if (recentRadios.length > 0) {
+      openRecentRadio(recentRadios[0])
+    } else {
+      setView('radio')
+      notify('Включите любой трек, чтобы запустить радио по нему')
+    }
+  }
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      style={{
+        left: pos.left,
+        top: pos.top,
+        visibility: pos.ready ? 'visible' : 'hidden'
+      }}
+      className="wave-glass-modal fixed z-50 w-[336px] max-w-[calc(100vw-24px)] rounded-2xl bg-zinc-900/92 backdrop-blur-xl border border-white/10 p-2 shadow-[0_24px_64px_rgba(0,0,0,0.78)] flex flex-col gap-0.5"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          onOpenPlaylistModal()
+        }}
+        className="group w-full text-left p-2.5 rounded-xl hover:bg-white/10 active:scale-[0.99] transition-all flex items-center gap-3.5"
+      >
+        <span className="w-11 h-11 rounded-full bg-white/10 group-hover:bg-white/15 text-white flex items-center justify-center shrink-0 transition-colors">
+          <ListPlus size={20} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-white leading-snug">Плейлист</div>
+          <div className="text-xs text-zinc-400 leading-snug line-clamp-2 mt-0.5">
+            Соберите свой плейлист из любимых треков
+          </div>
+        </div>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          setDjAlbumModalOpen(true)
+        }}
+        className="group w-full text-left p-2.5 rounded-xl hover:bg-white/10 active:scale-[0.99] transition-all flex items-center gap-3.5"
+      >
+        <span className="w-11 h-11 rounded-full bg-white/10 group-hover:bg-[#00F5D4]/20 text-[#00F5D4] flex items-center justify-center shrink-0 transition-colors">
+          <Sparkles size={20} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-white leading-snug">DJ-альбом / AI-плейлист</div>
+          <div className="text-xs text-zinc-400 leading-snug line-clamp-2 mt-0.5">
+            AI Диджей соберёт готовый альбом из 12–20 треков
+          </div>
+        </div>
+      </button>
+
+      <div className="my-1.5 mx-2 border-t border-white/10" />
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          setView('import')
+        }}
+        className="group w-full text-left p-2.5 rounded-xl hover:bg-white/10 active:scale-[0.99] transition-all flex items-center gap-3.5"
+      >
+        <span className="w-11 h-11 rounded-full bg-white/10 group-hover:bg-white/15 text-zinc-100 flex items-center justify-center shrink-0 transition-colors">
+          <CloudDownload size={20} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-white leading-snug">Импорт плейлиста</div>
+          <div className="text-xs text-zinc-400 leading-snug line-clamp-2 mt-0.5">
+            Перенесите треки из Spotify или Яндекса
+          </div>
+        </div>
+      </button>
+
+      <button
+        type="button"
+        onClick={handleTrackRadio}
+        className="group w-full text-left p-2.5 rounded-xl hover:bg-white/10 active:scale-[0.99] transition-all flex items-center gap-3.5"
+      >
+        <span className="w-11 h-11 rounded-full bg-white/10 group-hover:bg-accent/20 text-accent flex items-center justify-center shrink-0 transition-colors">
+          <Radio size={20} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-white leading-snug">Радио по треку</div>
+          <div className="text-xs text-zinc-400 leading-snug line-clamp-2 mt-0.5">
+            {current ? `Бесконечный поток похожей музыки · ${current.title}` : 'Бесконечный поток похожей музыки'}
+          </div>
+        </div>
+      </button>
+    </div>,
+    document.body
+  )
+}
+
+function ArtistSidebarContextMenu({
+  artist,
+  anchor,
+  onClose
+}: {
+  artist: FollowedArtist
+  anchor: { x: number; y: number }
+  onClose: () => void
+}) {
+  const { playFollowedArtist, unfollowArtistById, openArtistRadio } = useStore()
+  const ref = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
+    left: anchor.x,
+    top: anchor.y,
+    ready: false
+  })
+
+  useLayoutEffect(() => {
+    const rect = ref.current?.getBoundingClientRect()
+    const w = rect?.width || 224
+    const h = rect?.height || 136
+    const left = Math.max(12, Math.min(anchor.x, window.innerWidth - w - 12))
+    const top = Math.max(44, Math.min(anchor.y, window.innerHeight - h - 96))
+    setPos({ left, top, ready: true })
+  }, [anchor])
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent): void => {
+      if (ref.current?.contains(e.target as Node)) return
+      onClose()
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('contextmenu', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('contextmenu', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  return createPortal(
+    <div
+      ref={ref}
+      style={{ left: pos.left, top: pos.top, visibility: pos.ready ? 'visible' : 'hidden', zIndex: 9999 }}
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      className="wave-glass-modal fixed w-56 rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.78)] flex flex-col gap-0.5"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          void playFollowedArtist(artist)
+        }}
+        className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 text-xs font-semibold text-white flex items-center gap-2.5 active:scale-95 transition-all"
+      >
+        <Play size={14} className="text-accent fill-accent shrink-0" />
+        <span>Включить треки</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          void openArtistRadio({
+            id: artist.deezerId,
+            name: artist.name,
+            picture: artist.pictureUrl,
+            fans: artist.fans
+          })
+        }}
+        className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#00F5D4]/15 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-2.5 active:scale-95 transition-all"
+      >
+        <Radio size={14} className="text-[#00F5D4] shrink-0" />
+        <span>Радио по исполнителю</span>
+      </button>
+      <div className="my-1 border-t border-white/10" />
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          void unfollowArtistById(artist.id || artist.deezerId, artist.name)
+        }}
+        className="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-500/15 text-xs font-semibold text-rose-300 hover:text-rose-200 flex items-center gap-2.5 active:scale-95 transition-all"
+      >
+        <UserMinus size={14} className="text-rose-400 shrink-0" />
+        <span>Отписаться</span>
+      </button>
+    </div>,
+    document.body
+  )
+}
+
+function pluralTracksRu(n: number): string {
+  const mod100 = n % 100
+  const mod10 = n % 10
+  if (mod100 >= 11 && mod100 <= 14) return 'треков'
+  if (mod10 === 1) return 'трек'
+  if (mod10 >= 2 && mod10 <= 4) return 'трека'
+  return 'треков'
+}
+
+function offlineItemToTrack(item: OfflineTrackItem): Track {
+  return {
+    id: item.trackId,
+    title: item.title,
+    artist: item.artist,
+    album: item.album,
+    duration: item.duration,
+    cover: item.cover,
+    genre: '',
+    source: item.source,
+    ref: item.ref,
+    cached: true
+  }
+}
+
+type SidebarLibFilter = 'all' | 'playlists' | 'artists' | 'downloads'
+type SidebarSortMode = 'recent' | 'alpha'
+
+type SidebarLibraryEntry =
+  | { kind: 'playlist'; id: string; sortName: string; sortTime: number; playlist: LocalPlaylist }
+  | { kind: 'artist'; id: string; sortName: string; sortTime: number; artist: FollowedArtist }
+
+export function Sidebar() {
+  const [createMenuOpen, setCreateMenuOpen] = useState(false)
+  const [createPlaylistOpen, setCreatePlaylistOpen] = useState(false)
+  const [libFilter, setLibFilter] = useState<SidebarLibFilter>('all')
+  const [sortMode, setSortMode] = useState<SidebarSortMode>('recent')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [miniQuery, setMiniQuery] = useState('')
+  const [artistMenu, setArtistMenu] = useState<{ artist: FollowedArtist; x: number; y: number } | null>(null)
+  const [playlistMenu, setPlaylistMenu] = useState<{ playlist: LocalPlaylist; x: number; y: number } | null>(null)
+  const createBtnRef = useRef<HTMLButtonElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const {
+    view,
+    setView,
+    libraryTab,
+    openLibraryTab,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
+    liked,
+    followedArtists,
+    localPlaylists,
+    openedLocalPlaylistId,
+    openLocalPlaylist,
+    activeArtist,
+    activeArtistHint,
+    openArtistPage,
+    offlineTracks,
+    offlineCount,
+    playList
+  } = useStore(
+    useShallow((s) => ({
+      view: s.view,
+      setView: s.setView,
+      libraryTab: s.libraryTab,
+      openLibraryTab: s.openLibraryTab,
+      sidebarCollapsed: s.sidebarCollapsed,
+      toggleSidebarCollapsed: s.toggleSidebarCollapsed,
+      liked: s.liked,
+      followedArtists: s.followedArtists,
+      localPlaylists: s.localPlaylists,
+      openedLocalPlaylistId: s.openedLocalPlaylistId,
+      openLocalPlaylist: s.openLocalPlaylist,
+      activeArtist: s.activeArtist,
+      activeArtistHint: s.activeArtistHint,
+      openArtistPage: s.openArtistPage,
+      offlineTracks: s.offlineTracks,
+      offlineCount: s.offlineCacheStats.trackCount,
+      playList: s.playList
+    }))
+  )
+
+  useEffect(() => {
+    if (searchOpen && !sidebarCollapsed) {
+      searchInputRef.current?.focus()
+    }
+  }, [searchOpen, sidebarCollapsed])
+
+  const normalizedQuery = miniQuery.trim().toLowerCase()
+
+  const toggleFilter = (next: Exclude<SidebarLibFilter, 'all'>): void => {
+    setLibFilter((cur) => (cur === next ? 'all' : next))
+  }
+
+  const showLikedPinned = useMemo(() => {
+    if (libFilter !== 'all' && libFilter !== 'playlists') return false
+    if (!normalizedQuery) return true
+    return 'любимые треки избранное плейлист'.includes(normalizedQuery)
+  }, [libFilter, normalizedQuery])
+
+  const unifiedEntries = useMemo<SidebarLibraryEntry[]>(() => {
+    if (libFilter === 'downloads') return []
+    const list: SidebarLibraryEntry[] = []
+
+    if (libFilter === 'all' || libFilter === 'playlists') {
+      for (const pl of localPlaylists) {
+        if (
+          normalizedQuery &&
+          !pl.title.toLowerCase().includes(normalizedQuery) &&
+          !(pl.description || '').toLowerCase().includes(normalizedQuery)
+        ) {
+          continue
+        }
+        list.push({
+          kind: 'playlist',
+          id: `pl-${pl.id}`,
+          sortName: pl.title,
+          sortTime: pl.createdAt || 0,
+          playlist: pl
+        })
+      }
+    }
+
+    if (libFilter === 'all' || libFilter === 'artists') {
+      for (const artist of followedArtists) {
+        if (normalizedQuery && !artist.name.toLowerCase().includes(normalizedQuery)) {
+          continue
+        }
+        list.push({
+          kind: 'artist',
+          id: `fa-${artist.id}`,
+          sortName: artist.name,
+          sortTime: artist.addedAt || artist.createdAt || 0,
+          artist
+        })
+      }
+    }
+
+    list.sort((a, b) => {
+      if (sortMode === 'alpha') {
+        return a.sortName.localeCompare(b.sortName, 'ru', { sensitivity: 'base' })
+      }
+      if (b.sortTime !== a.sortTime) return b.sortTime - a.sortTime
+      return a.sortName.localeCompare(b.sortName, 'ru', { sensitivity: 'base' })
+    })
+
+    return list
+  }, [libFilter, localPlaylists, followedArtists, normalizedQuery, sortMode])
+
+  const filteredDownloads = useMemo(() => {
+    if (libFilter !== 'downloads') return []
+    const matched = normalizedQuery
+      ? offlineTracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(normalizedQuery) ||
+            t.artist.toLowerCase().includes(normalizedQuery) ||
+            (t.album || '').toLowerCase().includes(normalizedQuery)
+        )
+      : [...offlineTracks]
+    matched.sort((a, b) => {
+      if (sortMode === 'alpha') {
+        return a.title.localeCompare(b.title, 'ru', { sensitivity: 'base' })
+      }
+      return (b.downloadedAt || 0) - (a.downloadedAt || 0)
+    })
+    return matched
+  }, [libFilter, offlineTracks, normalizedQuery, sortMode])
+
+  const isLikedActive = view === 'library' && libraryTab === 'liked' && openedLocalPlaylistId == null
+  const isDownloadsActive = view === 'downloads'
+  const filterPills: { id: Exclude<SidebarLibFilter, 'all'>; label: string }[] = [
+    { id: 'playlists', label: 'Плейлисты' },
+    { id: 'artists', label: 'Исполнители' },
+    { id: 'downloads', label: 'Скачанное' }
+  ]
+
+  return (
+    <aside
+      className={`${
+        sidebarCollapsed ? 'w-[76px]' : 'w-72'
+      } shrink-0 flex flex-col gap-2.5 transition-[width] duration-200`}
+    >
+      <div className="wave-glass-panel rounded-2xl bg-zinc-900/55 backdrop-blur-xl border border-white/10 flex-1 min-h-0 flex flex-col shadow-xl overflow-hidden">
+        {/* Header: Моя медиатека + '+' + Collapse/Expand */}
+        {sidebarCollapsed ? (
+          <div className="p-2.5 pb-2 flex flex-col items-center gap-2 border-b border-white/10 shrink-0">
             <button
-              key={id}
-              onClick={() => setView(id)}
-              className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl font-semibold text-sm active:scale-95 transition-all ${
-                active
-                  ? 'text-white bg-white/10 border border-white/10 shadow-inner'
-                  : 'text-zinc-400 hover:text-white hover:bg-white/5 border border-transparent'
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              className="w-10 h-10 rounded-xl bg-white/6 hover:bg-white/14 border border-white/10 text-zinc-300 hover:text-white flex items-center justify-center active:scale-95 transition-all"
+              title="Развернуть «Мою медиатеку»"
+              aria-label="Развернуть медиатеку"
+            >
+              <PanelLeftOpen size={18} />
+            </button>
+            <button
+              ref={createBtnRef}
+              type="button"
+              onClick={() => setCreateMenuOpen((v) => !v)}
+              aria-expanded={createMenuOpen}
+              aria-label={createMenuOpen ? 'Закрыть меню создания' : 'Создать плейлист, AI-подборку или радио'}
+              title={createMenuOpen ? 'Закрыть' : 'Создать'}
+              className={`w-10 h-10 rounded-full border flex items-center justify-center transition-all duration-200 active:scale-95 ${
+                createMenuOpen
+                  ? 'bg-zinc-800/95 border-white/25 text-white shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
+                  : 'bg-white/10 hover:bg-white/16 border-white/10 text-zinc-200 hover:text-white'
               }`}
             >
-              <span className="flex items-center gap-3.5 min-w-0">
-                <Icon size={19} className={active ? 'text-accent shrink-0' : 'shrink-0'} />
-                <span className="truncate">{label}</span>
-              </span>
-              {badge != null && badge > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums shrink-0 ${
-                    active ? 'bg-accent/20 text-accent' : 'bg-white/10 text-zinc-300'
+              <Plus
+                size={17}
+                strokeWidth={2.5}
+                className={`transition-transform duration-200 ${createMenuOpen ? 'rotate-45' : 'rotate-0'}`}
+              />
+            </button>
+          </div>
+        ) : (
+          <div className="px-3 pt-3 pb-2 flex flex-col gap-2.5 shrink-0 border-b border-white/8">
+            <div className="flex items-center justify-between gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => openLibraryTab('all')}
+                className="flex items-center gap-2 min-w-0 text-left text-zinc-200 hover:text-white transition-colors group"
+                title="Открыть всю медиатеку"
+              >
+                <Library size={18} className="text-[#1ED760] shrink-0 group-hover:scale-105 transition-transform" />
+                <span className="font-bold text-sm tracking-tight truncate">Моя медиатека</span>
+              </button>
+
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  ref={createBtnRef}
+                  type="button"
+                  onClick={() => setCreateMenuOpen((v) => !v)}
+                  aria-expanded={createMenuOpen}
+                  aria-label={createMenuOpen ? 'Закрыть меню создания' : 'Создать плейлист, AI-подборку или радио'}
+                  title={createMenuOpen ? 'Закрыть' : 'Создать'}
+                  className={`w-8 h-8 rounded-full border flex items-center justify-center transition-all duration-200 active:scale-95 ${
+                    createMenuOpen
+                      ? 'bg-zinc-800/95 border-white/25 text-white shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
+                      : 'bg-white/8 hover:bg-white/15 border-white/10 text-zinc-200 hover:text-white'
                   }`}
                 >
-                  {badge}
-                </span>
-              )}
-            </button>
-          )
-        })}
-      </nav>
-
-      <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-2.5 flex flex-col gap-2 shadow-xl">
-        {yandex.connected ? (
-          <div className="rounded-xl bg-black/30 p-2 flex items-center justify-between gap-2 border border-[#FFCC00]/25">
-            <div className="flex items-center gap-2 min-w-0">
-              {yandex.profile?.avatar ? (
-                <img src={yandex.profile.avatar} className="w-7 h-7 rounded-full object-cover shrink-0" />
-              ) : (
-                <span className="w-7 h-7 rounded-full bg-[#FFCC00] text-black font-extrabold text-xs flex items-center justify-center shrink-0">
-                  Я
-                </span>
-              )}
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">{yandex.profile?.name ?? 'Яндекс'}</div>
-                <div className="text-[10px] text-[#FFCC00] truncate">Яндекс Музыка</div>
+                  <Plus
+                    size={16}
+                    strokeWidth={2.5}
+                    className={`transition-transform duration-200 ${createMenuOpen ? 'rotate-45' : 'rotate-0'}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleSidebarCollapsed}
+                  className="w-8 h-8 rounded-full bg-white/6 hover:bg-white/14 border border-white/10 text-zinc-400 hover:text-white flex items-center justify-center active:scale-95 transition-all"
+                  title="Свернуть медиатеку"
+                  aria-label="Свернуть медиатеку"
+                >
+                  <PanelLeftClose size={15} />
+                </button>
               </div>
             </div>
-            <button
-              onClick={() => void logoutYandex()}
-              className="text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/5 active:scale-95 transition-all shrink-0"
-              title="Выйти из Яндекс Музыки"
-            >
-              <LogOut size={14} />
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={() => (servicesUnlocked ? void loginYandex() : setUnlockModalOpen(true))}
-            disabled={yandexBusy}
-            className="bg-[#FFCC00]/90 hover:bg-[#FFCC00] disabled:opacity-60 text-black rounded-xl px-3 py-2 flex items-center justify-center gap-2 font-bold text-xs active:scale-95 transition-all shadow-md"
-          >
-            {yandexBusy ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : servicesUnlocked ? (
-              <LogIn size={14} />
-            ) : (
-              <Lock size={13} />
-            )}
-            {yandexBusy ? 'Вход в Яндекс…' : servicesUnlocked ? 'Войти через Яндекс Музыку' : 'Яндекс Музыка · Открыть'}
-          </button>
-        )}
 
-        {spotify.connected ? (
-          <div className="rounded-xl bg-black/30 p-2 flex items-center justify-between gap-2 border border-[#1DB954]/25">
-            <div className="flex items-center gap-2 min-w-0">
-              {spotify.profile?.avatar ? (
-                <img src={spotify.profile.avatar} className="w-7 h-7 rounded-full object-cover shrink-0" />
-              ) : (
-                <span className="w-7 h-7 rounded-full bg-[#1DB954] text-black font-bold text-xs flex items-center justify-center shrink-0">
-                  SP
-                </span>
+            {/* Filter pills */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {libFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setLibFilter('all')}
+                  className="w-6 h-6 rounded-full bg-white/12 hover:bg-white/20 text-zinc-200 hover:text-white flex items-center justify-center active:scale-90 transition-all shrink-0"
+                  title="Сбросить фильтр"
+                  aria-label="Сбросить фильтр"
+                >
+                  <X size={12} />
+                </button>
               )}
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
-                  {spotify.profile?.name ?? 'Spotify'}
+              {filterPills.map((pill) => {
+                const active = libFilter === pill.id
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => toggleFilter(pill.id)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold active:scale-95 transition-all whitespace-nowrap ${
+                      active
+                        ? 'bg-white text-black font-bold shadow-[0_4px_14px_rgba(255,255,255,0.2)]'
+                        : 'bg-white/8 hover:bg-white/14 text-zinc-300 hover:text-white border border-white/8'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Mini-search & Sort row */}
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              {searchOpen ? (
+                <div className="flex-1 min-w-0 h-7 rounded-full bg-black/40 border border-white/15 focus-within:border-[#00F5D4]/55 flex items-center pl-2.5 pr-1.5 gap-1.5">
+                  <Search size={12} className="text-zinc-400 shrink-0" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={miniQuery}
+                    onChange={(e) => setMiniQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setMiniQuery('')
+                        setSearchOpen(false)
+                      }
+                    }}
+                    onBlur={() => {
+                      if (!miniQuery.trim()) setSearchOpen(false)
+                    }}
+                    placeholder="Фильтр…"
+                    className="flex-1 min-w-0 bg-transparent text-[11.5px] text-white placeholder:text-zinc-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setMiniQuery('')
+                      setSearchOpen(false)
+                    }}
+                    className="text-zinc-400 hover:text-white p-0.5 rounded-full hover:bg-white/10 shrink-0"
+                    title="Закрыть поиск"
+                  >
+                    <X size={11} />
+                  </button>
                 </div>
-                <div className="text-[10px] text-[#1DB954] truncate">Spotify подключён</div>
-              </div>
-            </div>
-            <button
-              onClick={() => void logoutSpotify()}
-              className="text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/5 active:scale-95 transition-all shrink-0"
-              title="Выйти из Spotify"
-            >
-              <LogOut size={14} />
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={() => (servicesUnlocked ? void loginSpotify() : setUnlockModalOpen(true))}
-            disabled={spotifyBusy}
-            className="bg-[#1DB954]/90 hover:bg-[#1ed760] disabled:opacity-60 text-black rounded-xl px-3 py-2 flex items-center justify-center gap-2 font-bold text-xs active:scale-95 transition-all shadow-md"
-          >
-            {spotifyBusy ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : servicesUnlocked ? (
-              <LogIn size={14} />
-            ) : (
-              <Lock size={13} />
-            )}
-            {spotifyBusy ? 'Ожидание входа…' : servicesUnlocked ? 'Войти через Spotify' : 'Spotify · Открыть'}
-          </button>
-        )}
-
-        {soundcloud.connected ? (
-          <div className="rounded-xl bg-black/30 p-2 flex items-center justify-between gap-2 border border-[#FF5500]/30">
-            <div className="flex items-center gap-2 min-w-0">
-              {soundcloud.profile?.avatar ? (
-                <img src={soundcloud.profile.avatar} className="w-7 h-7 rounded-full object-cover shrink-0" />
               ) : (
-                <span className="w-7 h-7 rounded-full bg-[#FF5500] text-white font-bold text-xs flex items-center justify-center shrink-0">
-                  SC
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(true)}
+                  className="w-7 h-7 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center active:scale-95 transition-all shrink-0"
+                  title="Поиск в медиатеке"
+                  aria-label="Поиск в медиатеке"
+                >
+                  <Search size={14} />
+                </button>
               )}
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
-                  {soundcloud.profile?.name ?? 'SoundCloud'}
-                </div>
-                <div className="text-[10px] text-[#FF7733] truncate">SoundCloud подключён</div>
-              </div>
+
+              <button
+                type="button"
+                onClick={() => setSortMode((m) => (m === 'recent' ? 'alpha' : 'recent'))}
+                className="h-7 px-2 rounded-lg hover:bg-white/10 text-[11px] font-semibold text-zinc-400 hover:text-white flex items-center gap-1.5 active:scale-95 transition-all whitespace-nowrap shrink-0"
+                title="Переключить сортировку"
+              >
+                <span>{sortMode === 'recent' ? 'Недавние' : 'По алфавиту'}</span>
+                <ArrowUpDown size={12} className="shrink-0" />
+              </button>
             </div>
-            <button
-              onClick={() => void logoutSoundCloud()}
-              className="text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/5 active:scale-95 transition-all shrink-0"
-              title="Выйти из SoundCloud"
-            >
-              <LogOut size={14} />
-            </button>
           </div>
-        ) : (
-          <button
-            onClick={() => (servicesUnlocked ? void loginSoundCloud() : setUnlockModalOpen(true))}
-            disabled={soundcloudBusy}
-            className="bg-[#FF5500]/90 hover:bg-[#FF661A] disabled:opacity-60 text-white rounded-xl px-3 py-2 flex items-center justify-center gap-2 font-bold text-xs active:scale-95 transition-all shadow-md"
-          >
-            {soundcloudBusy ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : servicesUnlocked ? (
-              <LogIn size={14} />
-            ) : (
-              <Lock size={13} />
-            )}
-            {soundcloudBusy ? 'Вход в SoundCloud…' : servicesUnlocked ? 'Войти через SoundCloud' : 'SoundCloud · Открыть'}
-          </button>
         )}
 
-        <button
-          onClick={() => setSupportOpen(true)}
-          className="rounded-xl bg-white/5 hover:bg-white/10 p-2.5 flex items-center gap-2.5 text-left active:scale-95 transition-all group border border-white/5"
+        {/* Unified Scrollable Library List */}
+        <div
+          className={`flex-1 min-h-0 overflow-y-auto ${
+            sidebarCollapsed ? 'px-2 py-2.5 flex flex-col items-center gap-2' : 'p-2 flex flex-col gap-1'
+          }`}
         >
-          <span className="w-8 h-8 rounded-lg bg-amber-400/15 text-amber-300 flex items-center justify-center shrink-0 group-hover:bg-amber-400 group-hover:text-black transition-colors">
-            <Coffee size={15} />
-          </span>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-white truncate">Поддержать проект</div>
-            <div className="text-[11px] text-zinc-400 group-hover:text-amber-300 transition-colors truncate">
-              {SUPPORT_CONFIG.authorHandle} · Кофе
+          {/* Pinned: Любимые треки */}
+          {showLikedPinned && (
+            <button
+              type="button"
+              onClick={() => openLibraryTab('liked')}
+              title={`Любимые треки · ${liked.size} ${pluralTracksRu(liked.size)}`}
+              className={`group flex items-center transition-all active:scale-[0.98] border ${
+                sidebarCollapsed
+                  ? `w-12 h-12 rounded-xl justify-center p-0 ${
+                      isLikedActive
+                        ? 'ring-2 ring-[#00F5D4] border-transparent shadow-[0_0_16px_rgba(0,245,212,0.35)]'
+                        : 'border-transparent hover:scale-105'
+                    }`
+                  : `w-full gap-2.5 px-2 py-1.5 rounded-xl text-left ${
+                      isLikedActive
+                        ? 'bg-white/12 border-[#00F5D4]/45 text-white shadow-[0_0_16px_rgba(0,245,212,0.14)]'
+                        : 'border-transparent hover:bg-white/6 text-zinc-200 hover:text-white'
+                    }`
+              }`}
+            >
+              <span
+                className={`${
+                  sidebarCollapsed ? 'w-12 h-12 rounded-xl' : 'w-11 h-11 rounded-lg'
+                } bg-gradient-to-br from-indigo-500 via-[#1DB954] to-[#00F5D4] text-white flex items-center justify-center shrink-0 shadow-md`}
+              >
+                <Heart size={sidebarCollapsed ? 20 : 18} className="fill-white" />
+              </span>
+              {!sidebarCollapsed && (
+                <div className="min-w-0 flex-1">
+                  <div className={`text-[13px] font-semibold truncate ${isLikedActive ? 'text-[#00F5D4]' : 'text-white'}`}>
+                    Любимые треки
+                  </div>
+                  <div className="text-[11px] text-zinc-400 truncate flex items-center gap-1 mt-0.5">
+                    <Pin size={10} className="text-[#1ED760] shrink-0 fill-[#1ED760]" />
+                    <span className="truncate">
+                      Плейлист • {liked.size} {pluralTracksRu(liked.size)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </button>
+          )}
+
+          {/* Downloads filter view */}
+          {libFilter === 'downloads' && (
+            <>
+              <button
+                type="button"
+                onClick={() => setView('downloads')}
+                title={`Скачанные треки · ${offlineCount} ${pluralTracksRu(offlineCount)}`}
+                className={`group flex items-center transition-all active:scale-[0.98] border ${
+                  sidebarCollapsed
+                    ? `w-12 h-12 rounded-xl justify-center p-0 ${
+                        isDownloadsActive ? 'ring-2 ring-[#00F5D4] border-transparent' : 'border-transparent hover:scale-105'
+                      }`
+                    : `w-full gap-2.5 px-2 py-1.5 rounded-xl text-left ${
+                        isDownloadsActive
+                          ? 'bg-white/12 border-[#00F5D4]/45 text-white'
+                          : 'border-transparent hover:bg-white/6 text-zinc-200 hover:text-white'
+                      }`
+                }`}
+              >
+                <span
+                  className={`${
+                    sidebarCollapsed ? 'w-12 h-12 rounded-xl' : 'w-11 h-11 rounded-lg'
+                  } bg-gradient-to-br from-emerald-500 to-cyan-500 text-black flex items-center justify-center shrink-0 shadow-md`}
+                >
+                  <Download size={sidebarCollapsed ? 20 : 18} strokeWidth={2.4} />
+                </span>
+                {!sidebarCollapsed && (
+                  <div className="min-w-0 flex-1">
+                    <div className={`text-[13px] font-semibold truncate ${isDownloadsActive ? 'text-[#00F5D4]' : 'text-white'}`}>
+                      Скачанное
+                    </div>
+                    <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                      Офлайн • {offlineCount} {pluralTracksRu(offlineCount)}
+                    </div>
+                  </div>
+                )}
+              </button>
+
+              {!sidebarCollapsed && filteredDownloads.length > 0 && (
+                <div className="mt-1 pt-1.5 border-t border-white/8 flex flex-col gap-0.5">
+                  {filteredDownloads.slice(0, 60).map((item, idx) => (
+                    <button
+                      key={`sb-dl-${item.trackKey}`}
+                      type="button"
+                      onClick={() => playList(filteredDownloads.map(offlineItemToTrack), idx)}
+                      title={`${item.artist} — ${item.title}`}
+                      className="group w-full flex items-center gap-2.5 px-2 py-1.5 rounded-xl text-left hover:bg-white/6 active:scale-[0.98] transition-all"
+                    >
+                      <Cover src={item.cover} className="w-10 h-10 rounded-lg shrink-0 shadow" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-zinc-200 group-hover:text-white truncate">
+                          {item.title}
+                        </div>
+                        <div className="text-[10.5px] text-zinc-400 truncate">{item.artist}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {!sidebarCollapsed && filteredDownloads.length === 0 && (
+                <div className="px-3 py-6 text-center text-xs text-zinc-400">
+                  {normalizedQuery ? 'Ничего не найдено в скачанном' : 'Пока нет скачанных треков'}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Playlists & Followed Artists unified list */}
+          {libFilter !== 'downloads' &&
+            unifiedEntries.map((entry) => {
+              if (entry.kind === 'playlist') {
+                const pl = entry.playlist
+                const isPlActive = view === 'library' && openedLocalPlaylistId === pl.id
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    title={pl.description ? `${pl.title} — ${pl.description}` : `${pl.title} · Плейлист`}
+                    onClick={() => void openLocalPlaylist(pl)}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setArtistMenu(null)
+                      setPlaylistMenu({ playlist: pl, x: e.clientX, y: e.clientY })
+                    }}
+                    className={`group flex items-center transition-all active:scale-[0.98] border ${
+                      sidebarCollapsed
+                        ? `w-12 h-12 rounded-xl justify-center p-0 ${
+                            isPlActive
+                              ? 'ring-2 ring-[#00F5D4] border-transparent shadow-[0_0_14px_rgba(0,245,212,0.3)]'
+                              : 'border-transparent hover:scale-105'
+                          }`
+                        : `w-full gap-2.5 px-2 py-1.5 rounded-xl text-left ${
+                            isPlActive
+                              ? 'bg-white/12 border-[#00F5D4]/45 text-white shadow-[0_0_16px_rgba(0,245,212,0.14)]'
+                              : 'border-transparent hover:bg-white/6 text-zinc-300 hover:text-white'
+                          }`
+                    }`}
+                  >
+                    <Cover
+                      src={pl.cover}
+                      className={`${sidebarCollapsed ? 'w-12 h-12 rounded-xl' : 'w-11 h-11 rounded-lg'} shrink-0 shadow`}
+                    />
+                    {!sidebarCollapsed && (
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-[13px] font-semibold truncate ${
+                            isPlActive ? 'text-[#00F5D4]' : 'text-zinc-100 group-hover:text-white'
+                          }`}
+                        >
+                          {pl.title}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                          Плейлист • {pl.count} {pluralTracksRu(pl.count)}
+                        </div>
+                      </div>
+                    )}
+                  </button>
+                )
+              }
+
+              const artist = entry.artist
+              const currentArtistId = activeArtist?.artist.id ?? activeArtistHint?.artistId
+              const currentArtistName = (activeArtist?.artist.name ?? activeArtistHint?.artistName ?? '').trim().toLowerCase()
+              const isArtistActive =
+                view === 'artist' &&
+                ((artist.deezerId > 0 && currentArtistId === artist.deezerId) ||
+                  (currentArtistName !== '' && currentArtistName === artist.name.trim().toLowerCase()))
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  title={`${artist.name} · Исполнитель`}
+                  onClick={() =>
+                    void openArtistPage({
+                      artistId: artist.deezerId > 0 ? artist.deezerId : undefined,
+                      artistName: artist.name,
+                      picture: artist.pictureUrl,
+                      fans: artist.fans
+                    })
+                  }
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setPlaylistMenu(null)
+                    setArtistMenu({ artist, x: e.clientX, y: e.clientY })
+                  }}
+                  className={`group flex items-center transition-all active:scale-[0.98] border ${
+                    sidebarCollapsed
+                      ? `w-12 h-12 rounded-full justify-center p-0 ${
+                          isArtistActive
+                            ? 'ring-2 ring-[#00F5D4] border-transparent shadow-[0_0_14px_rgba(0,245,212,0.35)]'
+                            : 'border-transparent hover:scale-105'
+                        }`
+                      : `w-full gap-2.5 px-2 py-1.5 rounded-xl text-left ${
+                          isArtistActive
+                            ? 'bg-white/12 border-[#00F5D4]/45 text-white shadow-[0_0_16px_rgba(0,245,212,0.14)]'
+                            : 'border-transparent hover:bg-white/6 text-zinc-300 hover:text-white'
+                        }`
+                  }`}
+                >
+                  {artist.pictureUrl ? (
+                    <img
+                      src={artist.pictureUrl}
+                      alt={artist.name}
+                      className={`${
+                        sidebarCollapsed ? 'w-12 h-12' : 'w-11 h-11'
+                      } rounded-full object-cover shrink-0 bg-zinc-800 transition-all ${
+                        isArtistActive
+                          ? 'ring-2 ring-[#00F5D4] shadow-[0_0_12px_rgba(0,245,212,0.45)]'
+                          : 'ring-1 ring-white/15 group-hover:ring-white/30'
+                      }`}
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  ) : (
+                    <span
+                      className={`${
+                        sidebarCollapsed ? 'w-12 h-12 text-sm' : 'w-11 h-11 text-xs'
+                      } rounded-full bg-gradient-to-br from-zinc-700 to-zinc-900 flex items-center justify-center font-black text-white shrink-0 ${
+                        isArtistActive ? 'ring-2 ring-[#00F5D4]' : 'ring-1 ring-white/15'
+                      }`}
+                    >
+                      {artist.name.charAt(0).toUpperCase()}
+                    </span>
+                  )}
+                  {!sidebarCollapsed && (
+                    <div className="min-w-0 flex-1">
+                      <div className={`text-[13px] font-semibold truncate ${isArtistActive ? 'text-[#00F5D4]' : 'text-white'}`}>
+                        {artist.name}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 truncate mt-0.5">Исполнитель</div>
+                    </div>
+                  )}
+                </button>
+              )
+            })}
+
+          {!sidebarCollapsed && libFilter !== 'downloads' && !showLikedPinned && unifiedEntries.length === 0 && (
+            <div className="px-3 py-8 text-center flex flex-col items-center gap-2">
+              <div className="text-xs text-zinc-400">
+                {normalizedQuery
+                  ? `По запросу «${miniQuery.trim()}» ничего не найдено`
+                  : libFilter === 'artists'
+                    ? 'Вы ещё не подписаны ни на одного исполнителя'
+                    : 'Плейлистов пока нет'}
+              </div>
+              {(normalizedQuery || libFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMiniQuery('')
+                    setSearchOpen(false)
+                    setLibFilter('all')
+                  }}
+                  className="px-3 py-1 rounded-full bg-white/10 hover:bg-white/16 text-[11px] font-semibold text-white transition-all active:scale-95"
+                >
+                  Показать всё
+                </button>
+              )}
             </div>
-          </div>
-        </button>
+          )}
+        </div>
       </div>
 
-      {supportOpen && <SupportModal onClose={() => setSupportOpen(false)} />}
+      <SidebarUpdatePill compact={sidebarCollapsed} />
+
+      {createMenuOpen && (
+        <CreateMenuPopover
+          triggerRef={createBtnRef}
+          onClose={() => setCreateMenuOpen(false)}
+          onOpenPlaylistModal={() => setCreatePlaylistOpen(true)}
+        />
+      )}
+      {artistMenu && (
+        <ArtistSidebarContextMenu
+          artist={artistMenu.artist}
+          anchor={{ x: artistMenu.x, y: artistMenu.y }}
+          onClose={() => setArtistMenu(null)}
+        />
+      )}
+      {playlistMenu && (
+        <PlaylistContextMenu
+          playlist={playlistMenu.playlist}
+          anchor={{ x: playlistMenu.x, y: playlistMenu.y }}
+          onClose={() => setPlaylistMenu(null)}
+        />
+      )}
+      {createPlaylistOpen && <CreatePlaylistModal onClose={() => setCreatePlaylistOpen(false)} />}
     </aside>
   )
 }
 
-interface TrackMenuAnchor {
+export interface TrackMenuAnchor {
   x: number
   y: number
   triggerTop?: number
@@ -933,14 +2647,16 @@ interface TrackMenuAnchor {
   triggerRight?: number
 }
 
-function TrackContextMenu({
+export function TrackContextMenu({
   track,
   anchor,
-  onClose
+  onClose,
+  onRemoveFromPlaylist
 }: {
   track: Track
   anchor: TrackMenuAnchor
   onClose: () => void
+  onRemoveFromPlaylist?: () => void
 }) {
   const {
     liked,
@@ -949,6 +2665,8 @@ function TrackContextMenu({
     social,
     addToWaveFlow,
     tuneWaveByTrack,
+    openTrackRadio,
+    openArtistPage,
     toggleLike,
     dislikeTrack,
     addTrackToSharedPlaylist,
@@ -1060,8 +2778,33 @@ function TrackContextMenu({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className="fixed bg-zinc-900/95 backdrop-blur-2xl border border-white/15 rounded-2xl p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.75)] flex flex-col gap-0.5 overflow-y-auto"
+      className="wave-glass-modal fixed bg-zinc-900/95 backdrop-blur-2xl border border-white/15 rounded-2xl p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.75)] flex flex-col gap-0.5 overflow-y-auto"
     >
+      <button
+        onClick={() => {
+          void openTrackRadio(track)
+          onClose()
+        }}
+        className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#00F5D4]/15 text-xs font-semibold text-white flex items-center gap-2.5 active:scale-95 transition-all"
+      >
+        <Radio size={15} className="text-[#00F5D4] shrink-0" />
+        <span>Перейти к радио по треку</span>
+      </button>
+      {track.artist && (
+        <button
+          onClick={() => {
+            void openArtistPage({
+              artistId: track.source === 'deezer' ? track.artistId : undefined,
+              artistName: track.artist.split(/,|&|\bfeat\.?|\bft\.?/i)[0].trim() || track.artist
+            })
+            onClose()
+          }}
+          className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 text-xs font-semibold text-white flex items-center gap-2.5 active:scale-95 transition-all"
+        >
+          <Users size={15} className="text-zinc-300 shrink-0" />
+          <span>Перейти к исполнителю</span>
+        </button>
+      )}
       <button
         onClick={() => {
           void addToWaveFlow(track)
@@ -1160,33 +2903,57 @@ function TrackContextMenu({
           <span>Удалить из офлайн-кэша</span>
         </button>
       )}
+      {onRemoveFromPlaylist && (
+        <>
+          <div className="my-1 border-t border-white/10" />
+          <button
+            onClick={() => {
+              onRemoveFromPlaylist()
+              onClose()
+            }}
+            className="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-500/15 text-xs font-semibold text-rose-300 hover:text-rose-200 flex items-center gap-2.5 active:scale-95 transition-all"
+          >
+            <Trash2 size={15} className="text-rose-400 shrink-0" />
+            <span>Удалить из этого плейлиста</span>
+          </button>
+        </>
+      )}
     </div>,
     document.body
   )
 }
 
-export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; list: Track[]; wave?: boolean }) {
-  const {
-    current,
-    playing,
-    liked,
-    cached,
-    offlineKeys,
-    downloading,
-    downloadProgress,
-    fallbacks,
-    playList,
-    toggle,
-    toggleLike,
-    download
-  } = useStore()
+export const TrackRow = memo(function TrackRow({
+  t,
+  i,
+  list,
+  wave = false,
+  onRemoveFromPlaylist
+}: {
+  t: Track
+  i: number
+  list: Track[]
+  wave?: boolean
+  onRemoveFromPlaylist?: (track: Track) => void
+}) {
+  const offlineKey = getOfflineTrackKey(t)
+  const active = useStore((s) => s.current?.id === t.id)
+  const isPlayingActive = useStore((s) => s.current?.id === t.id && s.playing)
+  const isLiked = useStore((s) => s.liked.has(t.id))
+  const isCached = useStore(
+    (s) => t.source === 'local' || s.cached.has(t.id) || s.offlineKeys.has(offlineKey)
+  )
+  const isDownloading = useStore(
+    (s) =>
+      s.downloading.has(t.id) ||
+      Boolean(s.downloadProgress && !s.downloadProgress.finished && s.downloadProgress.currentTrackId === t.id)
+  )
+  const fb = useStore((s) => s.fallbacks[t.id])
+  const playList = useStore((s) => s.playList)
+  const toggle = useStore((s) => s.toggle)
+  const toggleLike = useStore((s) => s.toggleLike)
+  const download = useStore((s) => s.download)
   const [menuAnchor, setMenuAnchor] = useState<TrackMenuAnchor | null>(null)
-  const active = current?.id === t.id
-  const isCached = t.source === 'local' || cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))
-  const isDownloading =
-    downloading.has(t.id) ||
-    Boolean(downloadProgress && !downloadProgress.finished && downloadProgress.currentTrackId === t.id)
-  const fb = fallbacks[t.id]
   return (
     <>
       <div
@@ -1201,7 +2968,7 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
             triggerBottom: e.clientY
           })
         }}
-        className={`group grid grid-cols-[2.25rem_1fr_auto_auto] items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/5 transition-all ${
+        className={`track-row-opt group grid grid-cols-[2.25rem_1fr_auto_auto] items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/5 transition-colors ${
           active ? 'bg-white/[0.07] border border-white/10' : 'border border-transparent'
         }`}
       >
@@ -1212,10 +2979,10 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
           {active ? (
             <>
               <span className="group-hover:hidden">
-                <PlayingBars playing={playing} />
+                <PlayingBars playing={isPlayingActive} />
               </span>
               <span className="hidden group-hover:inline-flex text-accent">
-                {playing ? <Pause size={16} /> : <Play size={16} className="ml-0.5" />}
+                {isPlayingActive ? <Pause size={16} /> : <Play size={16} className="ml-0.5" />}
               </span>
             </>
           ) : (
@@ -1227,6 +2994,14 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className={`truncate font-semibold text-sm ${active ? 'text-accent' : 'text-white'}`}>{t.title}</span>
+              {t.explicit && (
+                <span
+                  title="Explicit"
+                  className="inline-flex items-center justify-center w-4 h-4 rounded bg-white/18 text-zinc-200 text-[9.5px] font-black leading-none shrink-0"
+                >
+                  E
+                </span>
+              )}
               <SourceBadge source={t.source} />
               {fb && (
                 <span
@@ -1247,7 +3022,7 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
               )}
             </div>
             <div className="truncate text-xs text-zinc-400 mt-0.5">
-              {t.artist}
+              <ArtistNameLinks artist={t.artist} artistId={t.source === 'deezer' ? t.artistId : undefined} />
               {t.bpm ? ` · ${t.bpm} BPM` : ''}
             </div>
           </div>
@@ -1256,7 +3031,7 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
           <button onClick={() => void toggleLike(t)} title="Лайк" className="active:scale-95 transition-transform">
             <Heart
               size={17}
-              className={liked.has(t.id) ? 'fill-accent text-accent' : 'opacity-0 group-hover:opacity-100 hover:text-white'}
+              className={isLiked ? 'fill-accent text-accent' : 'opacity-0 group-hover:opacity-100 hover:text-white'}
             />
           </button>
           {t.source !== 'local' && (
@@ -1311,20 +3086,42 @@ export function TrackRow({ t, i, list, wave = false }: { t: Track; i: number; li
         </div>
         <div className="w-12 text-right text-xs text-zinc-400 tabular-nums">{fmt(t.duration)}</div>
       </div>
-      {menuAnchor && <TrackContextMenu track={t} anchor={menuAnchor} onClose={() => setMenuAnchor(null)} />}
+      {menuAnchor && (
+        <TrackContextMenu
+          track={t}
+          anchor={menuAnchor}
+          onClose={() => setMenuAnchor(null)}
+          onRemoveFromPlaylist={onRemoveFromPlaylist ? () => onRemoveFromPlaylist(t) : undefined}
+        />
+      )}
     </>
   )
-}
+})
 
-export function TrackList({ tracks, wave = false }: { tracks: Track[]; wave?: boolean }) {
+export const TrackList = memo(function TrackList({
+  tracks,
+  wave = false,
+  onRemoveFromPlaylist
+}: {
+  tracks: Track[]
+  wave?: boolean
+  onRemoveFromPlaylist?: (track: Track) => void
+}) {
   return (
     <div className="flex flex-col gap-0.5">
       {tracks.map((t, i) => (
-        <TrackRow key={t.id + i} t={t} i={i} list={tracks} wave={wave} />
+        <TrackRow
+          key={t.id + i}
+          t={t}
+          i={i}
+          list={tracks}
+          wave={wave}
+          onRemoveFromPlaylist={onRemoveFromPlaylist}
+        />
       ))}
     </div>
   )
-}
+})
 
 export function Visualizer() {
   const ref = useRef<HTMLCanvasElement>(null)
@@ -1378,8 +3175,8 @@ function EqPanel({ onClose }: { onClose: () => void }) {
     { id: 'standard', label: 'Стандарт' },
     { id: 'loud', label: 'Громкий' }
   ]
-  return (
-    <div className="absolute bottom-24 right-4 w-[450px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-30">
+  return createPortal(
+    <div className="wave-glass-modal fixed bottom-[104px] right-4 w-[450px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60]">
       <div className="flex justify-between items-center mb-3">
         <b className="text-white text-sm">10-полосный эквалайзер и звук</b>
         <button onClick={onClose} className="text-zinc-400 hover:text-white text-xs active:scale-95 transition-all">
@@ -1442,7 +3239,7 @@ function EqPanel({ onClose }: { onClose: () => void }) {
         <label className="flex items-center justify-between gap-3 cursor-pointer">
           <div>
             <div className="text-xs font-semibold text-white">Автовыравнивание громкости</div>
-            <div className="text-[10.5px] text-zinc-400">AGC RMS + лимитер от перегруза при поднятых басах</div>
+            <div className="text-[10.5px] text-zinc-400">Плавная нормализация (~-14 dBFS) + мягкий лимитер от клиппинга</div>
           </div>
           <button
             type="button"
@@ -1480,7 +3277,8 @@ function EqPanel({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 
@@ -1514,8 +3312,8 @@ function EffectsPanel({ onClose }: { onClose: () => void }) {
     }
   ]
 
-  return (
-    <div className="absolute bottom-24 right-14 w-80 max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-30 flex flex-col gap-3">
+  return createPortal(
+    <div className="wave-glass-modal fixed bottom-[104px] right-14 w-80 max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60] flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <div className="flex items-center gap-1.5 font-bold text-sm text-white">
           <Sparkles size={15} className="text-[#00F5D4]" /> Аудио-эффекты
@@ -1566,7 +3364,8 @@ function EffectsPanel({ onClose }: { onClose: () => void }) {
       >
         Сбросить (Обычный)
       </button>
-    </div>
+    </div>,
+    document.body
   )
 }
 
@@ -1636,7 +3435,9 @@ export function LyricsView({ ambient }: { ambient: [string, string] }) {
             <div className="min-w-0">
               <div className="text-xs uppercase tracking-wider text-[#00F5D4] font-bold">Текст песни · LRCLIB</div>
               <h1 className="text-2xl font-extrabold truncate text-white">{current.title}</h1>
-              <div className="text-zinc-400 truncate text-sm">{current.artist}</div>
+              <div className="text-zinc-400 truncate text-sm">
+                <ArtistNameLinks artist={current.artist} artistId={current.source === 'deezer' ? current.artistId : undefined} />
+              </div>
             </div>
           </div>
           <button
@@ -1710,7 +3511,7 @@ export function CompactPlayer({ ambient }: { ambient: [string, string] }) {
         <div className="flex-1 min-w-0 flex flex-col justify-between h-16">
           <div className="flex items-start justify-between gap-1">
             <div className="min-w-0">
-              <div className="text-xs font-bold truncate">{t?.title ?? 'Wave Player'}</div>
+              <div className="text-xs font-bold truncate">{t?.title ?? 'Wave'}</div>
               <div className="text-[11px] text-zinc-400 truncate">{t?.artist ?? 'Нет активного трека'}</div>
             </div>
             <button
@@ -1775,8 +3576,8 @@ function SleepTimerPanel({ onClose }: { onClose: () => void }) {
     { id: 'trackEnd', label: 'Конец текущего трека' },
     { id: 'off', label: 'Выключить таймер' }
   ]
-  return (
-    <div className="absolute bottom-24 right-24 w-64 bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-3.5 shadow-2xl border border-white/15 z-30">
+  return createPortal(
+    <div className="wave-glass-modal fixed bottom-[104px] right-24 w-64 bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-3.5 shadow-2xl border border-white/15 z-[60]">
       <div className="flex justify-between items-center mb-2">
         <div className="flex items-center gap-1.5 font-bold text-sm text-white">
           <Moon size={15} className="text-[#00F5D4]" /> Таймер сна
@@ -1808,119 +3609,138 @@ function SleepTimerPanel({ onClose }: { onClose: () => void }) {
           )
         })}
       </div>
-    </div>
-  )
-}
-
-function AudioDevicePanel({ onClose }: { onClose: () => void }) {
-  const { sinkId, setOutputDevice } = useStore()
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
-  const [loading, setLoading] = useState(true)
-
-  useEffect(() => {
-    let alive = true
-    navigator.mediaDevices
-      ?.enumerateDevices()
-      .then((list) => {
-        if (alive) setDevices(list.filter((d) => d.kind === 'audiooutput'))
-      })
-      .catch(() => {
-        if (alive) setDevices([])
-      })
-      .finally(() => {
-        if (alive) setLoading(false)
-      })
-    return () => {
-      alive = false
-    }
-  }, [])
-
-  return (
-    <div className="absolute bottom-24 right-4 w-72 bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-3.5 shadow-2xl border border-white/15 z-30">
-      <div className="flex justify-between items-center mb-2.5">
-        <div className="flex items-center gap-1.5 font-bold text-sm text-white">
-          <Headphones size={15} className="text-[#00F5D4]" /> Устройство вывода
-        </div>
-        <button onClick={onClose} className="text-zinc-400 hover:text-white text-xs active:scale-95 transition-all">
-          Закрыть
-        </button>
-      </div>
-      {loading ? (
-        <div className="text-xs text-zinc-400 py-2 flex items-center gap-2">
-          <Loader2 size={14} className="animate-spin" /> Поиск аудиоустройств…
-        </div>
-      ) : devices.length === 0 ? (
-        <div className="text-xs text-zinc-400 py-2">Аудиоустройства вывода не обнаружены</div>
-      ) : (
-        <div className="flex flex-col gap-1 max-h-56 overflow-y-auto">
-          {devices.map((d, idx) => {
-            const id = d.deviceId === 'default' ? '' : d.deviceId
-            const active = sinkId === id || (sinkId === '' && d.deviceId === 'default')
-            const label = d.label || (d.deviceId === 'default' ? 'Системное по умолчанию' : `Выход #${idx + 1}`)
-            return (
-              <button
-                key={`${d.deviceId}-${idx}`}
-                onClick={() => {
-                  void setOutputDevice(id, label)
-                  onClose()
-                }}
-                className={`text-left px-3 py-2 rounded-xl text-xs font-medium active:scale-95 transition-all flex items-center justify-between gap-2 ${
-                  active ? 'bg-accent/20 text-accent' : 'hover:bg-white/10 text-white/90'
-                }`}
-              >
-                <span className="truncate">{label}</span>
-                {active && <Check size={14} className="shrink-0" />}
-              </button>
-            )
-          })}
-        </div>
-      )}
-    </div>
+    </div>,
+    document.body
   )
 }
 
 function ProgressBarWithBookmarks({
   value,
+  buffered = 0,
   max,
   bookmarks,
   abLoop,
-  onSeek
+  onSeek,
+  onPreviewChange
 }: {
   value: number
+  buffered?: number
   max: number
   bookmarks: TrackBookmark[]
   abLoop: AbLoopState | null
   onSeek: (sec: number) => void
+  onPreviewChange?: (sec: number | null) => void
 }) {
+  const trackRef = useRef<HTMLDivElement>(null)
   const [hovered, setHovered] = useState<TrackBookmark | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [dragSec, setDragSec] = useState<number | null>(null)
+
   const safeMax = max > 0 ? max : 1
-  const pct = Math.max(0, Math.min(100, (value / safeMax) * 100))
+  const shownValue = dragging && dragSec !== null ? dragSec : value
+  const pct = Math.max(0, Math.min(100, (shownValue / safeMax) * 100))
+  const bufferedPct = Math.max(pct, Math.min(100, (buffered / safeMax) * 100))
   const loopStartPct = abLoop?.active ? Math.max(0, Math.min(100, (abLoop.startSec / safeMax) * 100)) : 0
   const loopEndPct = abLoop?.active ? Math.max(loopStartPct, Math.min(100, (abLoop.endSec / safeMax) * 100)) : 0
 
+  const secFromClientX = (clientX: number): number => {
+    const rect = trackRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return value
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    return Math.max(0, Math.min(safeMax, ratio * safeMax))
+  }
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0 || max <= 0) return
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const sec = secFromClientX(e.clientX)
+    setDragging(true)
+    setDragSec(sec)
+    onPreviewChange?.(sec)
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!dragging) return
+    const sec = secFromClientX(e.clientX)
+    setDragSec(sec)
+    onPreviewChange?.(sec)
+  }
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>, commit: boolean): void => {
+    if (!dragging) return
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    const finalSec = dragSec ?? secFromClientX(e.clientX)
+    setDragging(false)
+    setDragSec(null)
+    onPreviewChange?.(null)
+    if (commit) onSeek(finalSec)
+  }
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (max <= 0) return
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      onSeek(Math.min(safeMax, value + 5))
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      onSeek(Math.max(0, value - 5))
+    }
+  }
+
   return (
-    <div className="group slider-group relative h-5 flex items-center flex-1">
-      <div className="relative w-full h-1 group-hover:h-1.5 transition-all rounded-full bg-white/20 overflow-hidden pointer-events-none">
+    <div
+      ref={trackRef}
+      role="slider"
+      tabIndex={0}
+      aria-label="Позиция воспроизведения"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(safeMax)}
+      aria-valuenow={Math.round(shownValue)}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={(e) => finishDrag(e, true)}
+      onPointerCancel={(e) => finishDrag(e, false)}
+      onKeyDown={handleKeyDown}
+      className="group relative h-4 flex items-center flex-1 cursor-pointer select-none touch-none outline-none"
+    >
+      {/* Thin rounded Spotify track (4px) */}
+      <div className="relative w-full h-[4px] rounded-full bg-white/20 overflow-hidden pointer-events-none">
+        {/* Buffered audio indicator (light gray, visible to the right of played progress) */}
+        {bufferedPct > pct && (
+          <div
+            className="absolute top-0 bottom-0 left-0 rounded-full bg-white/45 transition-[width] duration-200 ease-out"
+            style={{ width: `${bufferedPct}%` }}
+          />
+        )}
+
+        {/* A-B Loop highlight */}
         {abLoop?.active && loopEndPct > loopStartPct && (
           <div
-            className="absolute top-0 bottom-0 rounded-full bg-amber-400/50 shadow-[0_0_10px_rgba(251,191,36,0.75)]"
+            className="absolute top-0 bottom-0 rounded-full bg-amber-400/55 shadow-[0_0_8px_rgba(251,191,36,0.7)]"
             style={{ left: `${loopStartPct}%`, width: `${loopEndPct - loopStartPct}%` }}
           />
         )}
+
+        {/* Played progress fill (#1db954) */}
         <div
-          className="relative h-full rounded-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] shadow-[0_0_8px_rgba(29,185,84,0.65)]"
+          className={`relative h-full rounded-full transition-colors duration-150 ${
+            dragging ? 'bg-[#1ed760]' : 'bg-[#1db954]'
+          }`}
           style={{ width: `${pct}%` }}
         />
       </div>
 
-      <input
-        type="range"
-        min={0}
-        max={safeMax}
-        step={0.25}
-        value={Math.min(value, safeMax)}
-        onChange={(e) => onSeek(Number(e.target.value))}
-        className="wave-slider absolute inset-0 w-full h-full m-0"
+      {/* Crisp white Spotify thumb (12px -> ~14px while dragging) */}
+      <span
+        className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-10 w-3 h-3 rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.65)] transition-[opacity,transform] duration-150 ${
+          dragging
+            ? 'opacity-100 scale-[1.18]'
+            : 'opacity-0 scale-75 group-hover:opacity-100 group-hover:scale-100 group-focus-visible:opacity-100 group-focus-visible:scale-100'
+        }`}
+        style={{ left: `${pct}%` }}
       />
 
       {max > 0 && bookmarks.length > 0 && (
@@ -1939,6 +3759,7 @@ function ProgressBarWithBookmarks({
               >
                 <button
                   type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onMouseEnter={() => setHovered(b)}
                   onMouseLeave={() => setHovered((cur) => (cur?.id === b.id ? null : cur))}
                   onClick={(e) => {
@@ -1975,15 +3796,26 @@ function ProgressBarWithBookmarks({
 }
 
 function BookmarksPanel({ onClose }: { onClose: () => void }) {
-  const { current, progress, bookmarks, abLoop, seek, addBookmark, deleteBookmark, setAbLoop, clearAbLoop } = useStore()
-  const [capturedSec, setCapturedSec] = useState<number>(() => Math.floor(progress))
+  const { current, bookmarks, abLoop, seek, addBookmark, deleteBookmark, setAbLoop, clearAbLoop } = useStore(
+    useShallow((s) => ({
+      current: s.current,
+      bookmarks: s.bookmarks,
+      abLoop: s.abLoop,
+      seek: s.seek,
+      addBookmark: s.addBookmark,
+      deleteBookmark: s.deleteBookmark,
+      setAbLoop: s.setAbLoop,
+      clearAbLoop: s.clearAbLoop
+    }))
+  )
+  const [capturedSec, setCapturedSec] = useState<number>(() => Math.floor(useStore.getState().progress))
   const [label, setLabel] = useState('')
   const [saving, setSaving] = useState(false)
   const [pickA, setPickA] = useState<TrackBookmark | null>(null)
   const [pickB, setPickB] = useState<TrackBookmark | null>(null)
 
   useEffect(() => {
-    setCapturedSec(Math.floor(progress))
+    setCapturedSec(Math.floor(useStore.getState().progress))
     setPickA(null)
     setPickB(null)
   }, [current?.id])
@@ -2037,8 +3869,8 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
     }
   }
 
-  return (
-    <div className="absolute bottom-24 left-1/2 -translate-x-1/2 w-[390px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-30 flex flex-col gap-3">
+  return createPortal(
+    <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 w-[390px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60] flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span className="w-7 h-7 rounded-xl bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 flex items-center justify-center shrink-0">
@@ -2065,7 +3897,7 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
           <span className="text-zinc-400">Новая метка на таймкоде</span>
           <button
             type="button"
-            onClick={() => setCapturedSec(Math.floor(progress))}
+            onClick={() => setCapturedSec(Math.floor(useStore.getState().progress))}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 font-bold tabular-nums hover:bg-[#00F5D4]/25 active:scale-95 transition-all"
             title="Обновить до текущей секунды воспроизведения"
           >
@@ -2202,22 +4034,116 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
           </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 
+/** Isolated progress bar & timer so 4Hz audio timeupdate ticks never re-render PlayerBar or track lists. */
+const PlayerProgressSection = memo(function PlayerProgressSection({
+  hasTrack,
+  panelBookmarksOpen,
+  onToggleBookmarks
+}: {
+  hasTrack: boolean
+  panelBookmarksOpen: boolean
+  onToggleBookmarks: () => void
+}) {
+  const progress = useStore((s) => s.progress)
+  const buffered = useStore((s) => s.buffered)
+  const duration = useStore((s) => s.duration)
+  const bookmarks = useStore((s) => s.bookmarks)
+  const abLoop = useStore((s) => s.abLoop)
+  const seek = useStore((s) => s.seek)
+  const [previewSec, setPreviewSec] = useState<number | null>(null)
+  const loopActive = Boolean(abLoop?.active)
+  const displayedSec = previewSec !== null ? previewSec : progress
+
+  return (
+    <div className="flex items-center gap-2 w-full text-xs text-zinc-400 tabular-nums">
+      <span className="w-10 text-right">{fmt(displayedSec)}</span>
+      <ProgressBarWithBookmarks
+        value={progress}
+        buffered={buffered}
+        max={duration || 0}
+        bookmarks={bookmarks}
+        abLoop={abLoop}
+        onSeek={seek}
+        onPreviewChange={setPreviewSec}
+      />
+      <span className="w-10">{fmt(duration)}</span>
+      <button
+        type="button"
+        disabled={!hasTrack}
+        onClick={onToggleBookmarks}
+        className={`relative p-1 rounded-lg disabled:opacity-30 active:scale-95 transition-all flex items-center gap-1 shrink-0 ${
+          loopActive
+            ? 'text-amber-300 bg-amber-400/15 border border-amber-400/35 shadow-[0_0_10px_rgba(251,191,36,0.3)]'
+            : panelBookmarksOpen || bookmarks.length > 0
+              ? 'text-[#00F5D4] bg-[#00F5D4]/10 border border-[#00F5D4]/25'
+              : 'text-zinc-400 hover:text-white hover:bg-white/10 border border-transparent'
+        }`}
+        title={
+          loopActive
+            ? `A–B Loop (${fmt(abLoop!.startSec)} → ${fmt(abLoop!.endSec)}) · Закладки-таймкоды`
+            : 'Закладки-таймкоды и A–B Loop'
+        }
+      >
+        <Flag size={13} />
+        {loopActive ? (
+          <span className="text-[10px] font-black leading-none pr-0.5">A-B</span>
+        ) : bookmarks.length > 0 ? (
+          <span className="text-[10px] font-bold leading-none pr-0.5">{bookmarks.length}</span>
+        ) : null}
+      </button>
+    </div>
+  )
+})
+
 export function PlayerBar({ ambient }: { ambient: [string, string] }) {
-  const s = useStore()
-  const [panel, setPanel] = useState<'none' | 'eq' | 'fx' | 'sleep' | 'device' | 'bookmarks'>('none')
-  const togglePanel = (p: 'eq' | 'fx' | 'sleep' | 'device' | 'bookmarks'): void =>
+  const s = useStore(
+    useShallow((st) => ({
+      current: st.current,
+      playing: st.playing,
+      loading: st.loading,
+      liked: st.liked,
+      shuffle: st.shuffle,
+      repeat: st.repeat,
+      volume: st.volume,
+      lyricsOpen: st.lyricsOpen,
+      miniOpen: st.miniOpen,
+      sleepTimer: st.sleepTimer,
+      audioEffects: st.audioEffects,
+      fallbacks: st.fallbacks,
+      playingRadio: st.playingRadio,
+      activeReactions: st.activeReactions,
+      djChatOpen: st.djChatOpen,
+      djSpeaking: st.djSpeaking,
+      settings: st.settings,
+      returnToPlayingRadio: st.returnToPlayingRadio,
+      openTrackRadio: st.openTrackRadio,
+      toggleLike: st.toggleLike,
+      dislikeTrack: st.dislikeTrack,
+      toggleShuffle: st.toggleShuffle,
+      prev: st.prev,
+      toggle: st.toggle,
+      next: st.next,
+      cycleRepeat: st.cycleRepeat,
+      toggleDjChat: st.toggleDjChat,
+      toggleLyrics: st.toggleLyrics,
+      openMiniPlayer: st.openMiniPlayer,
+      setVolume: st.setVolume
+    }))
+  )
+  const [panel, setPanel] = useState<'none' | 'eq' | 'fx' | 'sleep' | 'bookmarks'>('none')
+  const togglePanel = (p: 'eq' | 'fx' | 'sleep' | 'bookmarks'): void =>
     setPanel((cur) => (cur === p ? 'none' : p))
   const t = s.current
   const btn = 'text-zinc-400 hover:text-white active:scale-95 transition-all'
   const sleepActive = s.sleepTimer.mode !== 'off'
   const fxActive = s.audioEffects.slowedReverb || s.audioEffects.nightcore || s.audioEffects.audio8d
-  const loopActive = Boolean(s.abLoop?.active)
   return (
-    <footer className="relative z-20 mx-3 mb-3 h-[84px] rounded-2xl bg-zinc-950/80 backdrop-blur-2xl border border-white/10 shadow-2xl px-4 grid grid-cols-[minmax(220px,1fr)_minmax(290px,490px)_auto] items-center gap-4">
+    <footer className="wave-glass-panel relative z-20 mx-3 mb-3 h-[84px] rounded-2xl bg-zinc-950/80 backdrop-blur-2xl border border-white/10 shadow-2xl px-4 grid grid-cols-[minmax(220px,1fr)_minmax(290px,490px)_auto] items-center gap-4">
       <div className="flex items-center gap-3 min-w-0">
         {t && (
           <div className="relative shrink-0">
@@ -2248,7 +4174,7 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
         {t && (
           <>
             <div className="min-w-0 flex-1 overflow-hidden">
-              <div className="truncate font-semibold text-sm text-white" title={t.title}>
+              <div className="truncate font-semibold text-sm text-white leading-tight" title={t.title}>
                 {t.title}
               </div>
               <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
@@ -2262,11 +4188,30 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
                   </span>
                 )}
                 <span className="truncate text-xs text-zinc-400" title={t.artist}>
-                  {t.artist}
+                  <ArtistNameLinks artist={t.artist} artistId={t.source === 'deezer' ? t.artistId : undefined} />
                 </span>
               </div>
+              {s.playingRadio && (
+                <button
+                  type="button"
+                  onClick={() => s.returnToPlayingRadio()}
+                  className="mt-1 inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full bg-[#00F5D4]/12 hover:bg-[#00F5D4]/22 border border-[#00F5D4]/30 text-[10px] font-bold text-[#00F5D4] leading-none active:scale-95 transition-all"
+                  title={`Открыть страницу «${s.playingRadio.title} Radio»`}
+                >
+                  <Radio size={10} className="shrink-0" />
+                  <span className="truncate">Радио: {s.playingRadio.title}</span>
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0 pl-1">
+              <button
+                type="button"
+                onClick={() => void s.openTrackRadio(t)}
+                className="text-zinc-400 hover:text-[#00F5D4] active:scale-95 transition-all shrink-0"
+                title="Перейти к радио по треку"
+              >
+                <Radio size={17} />
+              </button>
               <button onClick={() => void s.toggleLike(t)} className={`${btn} shrink-0`} title="Лайк">
                 <Heart size={18} className={s.liked.has(t.id) ? 'fill-accent text-accent' : ''} />
               </button>
@@ -2317,53 +4262,31 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
             {s.repeat === 'one' ? <Repeat1 size={17} /> : <Repeat size={17} />}
           </button>
         </div>
-        <div className="flex items-center gap-2 w-full text-xs text-zinc-400 tabular-nums">
-          <span className="w-10 text-right">{fmt(s.progress)}</span>
-          <ProgressBarWithBookmarks
-            value={s.progress}
-            max={s.duration || 1}
-            bookmarks={s.bookmarks}
-            abLoop={s.abLoop}
-            onSeek={s.seek}
-          />
-          <span className="w-10">{fmt(s.duration)}</span>
-          <button
-            type="button"
-            disabled={!t}
-            onClick={() => togglePanel('bookmarks')}
-            className={`relative p-1 rounded-lg disabled:opacity-30 active:scale-95 transition-all flex items-center gap-1 shrink-0 ${
-              loopActive
-                ? 'text-amber-300 bg-amber-400/15 border border-amber-400/35 shadow-[0_0_10px_rgba(251,191,36,0.3)]'
-                : panel === 'bookmarks' || s.bookmarks.length > 0
-                  ? 'text-[#00F5D4] bg-[#00F5D4]/10 border border-[#00F5D4]/25'
-                  : 'text-zinc-400 hover:text-white hover:bg-white/10 border border-transparent'
-            }`}
-            title={
-              loopActive
-                ? `A–B Loop (${fmt(s.abLoop!.startSec)} → ${fmt(s.abLoop!.endSec)}) · Закладки-таймкоды`
-                : 'Закладки-таймкоды и A–B Loop'
-            }
-          >
-            <Flag size={13} />
-            {loopActive ? (
-              <span className="text-[10px] font-black leading-none pr-0.5">A-B</span>
-            ) : s.bookmarks.length > 0 ? (
-              <span className="text-[10px] font-bold leading-none pr-0.5">{s.bookmarks.length}</span>
-            ) : null}
-          </button>
-        </div>
+        <PlayerProgressSection
+          hasTrack={Boolean(t)}
+          panelBookmarksOpen={panel === 'bookmarks'}
+          onToggleBookmarks={() => togglePanel('bookmarks')}
+        />
       </div>
 
       <div className="flex items-center justify-end gap-2">
         <Visualizer />
         <button
-          onClick={() => void s.toggleAiDj()}
+          onClick={() => s.toggleDjChat()}
           className={`px-2.5 py-1 rounded-full text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-all shrink-0 ${
-            s.settings.aiDjEnabled
+            s.djChatOpen ||
+            s.djSpeaking ||
+            ((s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey) && s.settings.aiDjEnabled)
               ? 'bg-[#00F5D4]/15 text-[#00F5D4] ai-dj-pulse'
               : 'bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white border border-white/10'
           }`}
-          title={s.settings.aiDjEnabled ? 'Выключить AI DJ' : 'Включить режим AI DJ'}
+          title={
+            s.settings.aiDjProvider === 'wave_builtin'
+              ? 'Открыть чат с AI Диджеем (Wave AI — бесплатно)'
+              : s.settings.aiDjHasKey
+                ? 'Открыть чат с AI Диджеем'
+                : 'AI Диджей (включите Wave AI или свой ключ)'
+          }
         >
           <Radio size={13} className={s.djSpeaking ? 'animate-pulse' : ''} />
           DJ
@@ -2411,13 +4334,6 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
         >
           <PictureInPicture2 size={17} />
         </button>
-        <button
-          onClick={() => togglePanel('device')}
-          className={panel === 'device' || s.sinkId ? 'text-[#00F5D4] active:scale-95 transition-transform' : btn}
-          title="Выбор устройства вывода звука"
-        >
-          <Headphones size={17} />
-        </button>
         <button onClick={() => s.setVolume(s.volume > 0 ? 0 : 0.8)} className={btn} title="Звук">
           {s.volume === 0 ? <VolumeX size={17} /> : <Volume2 size={17} />}
         </button>
@@ -2426,7 +4342,6 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
       {panel === 'eq' && <EqPanel onClose={() => setPanel('none')} />}
       {panel === 'fx' && <EffectsPanel onClose={() => setPanel('none')} />}
       {panel === 'sleep' && <SleepTimerPanel onClose={() => setPanel('none')} />}
-      {panel === 'device' && <AudioDevicePanel onClose={() => setPanel('none')} />}
       {panel === 'bookmarks' && <BookmarksPanel onClose={() => setPanel('none')} />}
     </footer>
   )

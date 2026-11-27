@@ -97,7 +97,7 @@ async function pushActivity(payload: DiscordPresencePayload | null): Promise<voi
   }
   // In Discord Listening cards, large_text renders as line 3 — only include when distinct from title
   if (albumClean && albumClean.toLowerCase() !== titleClean.toLowerCase()) {
-    assets.large_text = clampText(albumClean, 'Wave Player')
+    assets.large_text = clampText(albumClean, 'Wave')
   }
   if (!payload.playing) {
     assets.small_image = FALLBACK_ASSET_KEY
@@ -105,11 +105,11 @@ async function pushActivity(payload: DiscordPresencePayload | null): Promise<voi
   }
 
   const activity: Record<string, unknown> = {
-    type: 2, // ActivityType.Listening -> renders "Слушает Wave Player" + Spotify-style live progress bar!
-    details: clampText(payload.title, 'Wave Player'),
-    state: clampText(payload.artist ? `${payload.artist}` : 'Слушает музыку', 'Wave Player'),
+    type: 2, // ActivityType.Listening -> renders "Слушает Wave" + Spotify-style live progress bar!
+    details: clampText(payload.title, 'Wave'),
+    state: clampText(payload.artist ? `${payload.artist}` : 'Слушает музыку', 'Wave'),
     assets,
-    buttons: [{ label: 'Wave Player на GitHub', url: GITHUB_URL }],
+    buttons: [{ label: 'Wave на GitHub', url: GITHUB_URL }],
     instance: false
   }
   if (timestamps) {

@@ -269,7 +269,7 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
       modal: false,
       autoHideMenuBar: true,
       backgroundColor: '#121212',
-      title: 'Вход через Яндекс ID — Wave Player',
+      title: 'Вход через Яндекс ID — Wave',
       webPreferences: {
         partition: YM_PARTITION,
         nodeIntegration: false,
@@ -280,6 +280,14 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
     })
     win.setMenuBarVisibility(false)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event, url) => {
+      try {
+        const parsed = new URL(url)
+        if (parsed.protocol !== 'https:') event.preventDefault()
+      } catch {
+        event.preventDefault()
+      }
+    })
     loginWin = win
 
     const done = (fn: () => void): void => {
@@ -450,6 +458,54 @@ export async function fetchYandexWaveTracks(excludeIds: string[]): Promise<Track
   return hydrateTracks(out)
 }
 
+/** Fetches Yandex Music similar tracks / track-seeded rotor station when user is signed into Yandex Music. */
+export async function fetchYandexTrackRadio(seedTrack: Track, limit = 14): Promise<Track[]> {
+  if (!auth) return []
+  let ymTrackId = seedTrack.source === 'yandex' ? seedTrack.ref : ''
+  if (!ymTrackId) {
+    const found = await searchYandexTrack(seedTrack.artist, seedTrack.title).catch(() => null)
+    ymTrackId = found?.id ?? ''
+  }
+  if (!ymTrackId) return []
+
+  const out: Track[] = []
+  const seen = new Set<string>([`ym:${ymTrackId}`])
+
+  const pushRaw = (raw: any): void => {
+    const t = mapYandexTrack(raw)
+    if (t && !seen.has(t.id)) {
+      seen.add(t.id)
+      out.push(t)
+    }
+  }
+
+  // 1. Direct Yandex Music /tracks/{id}/similar endpoint
+  try {
+    const sim = await ymJson(`/tracks/${encodeURIComponent(ymTrackId)}/similar`, auth.accessToken)
+    for (const item of sim?.similarTracks ?? []) {
+      pushRaw(item)
+      if (out.length >= limit) break
+    }
+  } catch {
+    /* fall through to track rotor */
+  }
+
+  // 2. Track-seeded Rotor station (/rotor/station/track:{id}/tracks)
+  if (out.length < limit) {
+    try {
+      const rotor = await ymJson(`/rotor/station/track:${encodeURIComponent(ymTrackId)}/tracks`, auth.accessToken)
+      for (const item of rotor?.sequence ?? []) {
+        pushRaw(item?.track ?? item)
+        if (out.length >= limit) break
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return out.length ? hydrateTracks(out.slice(0, limit)) : []
+}
+
 export async function resolveYandexStreamUrl(trackId: string, quality: AudioQuality = '320'): Promise<string> {
   const cacheKey = `ym:${trackId}:${quality}`
   const hit = streamCache.get(cacheKey)
@@ -578,6 +634,30 @@ export async function searchYandexTrack(
     }
   } catch {
     return null
+  }
+}
+
+/** Searches Yandex Music and returns top N available tracks with real provider metadata (title, artist, cover, duration). */
+export async function searchYandexTracks(artist: string, title: string, limit = 5): Promise<Track[]> {
+  if (!auth) return []
+  const q = `${artist} ${title}`.trim()
+  if (!q) return []
+  try {
+    const res = await ymJson(
+      `/search?text=${encodeURIComponent(q)}&type=track&page=0&nocorrect=false`,
+      auth.accessToken
+    )
+    const list: any[] = res?.tracks?.results ?? []
+    const out: Track[] = []
+    for (const raw of list) {
+      if (!raw?.id || raw.available === false) continue
+      const mapped = mapYandexTrack(raw)
+      if (mapped) out.push(mapped)
+      if (out.length >= limit) break
+    }
+    return out
+  } catch {
+    return []
   }
 }
 

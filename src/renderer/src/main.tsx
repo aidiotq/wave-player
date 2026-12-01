@@ -9,10 +9,13 @@ if (isMini) {
   document.documentElement.classList.add('mini-mode')
   document.body.classList.remove('bg-[#09090b]')
   document.body.classList.add('bg-transparent')
-  void import('./MiniWidget').then(({ default: MiniWidget }) => {
+  void Promise.all([
+    import('./MiniWidget'),
+    window.api.miniGetState().catch(() => null)
+  ]).then(([{ default: MiniWidget }, initialState]) => {
     createRoot(rootEl).render(
       <React.StrictMode>
-        <MiniWidget />
+        <MiniWidget initialState={initialState} />
       </React.StrictMode>
     )
   })

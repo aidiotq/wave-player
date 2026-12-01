@@ -44,6 +44,7 @@
   },
   "build": {
     "appId": "com.wave.player",
+    "icon": "build/icon.ico",
     "electronDist": "node_modules/electron/dist",
     "electronVersion": "33.4.11",
     "productName": "Wave",
@@ -98,7 +99,8 @@
       "deleteAppDataOnUninstall": false,
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
-      "artifactName": "Wave-Setup-${version}.exe"
+      "artifactName": "Wave-Setup-${version}.exe",
+      "installerHeaderIcon": "build/icon.ico"
     },
     "portable": {
       "artifactName": "Wave-${version}-portable.exe"

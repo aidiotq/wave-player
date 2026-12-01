@@ -41,6 +41,7 @@ import { findOfflineTrackByMeta } from './offlineCache'
 import { getSoundCloudToken, searchSoundCloudTracks } from './soundcloudAuth'
 import { getSpotifyStatus, searchSpotifyTracks } from './spotifyAuth'
 import { getVoicePresetForSetting, synthesizeEdgeTts } from './tts'
+import { generateTrackRadio } from './trackRadio'
 import { getYandexToken, searchYandexTracks } from './yandexAuth'
 import * as yt from './ytdlp'
 
@@ -663,10 +664,17 @@ function cleanReplyText(raw: string): string {
 
 /** Strict response validator: reply <= 450 chars, mode in ['replace_next','append','chat_only'], tracks <= 15 strings. */
 function validateAndExtractDjJson(rawText: string): ParsedDjJson {
-  const stripped = String(rawText || '')
+  let stripped = String(rawText || '')
     .replace(/```(?:json)?/gi, '')
     .replace(/```/g, '')
     .trim()
+
+  // Fix common LLM JSON issues: unescaped newlines/tabs inside string values, trailing commas
+  stripped = stripped
+    .replace(/(?<=:\s*"[^"]*)\n/g, '\\n')
+    .replace(/(?<=:\s*"[^"]*)\t/g, '\\t')
+    .replace(/,\s*([}\]])/g, '$1')
+
   const start = stripped.indexOf('{')
   const end = stripped.lastIndexOf('}')
   if (start !== -1 && end > start) {
@@ -902,7 +910,11 @@ export async function synthesizeDjTts(text: string, persona?: DjPersona): Promis
   const settings = getSettings()
   const activePersona: DjPersona = persona ?? settings.aiDjPersona
   const preset = settings.aiDjVoiceEnabled ? getVoicePresetForSetting(settings.aiDjVoice) : null
+  
+  console.log(`[AI DJ TTS] synthesizeDjTts called: enabled=${settings.aiDjVoiceEnabled}, voice=${settings.aiDjVoice}, preset=${preset ? 'found' : 'null'}`)
+  
   if (!preset) {
+    console.warn(`[AI DJ TTS] Voice disabled or voice setting is 'off' — returning no audio`)
     return { audio: null, audioDataUrl: null, engine: 'none', persona: activePersona }
   }
 
@@ -911,9 +923,13 @@ export async function synthesizeDjTts(text: string, persona?: DjPersona): Promis
     voice: preset.voice,
     rate: preset.rate
   })
+  
   if (!res.ok || !res.audioDataUrl) {
+    console.warn(`[AI DJ TTS] synthesizeEdgeTts failed: ${res.error}`)
     return { audio: null, audioDataUrl: null, engine: 'none', persona: activePersona }
   }
+  
+  console.log(`[AI DJ TTS] synthesizeDjTts ✓ success`)
   return {
     audio: res.audio,
     audioDataUrl: res.audioDataUrl,
@@ -1611,7 +1627,12 @@ export async function generateDjAlbum(req: DjAlbumRequest): Promise<{
 
   let ttsRes: DjTtsResponse = { audio: null, audioDataUrl: null, engine: 'none', persona }
   if (settings.aiDjVoiceEnabled && settings.aiDjVoice !== 'off' && safeReply) {
-    ttsRes = await synthesizeDjTts(safeReply, persona)
+    try {
+      ttsRes = await synthesizeDjTts(safeReply, persona)
+    } catch {
+      // TTS synthesis failed — continue without audio, album creation must not fail
+      ttsRes = { audio: null, audioDataUrl: null, engine: 'none', persona }
+    }
   }
 
   return {
@@ -1765,6 +1786,14 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
   const personaCfg = PERSONA_PROMPTS[persona] ?? PERSONA_PROMPTS.night_host
   const model = sanitizeDjModelName(provider, settings.aiDjModel)
 
+  // Strict direction of the active AI DJ session (quick chips / background refill)
+  const sessionRules = String(typeof req.sessionRules === 'string' ? req.sessionRules : '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 700)
+  const maxTracks = Math.max(8, Math.min(15, Math.round(Number(req.maxTracks) || 10)))
+
   // Level 1 Memory: top-10 favorite artists, recent 70 played/suggested tracks, and wave blacklist
   const taste = getLocalTasteSummary()
   const topArtists = taste.topArtists.slice(0, 10).map((a) => a.name)
@@ -1809,6 +1838,9 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
     '5. Если пользователь просто задал музыкальный вопрос, просит факт о треке/артисте или оффтопит — ставь "mode": "chat_only" и "tracks": [].',
     '6. Пиши оригинальные имена артистов и названия треков без тегов вроде "(Official Audio)".',
     '7. Поле "reply" озвучивается нейронным голосом прямо в эфире поверх приглушённой музыки — пиши его как живой радиоведущий: СТРОГО 1–2 коротких естественных предложения (до 260 символов), БЕЗ эмодзи, БЕЗ маркированных списков, БЕЗ ссылок и БЕЗ markdown.',
+    sessionRules
+      ? `АКТИВНОЕ НАПРАВЛЕНИЕ ЭФИРА (ОБЯЗАТЕЛЬНО, ВАЖНЕЕ ЛЮБИМЫХ АРТИСТОВ И ВРЕМЕНИ СУТОК): ${sessionRules} Каждый трек подборки обязан соответствовать этому направлению. Если не уверен, что трек подходит, не включай его.`
+      : '',
     '8. Отвечай СТРОГО валидным JSON без markdown-обёртки:',
     '{',
     '  "reply": "Короткая живая реплика радиоведущего на русском в характере персоны (1–2 предложения, без эмодзи, списков и markdown)",',
@@ -1819,15 +1851,25 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
     .filter((line) => line !== '')
     .join('\n')
 
-  const recentTurns: LlmMessage[] = (req.history ?? []).slice(-8).map((h) => ({
-    role: h.role === 'dj' ? 'assistant' : 'user',
-    content: h.role === 'dj' ? cleanReplyText(h.text) : wrapUntrustedUserInput(h.text)
-  }))
+  // Reconstruct assistant turns as valid JSON so the LLM never drifts into plain-text mode on subsequent turns
+  const recentTurns: LlmMessage[] = (req.history ?? []).slice(-8).map((h) => {
+    if (h.role === 'dj') {
+      const histMode = h.mode || 'chat_only'
+      const histReply = cleanReplyText(h.text)
+      const histJson = JSON.stringify({ reply: histReply, mode: histMode, tracks: `[${h.trackCount ?? 0} треков]` })
+      return { role: 'assistant' as const, content: histJson }
+    }
+    return { role: 'user' as const, content: wrapUntrustedUserInput(h.text) }
+  })
 
   const baseMessages: LlmMessage[] = [
     { role: 'system', content: systemPrompt },
     ...recentTurns,
-    { role: 'user', content: wrapUntrustedUserInput(userMessageClean) }
+    {
+      role: 'user',
+      content: wrapUntrustedUserInput(userMessageClean) +
+        '\n\nНАПОМИНАНИЕ: ответь СТРОГО валидным JSON без markdown-обёртки: {"reply":"...","mode":"replace_next"|"append"|"chat_only","tracks":[{"artist":"...","title":"..."}]}'
+    }
   ]
 
   const unrestrictedSafety = persona === 'sassy_critic'
@@ -1865,11 +1907,11 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
       seenKeys,
       seenArtists,
       rejectedLabels,
-      7
+      maxTracks
     )
 
-    // Automatic 1 silent retry if fewer than 3 fresh unique tracks survived filtering
-    if (finalTracks.length < 3) {
+    // Automatic 1 silent retry if fewer than 5 fresh unique tracks survived filtering (after maxTracks clamping)
+    if (finalTracks.length < 5) {
       retried = true
       try {
         const retryNote = [
@@ -1903,7 +1945,7 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
             seenKeys,
             seenArtists,
             rejectedLabels,
-            7 - finalTracks.length
+            maxTracks - finalTracks.length
           )
           finalTracks = [...finalTracks, ...moreTracks]
           if (!finalReply && retryParsed.reply) finalReply = retryParsed.reply
@@ -1915,6 +1957,37 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
 
     if (finalTracks.length > 0) {
       recordDjPlayedBatch(finalTracks.map((t) => ({ artist: t.artist, title: t.title })))
+    } else if (req.currentTrack && (!sessionRules || req.similarToCurrent === true)) {
+      // Both LLM attempts returned no usable tracks — fall back to local similar-track engine.
+      // Skipped for strict session rules (e.g. "no vocals"): similar tracks would not honour them.
+      try {
+        const seed: Track = {
+          id: req.currentTrack.id ?? '',
+          artist: req.currentTrack.artist,
+          title: req.currentTrack.title,
+          album: '',
+          genre: req.currentTrack.genre ?? '',
+          bpm: req.currentTrack.bpm,
+          source: 'deezer',
+          cover: '',
+          duration: 0,
+          ref: req.currentTrack.id ?? ''
+        }
+        const station = await generateTrackRadio(seed)
+        const fallbackCandidates = station.tracks
+          .filter((t) => !blocked.blockedIds.has(t.id.toLowerCase()))
+          .slice(0, maxTracks)
+        if (fallbackCandidates.length > 0) {
+          finalTracks = fallbackCandidates
+          finalMode = firstParsed.mode !== 'chat_only' ? firstParsed.mode : 'replace_next'
+          finalReply = finalReply || 'Нашёл похожие треки через локальный движок — погнали!'
+          recordDjPlayedBatch(finalTracks.map((t) => ({ artist: t.artist, title: t.title })))
+        } else {
+          finalMode = 'chat_only'
+        }
+      } catch {
+        finalMode = 'chat_only'
+      }
     } else {
       finalMode = 'chat_only'
     }
@@ -1925,9 +1998,29 @@ export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
   const safeMode: DjChatMode = ALLOWED_CHAT_MODES.has(finalMode) ? finalMode : 'chat_only'
   const safeTracks = safeMode === 'chat_only' ? [] : finalTracks.slice(0, MAX_RESPONSE_TRACKS)
 
+  const shouldSpeak = req.silent !== true && settings.aiDjVoiceEnabled && settings.aiDjVoice !== 'off' && safeReply
+
+  console.log(`[AI DJ Chat] Response ready:`, {
+    mode: safeMode,
+    trackCount: safeTracks.length,
+    replyLength: safeReply.length,
+    silent: req.silent,
+    shouldSpeak,
+    voiceEnabled: settings.aiDjVoiceEnabled,
+    voiceSetting: settings.aiDjVoice
+  })
+
+
   let ttsRes: DjTtsResponse = { audio: null, audioDataUrl: null, engine: 'none', persona }
-  if (settings.aiDjVoiceEnabled && settings.aiDjVoice !== 'off' && safeReply) {
-    ttsRes = await synthesizeDjTts(safeReply, persona)
+  if (req.silent !== true && settings.aiDjVoiceEnabled && settings.aiDjVoice !== 'off' && safeReply) {
+    try {
+       console.log(`[AI DJ Chat] Synthesizing TTS for reply...`)
+
+      ttsRes = await synthesizeDjTts(safeReply, persona)
+    } catch {
+      // TTS synthesis failed — continue without audio, music playback must not hang
+      ttsRes = { audio: null, audioDataUrl: null, engine: 'none', persona }
+    }
   }
 
   return {
@@ -1949,12 +2042,19 @@ export async function generateDjSpeech(req: DjSpeechRequest): Promise<DjSpeechRe
   const settings = getSettings()
   const provider = settings.aiDjProvider
   const apiKey = provider === 'wave_builtin' ? '' : getDjApiKey()
+  
+  console.log(`[AI DJ TTS] generateDjSpeech: checking prerequisites...`)
+  console.log(`  - aiDjEnabled: ${settings.aiDjEnabled}`)
+  console.log(`  - aiDjVoiceEnabled: ${settings.aiDjVoiceEnabled}`)
+  console.log(`  - aiDjVoice: ${settings.aiDjVoice}`)
+  
   if (
     (provider !== 'wave_builtin' && !apiKey) ||
     !settings.aiDjEnabled ||
     !settings.aiDjVoiceEnabled ||
     settings.aiDjVoice === 'off'
   ) {
+    console.warn(`[AI DJ TTS] generateDjSpeech: prerequisites failed — skipping TTS`)
     return null
   }
 
@@ -1983,6 +2083,7 @@ export async function generateDjSpeech(req: DjSpeechRequest): Promise<DjSpeechRe
     .join('\n')
 
   try {
+    console.log(`[AI DJ TTS] Calling LLM for DJ commentary (event: ${req.event})...`)
     const { text: raw } = await callLlm({
       provider,
       model,
@@ -1999,11 +2100,20 @@ export async function generateDjSpeech(req: DjSpeechRequest): Promise<DjSpeechRe
       unrestrictedSafety: persona === 'sassy_critic'
     })
     const text = cleanReplyText(raw)
-    if (text.length < 8) return null
+    if (text.length < 8) {
+      console.warn(`[AI DJ TTS] LLM reply too short (${text.length} chars), skipping TTS`)
+      return null
+    }
 
+    console.log(`[AI DJ TTS] LLM ✓ got ${text.length}-char reply: "${text.slice(0, 60)}..."`)
+    console.log(`[AI DJ TTS] Starting TTS synthesis...`)
     const ttsRes = await synthesizeDjTts(text, persona)
-    if (!ttsRes.audioDataUrl && !ttsRes.audio) return null
+    if (!ttsRes.audioDataUrl && !ttsRes.audio) {
+      console.warn(`[AI DJ TTS] TTS synthesis returned no audio`)
+      return null
+    }
 
+    console.log(`[AI DJ TTS] ✓ generateDjSpeech complete with audio`)
     return {
       text,
       audio: ttsRes.audio ?? null,
@@ -2012,7 +2122,8 @@ export async function generateDjSpeech(req: DjSpeechRequest): Promise<DjSpeechRe
       persona,
       engine: ttsRes.engine
     }
-  } catch {
+  } catch (err) {
+    console.error(`[AI DJ TTS] generateDjSpeech error: ${err instanceof Error ? err.message : String(err)}`)
     return null
   }
 }

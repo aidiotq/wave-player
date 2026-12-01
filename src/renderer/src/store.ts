@@ -38,7 +38,8 @@ import type {
   WaveOptions,
   WaveSource,
   YandexPlaylistItem,
-  YandexStatus
+  YandexStatus,
+  DaylistState
 } from '../../shared/types'
 import {
   DEFAULT_AUDIO_EFFECTS,
@@ -59,6 +60,8 @@ import {
 } from './audio'
 import { jamManager, jamTrackKey, trackToJamMeta, type JamState, type JamSyncPayload } from './jam'
 import { prefetchManager, type PrefetchInfo } from './prefetch'
+import { buildDaylistState, getCurrentTimeOfDay, shouldUpdateDaylist, timeUntilNextUpdate, formatTimeUntilUpdate, type DaylistConfig, DAYLIST_UPDATE_INTERVAL_MS } from './daylist'
+
 import {
   computeTasteCompatibility,
   socialManager,
@@ -80,8 +83,8 @@ export const WAVE_VIBES = [
   'Свежие открытия'
 ] as const
 
-export type View = 'home' | 'search' | 'library' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings'
-export type LibraryTab = 'all' | 'liked' | 'playlists' | 'yandex' | 'soundcloud' | 'cached' | 'local'
+export type View = 'home' | 'search' | 'library' | 'liked' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings' | 'playlist' | 'daylist'
+export type LibraryTab = 'all' | 'playlists' | 'yandex' | 'soundcloud' | 'local'
 export type Repeat = 'off' | 'all' | 'one'
 export type SleepTimerMode = 'off' | 'minutes' | 'trackEnd'
 
@@ -155,12 +158,21 @@ interface State {
   activeArtist: ArtistPageData | null
   activeArtistHint: { artistId?: number; artistName: string; picture?: string; fans?: number } | null
   activeArtistLoading: boolean
+  activeArtistLoadingMore: boolean
   playingArtistId: number | null
   blendFriend: BlendFriendProfile | null
   activeReactions: (JamReactionEvent & { xPct: number })[]
   waveBlacklist: WaveBlacklistEntry[]
   dislikePrompt: { track: Track; trackEntryId: number } | null
   manualWaveIds: Set<string>
+  /** Track IDs added by AI DJ (not manually by the user) — used to distinguish DJ-added from user-added */
+  djWaveIds: Set<string>
+  /** Active AI DJ session for infinite wave continuation */
+  activeDjSession: {
+    prompt: string
+    rules: string
+    playedKeys: Set<string>
+  } | null
   djChatOpen: boolean
   djChatFocusSeq: number
   djChatMessages: DjChatMessage[]
@@ -176,6 +188,7 @@ interface State {
   lyricsOpen: boolean
   compact: boolean
   miniOpen: boolean
+  windowHidden: boolean
   ambient: [string, string]
   liked: Set<string>
   cached: Set<string>
@@ -188,6 +201,7 @@ interface State {
   downloadProgress: OfflineDownloadProgress | null
   transferProgress: TransferProgress | null
   localPlaylists: LocalPlaylist[]
+  daylistState: DaylistState | null
   openedLocalPlaylistId: number | null
   openedLocalPlaylistTracks: Track[]
   editingPlaylist: LocalPlaylist | null
@@ -214,6 +228,8 @@ interface State {
   bookmarks: TrackBookmark[]
   abLoop: AbLoopState | null
   eq: number[]
+  eqEnabled: boolean
+  setEqEnabled(enabled: boolean): void
   toast: string
   setView(v: View): void
   goBack(): void
@@ -247,6 +263,7 @@ interface State {
   deleteOfflineTrack(trackKeyOrId: string): Promise<void>
   clearOfflineCache(): Promise<void>
   setAmbient(colors: [string, string]): void
+  setWindowHidden(hidden: boolean): void
   openMiniPlayer(): Promise<void>
   transferPlaylistTo(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<void>
   loginSpotify(): Promise<void>
@@ -310,7 +327,13 @@ interface State {
   playDjAlbum(album: DjGeneratedAlbum, startIndex?: number, shuffleStart?: boolean): void
   saveDjAlbumToLibrary(album: DjGeneratedAlbum): Promise<LocalPlaylist | null>
   createLocalPlaylist(title: string, tracks: Track[], description?: string): Promise<LocalPlaylist | null>
-  sendDjChatMessage(text: string, intent?: 'wave' | 'album'): Promise<void>
+  sendDjChatMessage(
+    text: string,
+    intent?: 'wave' | 'album',
+    opts?: { rules?: string; similar?: boolean; forceReplace?: boolean }
+  ): Promise<void>
+  /** Handles quick-chip buttons: injects strict genre/tempo rules, clears stale DJ tail, sets activeDjSession. */
+  sendDjChatQuickChip(chip: string, intent?: 'wave' | 'album'): Promise<void>
   clearDjChat(): void
   playDjTrackNow(track: Track): void
   saveDjApiKey(apiKey: string): Promise<void>
@@ -325,16 +348,21 @@ interface State {
   removeTrackFromActiveRadio(track: Track): Promise<void>
   saveActiveRadioAsPlaylist(): Promise<LocalPlaylist | null>
   openArtistPage(ref: { artistId?: number; artistName?: string; picture?: string; fans?: number }): Promise<void>
+  loadMoreArtistTracks(): Promise<void>
+  cancelArtistLoad(): void
   playArtistTracks(artistId: number, tracks: Track[], startIndex?: number, shuffleStart?: boolean): void
   toggleFollowArtist(artist: ArtistSummary): Promise<void>
   unfollowArtistById(artistId: string | number, name?: string): Promise<void>
   playFollowedArtist(artist: FollowedArtist): Promise<void>
   openArtistRadio(artist: ArtistSummary): Promise<void>
-  setSleepTimer(preset: 'off' | 15 | 30 | 60 | 'trackEnd'): void
+  setSleepTimer(preset: 'off' | 15 | 30 | 45 | 60 | 'trackEnd'): void
   setOutputDevice(sinkId: string, label?: string): Promise<void>
   selectCustomBg(): Promise<void>
   clearCustomBg(): Promise<void>
   startMoodMix(mood: MoodKind, label: string): Promise<void>
+  initDaylist(): Promise<void>
+  generateDaylist(): Promise<void>
+  saveDaylistAsPlaylist(): Promise<LocalPlaylist | null>
   toggle(): void
   next(auto?: boolean, useCrossfade?: boolean): Promise<void>
   prev(): void
@@ -354,10 +382,15 @@ interface State {
   openDeletePlaylistModal(pl: LocalPlaylist): void
   closeDeletePlaylistModal(): void
   updateLocalPlaylist(id: number, payload: UpdatePlaylistPayload): Promise<LocalPlaylist | null>
+  saveRecommendedPlaylist(id: number): Promise<void>
+  addTrackToPlaylist(id: number, track: Track): Promise<boolean>
   removeTrackFromPlaylist(playlistId: number, trackId: string): Promise<void>
   deletePlaylist(id: number): Promise<void>
   download(t: Track): Promise<void>
   setEq(g: number[]): void
+  initDaylist(): Promise<void>
+  generateDaylist(): Promise<void>
+  saveDaylistAsPlaylist(): Promise<LocalPlaylist | null>
   notify(msg: string): void
 }
 
@@ -378,9 +411,24 @@ const WAVE_HISTORY_LIMIT = 8
 let recorded = false
 let crossfading = false
 let waveLoading = false
+let djWaveLoading = false
+let djSessionSeq = 0
+let djRefillCount = 0
+
+/** Strict LLM rules for AI DJ quick chips (keys must match the chip labels in DjChatDrawer). */
+const DJ_QUICK_CHIP_RULES: Record<string, string> = {
+  'Сделай бодрее':
+    'Только энергичные, драйвовые треки с высоким темпом от 120 BPM и выше и плотным ритмом. Никаких баллад, эмбиента и медленных композиций.',
+  'Ночной чилл':
+    'Только спокойный ночной вайб: медленный или средний темп до 100 BPM, мягкое атмосферное звучание (chillout, downtempo, lo-fi, ambient, спокойный R&B). Никаких агрессивных, громких и танцевальных треков.',
+  'Без вокала, для работы':
+    'СТРОГО инструментальные треки БЕЗ вокала и без речитатива: lo-fi, ambient, инструментальная электроника, неоклассика, пост-рок без слов. Любой трек с пением или рэпом запрещён. Ровная, не отвлекающая динамика для концентрации.'
+}
 let waveGenSeq = 0
 let radioGenSeq = 0
 let artistLoadSeq = 0
+let artistPageAbort: AbortController | null = null
+let artistMoreAbort: AbortController | null = null
 let djTracksCounter = 0
 let djSpeechSeq = 0
 let pendingAfterDjSpeech: (() => void) | null = null
@@ -421,16 +469,13 @@ function readAudioBufferedEnd(el: HTMLAudioElement): number {
 export const useStore = create<State>((set, get) => {
   prefetchManager.onChange((prefetchInfo) => set({ prefetchInfo }))
 
-  const syncMiniPlayer = (force = false): void => {
-    const now = Date.now()
-    if (!force && now - lastMiniPushAt < 250) return
-    lastMiniPushAt = now
+  const buildMiniState = (): MiniPlayerState => {
     const s = get()
     const t = s.current
     const el = getActiveAudio()
     const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.duration || t?.duration || 0
     const prog = isFinite(el.currentTime) ? el.currentTime : s.progress
-    const payload: MiniPlayerState = {
+    return {
       track: t
         ? {
             id: t.id,
@@ -461,9 +506,40 @@ export const useStore = create<State>((set, get) => {
         intensity: s.settings.snowIntensity,
         speed: s.settings.snowSpeed,
         scale: s.settings.snowScale
-      }
+      },
+      shuffle: s.shuffle,
+      repeat: s.repeat,
+      volume: s.volume,
+      muted: s.volume === 0,
+      alwaysOnTop: true,
+      gameMode: s.settings.gameModeEnabled
     }
-    window.api.miniSendState(payload)
+  }
+
+  const syncMiniPlayer = (force = false): void => {
+    const s = get()
+    if (!s.miniOpen) return
+    const now = Date.now()
+    if (!force && now - lastMiniPushAt < 250) return
+    lastMiniPushAt = now
+    window.api.miniSendState(buildMiniState())
+  }
+
+  const syncMiniProgress = (force = false): void => {
+    const s = get()
+    if (!s.miniOpen) return
+    const now = Date.now()
+    if (!force && now - lastMiniPushAt < 250) return
+    lastMiniPushAt = now
+    const el = getActiveAudio()
+    const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.duration || s.current?.duration || 0
+    const prog = isFinite(el.currentTime) ? el.currentTime : s.progress
+    window.api.miniSendProgress({
+      progress: prog,
+      duration: dur,
+      playing: s.playing,
+      loading: s.loading
+    })
   }
 
   const syncDiscord = (forcePlaying?: boolean, forceProgress?: number): void => {
@@ -636,7 +712,8 @@ export const useStore = create<State>((set, get) => {
   const ensureWave = async (): Promise<void> => {
     const s = get()
     const remaining = s.queue.length - 1 - s.index
-    if (!s.waveMode || waveLoading || remaining >= WAVE_REFILL_THRESHOLD) return
+    // While an AI DJ session leads the queue, only the DJ refills it (see ensureDjWave)
+    if (!s.waveMode || s.activeDjSession || waveLoading || remaining >= WAVE_REFILL_THRESHOLD) return
     waveLoading = true
     const seq = waveGenSeq
     try {
@@ -736,6 +813,107 @@ export const useStore = create<State>((set, get) => {
     )
   }
 
+  /**
+   * Background AI DJ wave auto-refill: when an activeDjSession is set and ≤4 unplayed
+   * DJ tracks remain in queue, silently requests 5–6 more from AI DJ in the same direction.
+   * Throttled: only one request at a time, with 3-second retry on failure.
+   */
+  let djWaveRetryTimer: ReturnType<typeof setTimeout> | undefined
+  const ensureDjWave = async (): Promise<void> => {
+    const s = get()
+    if (!s.activeDjSession) return
+    const unplayedDjCount = s.queue.slice(s.index + 1).filter((t) => s.djWaveIds.has(t.id)).length
+    const currentIsDj = Boolean(s.current && s.djWaveIds.has(s.current.id))
+    // The user switched to another playlist / wave: the DJ no longer leads the queue
+    if (!s.waveMode || (!currentIsDj && unplayedDjCount === 0)) {
+      set({ activeDjSession: null })
+      return
+    }
+    const djReady = s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey
+    if (!djReady || djWaveLoading || s.djChatBusy || unplayedDjCount > 3) return
+
+    djWaveLoading = true
+    const session = s.activeDjSession
+    const seq = djSessionSeq
+    // Voice intro only on every 3rd background refill, the rest are silent
+    const speakThisTime = djRefillCount++ % 3 === 2
+
+    try {
+      const curState = get()
+      // Repeats are blocked in the main process (DJ played history + current queue)
+      const autoMessage = `Продолжай эфир в том же направлении: ${session.prompt.slice(0, 220)}. Добавь 8-10 новых треков строго в этом же стиле, без повторов.`
+
+      const res = await window.api.djChat({
+        message: autoMessage,
+        history: [],
+        persona: curState.settings.aiDjPersona,
+        intent: 'wave',
+        sessionRules: session.rules || undefined,
+        silent: !speakThisTime,
+        maxTracks: 8,
+        currentTrack: curState.current
+          ? { id: curState.current.id, artist: curState.current.artist, title: curState.current.title, genre: curState.current.genre, bpm: curState.current.bpm }
+          : null,
+        queueTracks: curState.queue.map((q) => ({ id: q.id, artist: q.artist, title: q.title }))
+      })
+
+      // The user changed the direction or left the DJ wave while the request was in flight
+      if (seq !== djSessionSeq || !get().activeDjSession) return
+
+      if (res.ok && res.remainingRequests != null) {
+        set({ djRemainingRequests: res.remainingRequests })
+      }
+      if (!res.ok || res.mode === 'chat_only' || !res.tracks.length) {
+        const stNow = get()
+        const queueEnded = stNow.queue.length - 1 - stNow.index <= 0
+        if (queueEnded || (!res.ok && res.limitExceeded)) {
+          // DJ cannot continue: hand the queue back to the regular wave so music never stops
+          console.warn('[AI DJ refill]', queueEnded ? 'Queue ended' : 'Limit exceeded', { ok: res.ok, limitExceeded: !res.ok && res.limitExceeded })
+          set({ activeDjSession: null, ...((!res.ok && res.limitExceeded) ? { djRemainingRequests: 0 } : {}) })
+          get().notify('AI DJ не смог продолжить волну — дальше играет обычная «Моя волна»')
+          void ensureWave()
+        } else if (!res.ok) {
+          // 1 silent retry in 3 seconds instead of immediate failure
+          console.warn('[AI DJ refill]', 'Request failed, will retry in 3s', { error: res.error })
+          clearTimeout(djWaveRetryTimer)
+          djWaveRetryTimer = setTimeout(() => {
+            if (seq === djSessionSeq) void ensureDjWave()
+          }, 3000)
+        }
+        return
+      }
+
+      const newPlayedKeys = new Set(session.playedKeys)
+      for (const tr of res.tracks) newPlayedKeys.add(`${tr.artist} — ${tr.title}`)
+      set((st) => ({ activeDjSession: st.activeDjSession ? { ...st.activeDjSession, playedKeys: newPlayedKeys } : null }))
+
+      const st2 = get()
+      const nextDjIds = new Set(st2.djWaveIds)
+      for (const tr of res.tracks) nextDjIds.add(tr.id)
+      const merged = [...st2.queue, ...res.tracks]
+      set({ queue: merged, djWaveIds: nextDjIds })
+      syncPrefetch(merged, st2.index)
+
+      // Only speak if nothing is currently playing — avoid flooding the air
+      const afterSettings = get().settings
+      if (isDjVoiceActive(afterSettings) && res.reply && (res.audio || res.audioDataUrl) && !get().djSpeaking) {
+        speakWithDucking({ text: res.reply, audio: res.audio, audioDataUrl: res.audioDataUrl, voice: afterSettings.aiDjVoice, persona: afterSettings.aiDjPersona, engine: res.engine })
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.warn('[AI DJ refill]', 'Exception', { error: errMsg, seq, currentSeq: djSessionSeq })
+      // Silently retry once in 3s on network/parsing errors
+      if (seq === djSessionSeq) {
+        clearTimeout(djWaveRetryTimer)
+        djWaveRetryTimer = setTimeout(() => {
+          if (seq === djSessionSeq) void ensureDjWave()
+        }, 3000)
+      }
+    } finally {
+      djWaveLoading = false
+    }
+  }
+
   const triggerDjSpeech = async (req: DjSpeechRequest, afterSpeech?: (() => void) | null): Promise<void> => {
     const st = get().settings
     if (!isDjBackendReady(st) || !st.aiDjEnabled || !isDjVoiceActive(st)) {
@@ -805,6 +983,8 @@ export const useStore = create<State>((set, get) => {
       })
       if (!prevTrack || prevTrack.id === t.id) syncPrefetch(queue, i)
     }
+    // Order matters: ensureDjWave synchronously drops a stale DJ session before ensureWave checks it
+    void ensureDjWave()
     void ensureWave()
     void window.api.djRecordPlayed({ artist: t.artist, title: t.title }).catch(() => undefined)
     syncDiscord(true, 0)
@@ -876,17 +1056,20 @@ export const useStore = create<State>((set, get) => {
     el.addEventListener('canplaythrough', syncBufferedFromDeck)
     el.addEventListener('timeupdate', () => {
       if (!isActiveAudio(el)) return
-      const cur = el.currentTime
-      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : get().duration
-      const nextBuf = readAudioBufferedEnd(el)
-      const prevBuf = get().buffered
-      if (Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)) {
-        set({ progress: cur, buffered: nextBuf })
-      } else {
-        set({ progress: cur })
-      }
-      syncMiniPlayer(false)
       const s = get()
+      const cur = el.currentTime
+      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.duration
+      // Avoid unnecessary React re-renders in the main window while hidden/minimized
+      if (!s.windowHidden) {
+        const nextBuf = readAudioBufferedEnd(el)
+        const prevBuf = s.buffered
+        if (Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)) {
+          set({ progress: cur, buffered: nextBuf })
+        } else {
+          set({ progress: cur })
+        }
+      }
+      if (s.miniOpen) syncMiniProgress(false)
       // A-B Loop between two saved bookmarks
       if (s.abLoop?.active && s.abLoop.endSec > s.abLoop.startSec + 0.25 && cur >= s.abLoop.endSec) {
         el.currentTime = s.abLoop.startSec
@@ -992,6 +1175,7 @@ export const useStore = create<State>((set, get) => {
         el.pause()
         setSleepFadeMultiplier(1)
         set({ playing: false, sleepTimer: { mode: 'off' } })
+        syncMiniPlayer(true)
         get().notify('Таймер сна: воспроизведение остановлено')
         return
       }
@@ -1081,11 +1265,14 @@ export const useStore = create<State>((set, get) => {
     handleRemoteJamSync(msg, () => get().social.cloudJam.role === 'guest')
   )
 
-  const volume = load('volume', 0.8)
+  const savedVolume = load('volume', 0.8)
+  const volume = Number.isFinite(savedVolume) ? Math.max(0, Math.min(1, savedVolume)) : 0.8
+  let lastAudibleVolume = volume || load('lastAudibleVolume', 0.8) || 0.8
   setMasterVolume(volume)
   const rawEq = load<number[]>('eq', [])
   const eq = rawEq.length === 10 ? rawEq : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-  setEqGains(eq)
+  const eqEnabled = load('eqEnabled', true)
+  setEqGains(eqEnabled ? eq : eq.map(() => 0))
   const crossfade = load('crossfade', 4)
   const rawSavedSink = load<string>('sinkId', 'default')
   const sinkId = rawSavedSink && rawSavedSink.trim() ? rawSavedSink.trim() : 'default'
@@ -1102,7 +1289,7 @@ export const useStore = create<State>((set, get) => {
     navHistory: ['home'],
     navIndex: 0,
     globalSearchQuery: '',
-    libraryTab: 'liked',
+    libraryTab: 'all',
     sidebarCollapsed: load<boolean>('sidebarCollapsed', false),
     queue: [],
     index: -1,
@@ -1134,12 +1321,15 @@ export const useStore = create<State>((set, get) => {
     activeArtist: null,
     activeArtistHint: null,
     activeArtistLoading: false,
+    activeArtistLoadingMore: false,
     playingArtistId: null,
     blendFriend: null,
     activeReactions: [],
     waveBlacklist: [],
     dislikePrompt: null,
     manualWaveIds: new Set(),
+    djWaveIds: new Set(),
+    activeDjSession: null,
     djChatOpen: false,
     djChatFocusSeq: 0,
     djChatMessages: [],
@@ -1155,6 +1345,7 @@ export const useStore = create<State>((set, get) => {
     lyricsOpen: false,
     compact: false,
     miniOpen: false,
+    windowHidden: false,
     ambient: ['rgba(29, 185, 84, 0.45)', 'rgba(0, 245, 212, 0.32)'],
     liked: new Set(),
     cached: new Set(),
@@ -1194,11 +1385,14 @@ export const useStore = create<State>((set, get) => {
       snowSpeed: 1.0,
       snowScale: 1.0,
       discoveryMode: 'balanced',
-      waveTimeAdapt: true
+      waveTimeAdapt: true,
+      gameModeEnabled: false,
+      suspendGraphicsInBackground: true
     },
     downloadProgress: null,
     transferProgress: null,
     localPlaylists: [],
+    daylistState: null,
     openedLocalPlaylistId: null,
     openedLocalPlaylistTracks: [],
     editingPlaylist: null,
@@ -1225,9 +1419,14 @@ export const useStore = create<State>((set, get) => {
     bookmarks: [],
     abLoop: null,
     eq,
+    eqEnabled,
     toast: '',
 
-    setView: (view) =>
+    setView: (view) => {
+      const prevView = get().view
+      if (prevView === 'artist' && view !== 'artist') {
+        get().cancelArtistLoad()
+      }
       set((s) => {
         if (s.view === view) return { lyricsOpen: false }
         const trimmed = s.navHistory.slice(0, s.navIndex + 1)
@@ -1238,29 +1437,38 @@ export const useStore = create<State>((set, get) => {
           navHistory: nextHistory,
           navIndex: nextHistory.length - 1
         }
-      }),
+      })
+    },
 
-    goBack: () =>
-      set((s) => {
-        if (s.navIndex <= 0) return s
-        const nextIdx = s.navIndex - 1
-        return {
-          view: s.navHistory[nextIdx],
-          navIndex: nextIdx,
-          lyricsOpen: false
-        }
-      }),
+    goBack: () => {
+      const prev = get()
+      if (prev.navIndex <= 0) return
+      const nextIdx = prev.navIndex - 1
+      const nextView = prev.navHistory[nextIdx]
+      if (prev.view === 'artist' && nextView !== 'artist') {
+        get().cancelArtistLoad()
+      }
+      set({
+        view: nextView,
+        navIndex: nextIdx,
+        lyricsOpen: false
+      })
+    },
 
-    goForward: () =>
-      set((s) => {
-        if (s.navIndex >= s.navHistory.length - 1) return s
-        const nextIdx = s.navIndex + 1
-        return {
-          view: s.navHistory[nextIdx],
-          navIndex: nextIdx,
-          lyricsOpen: false
-        }
-      }),
+    goForward: () => {
+      const prev = get()
+      if (prev.navIndex >= prev.navHistory.length - 1) return
+      const nextIdx = prev.navIndex + 1
+      const nextView = prev.navHistory[nextIdx]
+      if (prev.view === 'artist' && nextView !== 'artist') {
+        get().cancelArtistLoad()
+      }
+      set({
+        view: nextView,
+        navIndex: nextIdx,
+        lyricsOpen: false
+      })
+    },
 
     setGlobalSearchQuery: (globalSearchQuery) => set({ globalSearchQuery }),
 
@@ -1352,6 +1560,7 @@ export const useStore = create<State>((set, get) => {
       setAudioEffects(next)
       save('audioEffects', next)
       set({ audioEffects: next })
+      syncMiniPlayer(true)
     },
 
     resetAudioEffects: () => {
@@ -1359,6 +1568,7 @@ export const useStore = create<State>((set, get) => {
       setAudioEffects(next)
       save('audioEffects', next)
       set({ audioEffects: next })
+      syncMiniPlayer(true)
       get().notify('Аудио-эффекты сброшены (Обычный режим)')
     },
 
@@ -1436,7 +1646,7 @@ export const useStore = create<State>((set, get) => {
         patch.snowEnabled !== undefined ||
         patch.snowIntensity !== undefined ||
         patch.snowSpeed !== undefined ||
-        patch.snowScale !== undefined
+        patch.snowScale !== undefined || patch.gameModeEnabled !== undefined
       if (bgChanged) syncMiniPlayer(true)
 
       const next = await window.api.updateSettings(patch)
@@ -1603,10 +1813,28 @@ export const useStore = create<State>((set, get) => {
       syncMiniPlayer(true)
     },
 
+    setWindowHidden: (windowHidden) => {
+      const prev = get().windowHidden
+      if (prev === windowHidden) return
+      if (!windowHidden) {
+        const el = getActiveAudio()
+        const cur = Number.isFinite(el.currentTime) ? el.currentTime : get().progress
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : get().duration
+        set({
+          windowHidden: false,
+          progress: cur,
+          duration: dur,
+          buffered: readAudioBufferedEnd(el)
+        })
+      } else {
+        set({ windowHidden: true })
+      }
+    },
+
     openMiniPlayer: async () => {
-      syncMiniPlayer(true)
-      await window.api.openMiniPlayer()
+      const snapshot = buildMiniState()
       set({ miniOpen: true, compact: false, lyricsOpen: false })
+      await window.api.openMiniPlayer(snapshot)
     },
 
     transferPlaylistTo: async (target, title, tracks) => {
@@ -1907,6 +2135,36 @@ export const useStore = create<State>((set, get) => {
           followedArtists: followedArtistsResult.ok ? followedArtistsResult.list : st.followedArtists,
           followedArtistsLoaded: true
         }))
+
+        // Restore daylistState from persisted Daylist playlist on startup
+        const persistedDaylist = localPlaylists.find((pl) => pl.isDaylist)
+        if (persistedDaylist?.daylistMeta) {
+          try {
+            const daylistTracks = await window.api.localPlaylistTracks(persistedDaylist.id)
+            const restored: DaylistState = {
+              cycleId: `daylist_${persistedDaylist.id}`,
+              timeOfDay: persistedDaylist.daylistMeta.timeOfDay,
+              generatedAt: persistedDaylist.daylistMeta.lastUpdated,
+              nextUpdateAt: persistedDaylist.daylistMeta.nextUpdateAt,
+              title: persistedDaylist.title,
+              subtitle: persistedDaylist.description || '',
+              cover: persistedDaylist.cover,
+              tracks: daylistTracks,
+              savedCycleId: null
+            }
+            set({ daylistState: restored })
+            // If Daylist is stale (> 8 hours), regenerate it in the background
+            if (shouldUpdateDaylist(restored.generatedAt)) {
+              void get().generateDaylist()
+            }
+          } catch {
+            // If tracks can't be loaded, regenerate
+            void get().generateDaylist()
+          }
+        } else {
+          // No Daylist exists yet — generate one after a short delay to allow UI to settle
+          setTimeout(() => void get().generateDaylist(), 1000)
+        }
         setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
         const legacySink = get().sinkId
         const desiredOutput =
@@ -1943,7 +2201,6 @@ export const useStore = create<State>((set, get) => {
         }
         void get().refreshPlaylists()
         void socialManager.init()
-        syncMiniPlayer(true)
         if (ipcListenersBound) return
         ipcListenersBound = true
         window.api.onMiniOpen((miniOpen) => {
@@ -1957,6 +2214,10 @@ export const useStore = create<State>((set, get) => {
           else if (cmd.type === 'prev') s.prev()
           else if (cmd.type === 'seek') s.seek(cmd.sec)
           else if (cmd.type === 'toggleLike' && s.current) void s.toggleLike(s.current)
+          else if (cmd.type === 'toggleShuffle') s.toggleShuffle()
+          else if (cmd.type === 'cycleRepeat') s.cycleRepeat()
+          else if (cmd.type === 'setVolume') s.setVolume(cmd.volume)
+          else if (cmd.type === 'toggleMute') s.setVolume(s.volume > 0 ? 0 : lastAudibleVolume >= 0.05 ? lastAudibleVolume : 0.8)
         })
         window.api.onDiscordStatus((discordStatus) => set({ discordStatus }))
         window.api.onUpdateAvailable((ev) => {
@@ -2559,7 +2820,7 @@ export const useStore = create<State>((set, get) => {
       return window.api.djTestKey(req)
     },
 
-    sendDjChatMessage: async (text, intent) => {
+    sendDjChatMessage: async (text, intent, opts) => {
       const clean = text.trim().slice(0, 400)
       if (!clean || get().djChatBusy) return
       const s = get()
@@ -2579,7 +2840,12 @@ export const useStore = create<State>((set, get) => {
       const historyForAi = s.djChatMessages
         .filter((m) => !m.error)
         .slice(-8)
-        .map((m) => ({ role: m.role, text: m.text }))
+        .map((m) => ({
+          role: m.role,
+          text: m.text,
+          mode: m.mode,
+          trackCount: m.tracks?.length ?? 0
+        }))
 
       set((st) => ({
         djChatMessages: [...st.djChatMessages, userMsg],
@@ -2602,7 +2868,9 @@ export const useStore = create<State>((set, get) => {
                 bpm: curState.current.bpm
               }
             : null,
-          queueTracks: curState.queue.map((q) => ({ id: q.id, artist: q.artist, title: q.title }))
+          queueTracks: curState.queue.map((q) => ({ id: q.id, artist: q.artist, title: q.title })),
+          sessionRules: opts?.rules || undefined,
+          similarToCurrent: opts?.similar
         })
 
         if (!res.ok) {
@@ -2653,25 +2921,44 @@ export const useStore = create<State>((set, get) => {
           get().openDjAlbum(res.album)
         } else if (res.mode !== 'chat_only' && res.tracks.length > 0) {
           // Radio / Wave Stream Mode: insert returned unique tracks into "My Wave" and play under smooth ducking
-          const nextManual = new Set(latest.manualWaveIds)
-          for (const tr of res.tracks) nextManual.add(tr.id)
+          // Track DJ-added IDs separately from manually-added ones
+          const nextDjIds = new Set(latest.djWaveIds)
+          for (const tr of res.tracks) nextDjIds.add(tr.id)
+          // activeDjSession: start/update with current prompt direction
+          const prevSession = latest.activeDjSession
+          const sessionPlayedKeys = new Set(prevSession?.playedKeys ?? [])
+          for (const tr of res.tracks) sessionPlayedKeys.add(`${tr.artist} — ${tr.title}`)
+          // A new user request always redefines the direction (and invalidates in-flight background refills)
+          djSessionSeq++
+          const newSession = {
+            prompt: clean,
+            rules: opts?.rules ?? '',
+            playedKeys: sessionPlayedKeys
+          }
 
           if (!latest.queue.length || latest.index < 0) {
-            set({ waveMode: true, playingDjAlbumId: null, queue: res.tracks, index: 0, current: res.tracks[0], manualWaveIds: nextManual })
+            set({ waveMode: true, playingDjAlbumId: null, queue: res.tracks, index: 0, current: res.tracks[0], djWaveIds: nextDjIds, activeDjSession: newSession })
             syncPrefetch(res.tracks, 0)
             startTrackPlayback(res.tracks, 0, res.tracks[0], null, false)
-          } else if (res.mode === 'replace_next') {
+            // Immediately request the next batch so 5-6 tracks appear in queue right after the DJ start reply
+            void ensureDjWave()
+
+          } else if (res.mode === 'replace_next' || opts?.forceReplace) {
+            // Drops the whole unplayed tail (including the previous DJ batch) so the new mood starts right away
             const head = latest.queue.slice(0, latest.index + 1)
             const merged = [...head, ...res.tracks]
             const targetIdx = head.length
-            set({ waveMode: true, playingDjAlbumId: null, queue: merged, manualWaveIds: nextManual })
+            set({ waveMode: true, playingDjAlbumId: null, queue: merged, djWaveIds: nextDjIds, activeDjSession: newSession })
             syncPrefetch(merged, targetIdx)
             void report(false)
             startTrackPlayback(merged, targetIdx, merged[targetIdx], latest.current, false)
           } else {
             const merged = [...latest.queue, ...res.tracks]
-            set({ waveMode: true, playingDjAlbumId: null, queue: merged, manualWaveIds: nextManual })
+            set({ waveMode: true, playingDjAlbumId: null, queue: merged, djWaveIds: nextDjIds, activeDjSession: newSession })
             syncPrefetch(merged, latest.index)
+            // If after filtering we have < 5 unplayed tracks, trigger background refill immediately
+            const unplayedAfter = merged.length - 1 - latest.index
+            if (unplayedAfter < 5) void ensureDjWave()
           }
         }
 
@@ -2699,6 +2986,13 @@ export const useStore = create<State>((set, get) => {
             engine: res.engine
           })
         }
+
+        // If after all processing we have < 5 unplayed tracks, trigger background refill
+        if (res.mode !== 'chat_only' && res.tracks.length > 0) {
+          const curSt = get()
+          const unplayedCount = curSt.queue.length - 1 - curSt.index
+          if (unplayedCount < 5) void ensureDjWave()
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'Не удалось получить ответ от AI Диджея'
         const errMsg: DjChatMessage = {
@@ -2718,6 +3012,27 @@ export const useStore = create<State>((set, get) => {
       } finally {
         set({ djChatBusy: false })
       }
+    },
+
+    sendDjChatQuickChip: async (chip, intent) => {
+      if (intent === 'album') {
+        await get().sendDjChatMessage(chip, 'album')
+        return
+      }
+      const cur = get().current
+      let rules = DJ_QUICK_CHIP_RULES[chip] ?? ''
+      let similar = false
+      if (chip === 'Похожее на текущий трек') {
+        if (!cur) {
+          get().notify('Сейчас ничего не играет — включите трек, и диджей подберёт похожее')
+          return
+        }
+        similar = true
+        rules = `Опорный трек: «${cur.artist} — ${cur.title}»${cur.genre ? ` (жанр: ${cur.genre})` : ''}${
+          cur.bpm ? `, ${cur.bpm} BPM` : ''
+        }. Подбирай ТОЛЬКО стилистически близкие к нему треки: тот же жанр и поджанр, схожие темп, настроение и звучание, от других артистов. Сам опорный трек не включай.`
+      }
+      await get().sendDjChatMessage(chip, 'wave', { rules, similar, forceReplace: true })
     },
 
     playDjTrackNow: (track) => {
@@ -3001,13 +3316,43 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
+    cancelArtistLoad: () => {
+      if (artistPageAbort) {
+        artistPageAbort.abort()
+        artistPageAbort = null
+      }
+      if (artistMoreAbort) {
+        artistMoreAbort.abort()
+        artistMoreAbort = null
+      }
+      void window.api.cancelArtistRequest()
+      set({ activeArtistLoading: false, activeArtistLoadingMore: false })
+    },
+
     openArtistPage: async (ref) => {
       const cleanName = (ref.artistName || '').trim()
       if (!ref.artistId && !cleanName) return
+
+      // Cancel any stale artist page / pagination requests immediately
+      if (artistPageAbort) {
+        artistPageAbort.abort()
+        artistPageAbort = null
+      }
+      if (artistMoreAbort) {
+        artistMoreAbort.abort()
+        artistMoreAbort = null
+      }
+      void window.api.cancelArtistRequest()
+
       const seq = ++artistLoadSeq
+      const controller = new AbortController()
+      artistPageAbort = controller
+      const requestId = `artist-page:${seq}`
+
       const cur = get().activeArtist
       const sameArtist =
         Boolean(cur) &&
+        cur!.topTracks.length > 0 &&
         ((ref.artistId && cur!.artist.id === ref.artistId) ||
           (cleanName && cur!.artist.name.trim().toLowerCase() === cleanName.toLowerCase()))
 
@@ -3020,15 +3365,21 @@ export const useStore = create<State>((set, get) => {
           fans: ref.fans
         },
         activeArtist: sameArtist ? cur : null,
-        activeArtistLoading: !sameArtist
+        activeArtistLoading: !sameArtist,
+        activeArtistLoadingMore: false
       })
 
       try {
-        const data = await window.api.getArtistPage({ artistId: ref.artistId, artistName: cleanName })
-        if (seq !== artistLoadSeq) return
+        const data = await window.api.getArtistPage({
+          artistId: ref.artistId,
+          artistName: cleanName,
+          requestId,
+          pageSize: 40
+        })
+        if (controller.signal.aborted || seq !== artistLoadSeq) return
         if (!data) {
           set({ activeArtistLoading: false })
-          get().notify(`Исполнитель «${cleanName || ref.artistId}» не найден в Deezer`)
+          get().notify(`Исполнитель «${cleanName || ref.artistId}» не найден`)
           return
         }
         set({
@@ -3039,12 +3390,64 @@ export const useStore = create<State>((set, get) => {
             picture: data.artist.picture,
             fans: data.artist.fans
           },
-          activeArtistLoading: false
+          activeArtistLoading: false,
+          activeArtistLoadingMore: false
         })
       } catch {
-        if (seq !== artistLoadSeq) return
+        if (controller.signal.aborted || seq !== artistLoadSeq) return
         set({ activeArtistLoading: false })
         get().notify('Не удалось загрузить страницу исполнителя')
+      } finally {
+        if (artistPageAbort === controller) artistPageAbort = null
+      }
+    },
+
+    loadMoreArtistTracks: async () => {
+      const s = get()
+      const active = s.activeArtist
+      if (!active || !active.hasMore || s.activeArtistLoading || s.activeArtistLoadingMore) return
+
+      if (artistMoreAbort) {
+        artistMoreAbort.abort()
+        artistMoreAbort = null
+      }
+      const seq = artistLoadSeq
+      const controller = new AbortController()
+      artistMoreAbort = controller
+      const offset = active.nextOffset ?? active.topTracks.length
+      const requestId = `artist-more:${seq}:${offset}`
+
+      set({ activeArtistLoadingMore: true })
+      try {
+        const page = await window.api.getArtistTracksPage({
+          artistId: active.artist.id > 0 ? active.artist.id : undefined,
+          artistName: active.artist.name,
+          offset,
+          limit: 40,
+          requestId
+        })
+        if (controller.signal.aborted || seq !== artistLoadSeq) return
+        const latest = get().activeArtist
+        if (!latest || latest.artist.id !== active.artist.id || latest.artist.name !== active.artist.name) return
+
+        const seenIds = new Set(latest.topTracks.map((t) => t.id))
+        const appended = page.tracks.filter((t) => t?.id && !seenIds.has(t.id))
+        const merged = appended.length ? [...latest.topTracks, ...appended] : latest.topTracks
+        set({
+          activeArtist: {
+            ...latest,
+            topTracks: merged,
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset,
+            totalTracks: Math.max(merged.length, page.total || merged.length)
+          },
+          activeArtistLoadingMore: false
+        })
+      } catch {
+        if (controller.signal.aborted || seq !== artistLoadSeq) return
+        set({ activeArtistLoadingMore: false })
+      } finally {
+        if (artistMoreAbort === controller) artistMoreAbort = null
       }
     },
 
@@ -3157,20 +3560,24 @@ export const useStore = create<State>((set, get) => {
     },
 
     setSleepTimer: (preset) => {
+      if (!['off', 'trackEnd', 15, 30, 45, 60].includes(preset)) return
       clearInterval(sleepInterval)
       setSleepFadeMultiplier(1)
       if (preset === 'off') {
         set({ sleepTimer: { mode: 'off' } })
+        syncMiniPlayer(true)
         get().notify('Таймер сна отключён')
         return
       }
       if (preset === 'trackEnd') {
         set({ sleepTimer: { mode: 'trackEnd' } })
+        syncMiniPlayer(true)
         get().notify('Таймер сна: остановка в конце трека')
         return
       }
       const endsAt = Date.now() + preset * 60 * 1000
       set({ sleepTimer: { mode: 'minutes', endsAt, remainingSec: preset * 60 } })
+      syncMiniPlayer(true)
       get().notify(`Таймер сна установлен на ${preset} мин`)
 
       sleepInterval = setInterval(() => {
@@ -3181,6 +3588,7 @@ export const useStore = create<State>((set, get) => {
           getActiveAudio().pause()
           setSleepFadeMultiplier(1)
           set({ playing: false, sleepTimer: { mode: 'off' } })
+          syncMiniPlayer(true)
           get().notify('Таймер сна: воспроизведение остановлено')
           return
         }
@@ -3188,7 +3596,9 @@ export const useStore = create<State>((set, get) => {
         if (leftMs <= 10_000) {
           setSleepFadeMultiplier(Math.max(0, leftMs / 10_000))
         }
+        if (get().sleepTimer.remainingSec === leftSec) return
         set({ sleepTimer: { mode: 'minutes', endsAt, remainingSec: leftSec } })
+        if (get().miniOpen) syncMiniPlayer(true)
       }, 250)
     },
 
@@ -3323,9 +3733,16 @@ export const useStore = create<State>((set, get) => {
     },
 
     setVolume: (v) => {
-      setMasterVolume(v)
-      save('volume', v)
-      set({ volume: v })
+      if (!Number.isFinite(v)) return
+      const volume = Math.max(0, Math.min(1, Math.round(v * 100) / 100))
+      if (volume >= 0.05) {
+        lastAudibleVolume = volume
+        save('lastAudibleVolume', volume)
+      }
+      setMasterVolume(volume)
+      save('volume', volume)
+      set({ volume })
+      syncMiniPlayer(true)
     },
 
     setCrossfade: (sec) => {
@@ -3338,11 +3755,13 @@ export const useStore = create<State>((set, get) => {
       const r: Repeat = get().repeat === 'off' ? 'all' : get().repeat === 'all' ? 'one' : 'off'
       save('repeat', r)
       set({ repeat: r })
+      syncMiniPlayer(true)
     },
 
     toggleShuffle: () => {
       save('shuffle', !get().shuffle)
       set({ shuffle: !get().shuffle })
+      syncMiniPlayer(true)
     },
 
     toggleLyrics: () => set((s) => ({ lyricsOpen: !s.lyricsOpen })),
@@ -3370,8 +3789,9 @@ export const useStore = create<State>((set, get) => {
     },
 
     openLocalPlaylist: async (pl) => {
-      get().setView('library')
-      set({ libraryTab: 'playlists', openedLocalPlaylistId: pl.id })
+      const viewToOpen = pl.isDaylist ? 'daylist' : 'library'
+      get().setView(viewToOpen)
+      set({ libraryTab: 'playlists', openedLocalPlaylistId: pl.id, openedLocalPlaylistTracks: [] })
       try {
         const tracks = await window.api.localPlaylistTracks(pl.id)
         if (get().openedLocalPlaylistId === pl.id) {
@@ -3407,6 +3827,31 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
+    saveRecommendedPlaylist: async (id) => {
+      try {
+        const playlist = await window.api.saveRecommendedPlaylist(id)
+        set((s) => ({ localPlaylists: [playlist, ...s.localPlaylists.filter((pl) => pl.id !== playlist.id)] }))
+        get().notify(`«${playlist.title}» сохранён в медиатеке`)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось сохранить плейлист')
+      }
+    },
+
+    addTrackToPlaylist: async (id, track) => {
+      try {
+        const { added, tracks, playlist } = await window.api.addTrackToPlaylist(id, track)
+        set((s) => ({
+          localPlaylists: s.localPlaylists.map((pl) => pl.id === id ? playlist ?? pl : pl),
+          ...(s.openedLocalPlaylistId === id ? { openedLocalPlaylistTracks: tracks } : {})
+        }))
+        get().notify(added ? 'Трек добавлен в плейлист' : 'Трек уже есть в плейлисте')
+        return true
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось добавить трек')
+        return false
+      }
+    },
+
     removeTrackFromPlaylist: async (playlistId, trackId) => {
       try {
         const res = await window.api.removeTrackFromPlaylist(playlistId, trackId)
@@ -3422,6 +3867,13 @@ export const useStore = create<State>((set, get) => {
     },
 
     deletePlaylist: async (id) => {
+      // Guard: Daylist is a system playlist and must never be deleted
+      const target = get().localPlaylists.find((pl) => pl.id === id)
+      if (target?.isDaylist) {
+        get().notify('Daylist — системный плейлист, его нельзя удалить')
+        set({ deletingPlaylist: null })
+        return
+      }
       const wasOpened = get().openedLocalPlaylistId === id
       try {
         await window.api.deletePlaylist(id)
@@ -3465,10 +3917,104 @@ export const useStore = create<State>((set, get) => {
       get().notify(ok ? `Сохранено в «Скачанное»: ${t.title}` : 'Не удалось скачать трек')
     },
 
+    generateDaylist: async () => {
+      try {
+        const allTracks = await window.api.library()
+        const flags = await window.api.flags()
+        const likedTracks = allTracks.filter((t) => flags.liked.includes(t.id))
+        const recentHistory = await window.api.history(150)
+        
+        if (likedTracks.length === 0 && recentHistory.length === 0) {
+          get().notify('Нет достаточно данных для создания Daylist')
+          return
+        }
+        
+        const daylistState = buildDaylistState({
+          timeOfDay: getCurrentTimeOfDay(),
+          likedTracks: likedTracks.length > 0 ? likedTracks : recentHistory.slice(0, 50),
+          recentHistory: recentHistory.length > 0 ? recentHistory : likedTracks.slice(0, 100),
+          maxTracks: 60
+        })
+        
+        // Create or update the Daylist as a LocalPlaylist with isDaylist flag
+        const daylistPlaylist = await window.api.daylistUpsert(
+          daylistState.title,
+          daylistState.tracks,
+          daylistState.subtitle,
+          {
+            timeOfDay: daylistState.timeOfDay,
+            lastUpdated: daylistState.generatedAt,
+            nextUpdateAt: daylistState.nextUpdateAt
+          }
+        )
+        
+        // Update state atomically
+        set((s) => {
+          const otherPlaylists = s.localPlaylists.filter((pl) => !pl.isDaylist)
+          return {
+            daylistState,
+            localPlaylists: daylistPlaylist ? [...otherPlaylists, daylistPlaylist] : s.localPlaylists
+          }
+        })
+        
+        get().notify(`«${daylistState.title}» готов (${daylistState.tracks.length} тр.)`)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось создать Daylist')
+        console.error('Daylist generation error:', e)
+      }
+    },
+
+    initDaylist: async () => {
+      const current = get().daylistState
+      if (!current || shouldUpdateDaylist(current.generatedAt)) {
+        await get().generateDaylist()
+      }
+    },
+
+    saveDaylistAsPlaylist: async () => {
+      try {
+        const daylistState = get().daylistState
+        if (!daylistState) {
+          get().notify('Daylist не найден')
+          return null
+        }
+        
+        const created = await window.api.createLocalPlaylist(
+          daylistState.title,
+          daylistState.tracks,
+          daylistState.subtitle
+        )
+        
+        if (created) {
+          set((s) => ({
+            daylistState: s.daylistState ? { ...s.daylistState, savedCycleId: String(created.id) } : null,
+            localPlaylists: [...s.localPlaylists, created]
+          }))
+          get().notify(`Плейлист «${created.title}» сохранён в медиатеку`)
+          return created
+        }
+        return null
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось сохранить плейлист')
+        return null
+      }
+    },
+
     setEq: (g) => {
-      setEqGains(g)
-      save('eq', g)
-      set({ eq: g })
+      if (!Array.isArray(g) || g.length !== 10 || !g.every(Number.isFinite)) return
+      const eq = g.map((gain) => Math.max(-12, Math.min(12, gain)))
+      setEqGains(get().eqEnabled ? eq : eq.map(() => 0))
+      save('eq', eq)
+      set({ eq })
+      syncMiniPlayer(true)
+    },
+
+    setEqEnabled: (eqEnabled) => {
+      const { eq } = get()
+      setEqGains(eqEnabled ? eq : eq.map(() => 0))
+      save('eqEnabled', eqEnabled)
+      set({ eqEnabled })
+      syncMiniPlayer(true)
     },
 
     notify: (msg) => {

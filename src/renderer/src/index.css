@@ -280,6 +280,49 @@ input[type='range'].eq-slider::-webkit-slider-thumb {
   animation-play-state: paused !important;
 }
 
+/* ===== GPU / CPU FREEZE: window-hidden & app-suspended applied by App.tsx when minimized/hidden ===== */
+html.window-hidden *,
+html.window-hidden *::before,
+html.window-hidden *::after,
+html.app-suspended *,
+html.app-suspended *::before,
+html.app-suspended *::after,
+html.game-mode *,
+html.game-mode *::before,
+html.game-mode *::after {
+  animation-play-state: paused !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.window-hidden *,
+html.app-suspended * {
+  transition: none !important;
+}
+
+/* Strip heavy GPU shadows from glass panels when suspended */
+html.window-hidden .wave-glass-panel,
+html.window-hidden .wave-glass-modal,
+html.app-suspended .wave-glass-panel,
+html.app-suspended .wave-glass-modal {
+  box-shadow: none !important;
+}
+
+/* ===== GAME MODE: lightweight solid background instead of glass blur ===== */
+html.game-mode .wave-glass-panel {
+  background-color: rgba(14, 14, 18, 0.88) !important;
+}
+
+html.game-mode .wave-glass-modal {
+  background-color: rgba(10, 10, 14, 0.94) !important;
+}
+
+/* Disable ambient glow blur in game mode — still present but no filter cost */
+html.game-mode .ambient-glow,
+html.window-hidden .ambient-glow {
+  display: none !important;
+}
+
 /* Smooth 60 FPS scrolling for large track lists by skipping offscreen layout & paint */
 .track-row-opt {
   content-visibility: auto;

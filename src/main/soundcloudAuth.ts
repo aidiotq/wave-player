@@ -12,6 +12,7 @@ import type {
   Track
 } from '../shared/types'
 import { addPreferenceWeight, db, hydrateTracks, splitArtistNames, upsertTracks } from './db'
+import { getAppIconPath } from './icon'
 import { isSafeHttpUrl, resolveSafeChildPath, sanitizeFileBase } from './security'
 
 const SC_API = 'https://api-v2.soundcloud.com'
@@ -271,7 +272,24 @@ export function initSoundCloudAuth(): void {
       .then(({ uid, profile }) => {
         if (auth) saveAuth({ ...auth, uid, profile })
       })
-      .catch(() => undefined)
+      .catch(async (err) => {
+        // If we got 401/403, try refreshing client_id first
+        const msg = String(err?.message || '')
+        if (/HTTP (401|403)/.test(msg) && auth) {
+          try {
+            cachedClientId = ''
+            const freshClientId = await discoverClientId()
+            if (auth && freshClientId !== auth.clientId) {
+              saveAuth({ ...auth, clientId: freshClientId })
+              // Re-validate with fresh client_id
+              const { uid, profile } = await fetchMe(auth.oauthToken, freshClientId)
+              if (auth) saveAuth({ ...auth, clientId: freshClientId, uid, profile })
+            }
+          } catch {
+            // client_id refresh failed — keep stored credentials for manual re-login
+          }
+        }
+      })
   }
 }
 
@@ -425,6 +443,7 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
       modal: false,
       autoHideMenuBar: true,
       backgroundColor: '#121212',
+      icon: getAppIconPath(),
       title: 'Вход в SoundCloud — Wave',
       webPreferences: {
         partition: SC_PARTITION,
@@ -496,7 +515,13 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
       settled = true
       cleanup()
       loginWin = null
-      if (!win.isDestroyed()) win.close()
+      if (!win.isDestroyed()) {
+        win.removeAllListeners()
+        // Destroy instead of close to immediately free resources
+        win.destroy()
+      }
+      // Clear session storage to free memory
+      void ses.clearStorageData({ storages: ['cookies', 'localstorage', 'cachestorage'] }).catch(() => undefined)
       fn()
     }
 

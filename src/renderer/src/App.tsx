@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Ban, Radio, RotateCcw, SkipForward, X } from 'lucide-react'
 import { extractAmbientColors } from './ambient'
 import { CustomBackground, JamPanel, LyricsView, PlayerBar, PlayingBars, Sidebar, TitleBar } from './components'
@@ -9,7 +9,7 @@ import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
 import { DeletePlaylistModal, EditPlaylistModal } from './PlaylistModals'
 import { RadioView } from './RadioView'
 import { FriendsDrawer, JamRequestsToast, ServiceUnlockModal, WaveAuthModal } from './socialUi'
-import { DownloadsView, HomeView, ImportView, LibraryView, SearchView, SettingsView, WaveView } from './views'
+import { DownloadsView, HomeView, ImportView, LibraryView, LikedTracksView, SearchView, SettingsView, WaveView, DaylistView } from './views'
 import { getCustomBgUrl, useStore } from './store'
 
 export default function App() {
@@ -26,7 +26,8 @@ export default function App() {
   const undoDislikeTrack = useStore((s) => s.undoDislikeTrack)
   const dismissDislikePrompt = useStore((s) => s.dismissDislikePrompt)
   const toast = useStore((s) => s.toast)
-  const [windowHidden, setWindowHidden] = useState(false)
+  const windowHidden = useStore((s) => s.windowHidden)
+  const setWindowHidden = useStore((s) => s.setWindowHidden)
   const [ambient, setAmbient] = useState<[string, string]>([
     'rgba(29, 185, 84, 0.45)',
     'rgba(0, 245, 212, 0.32)'
@@ -34,6 +35,10 @@ export default function App() {
   const newYearActive = Boolean(settings.newYearThemeEnabled)
   const customBgActive = Boolean(!newYearActive && settings.customBgEnabled && getCustomBgUrl(settings))
   const glassBgActive = newYearActive || customBgActive
+
+  // Suspended = window fully hidden (tray/minimized) AND freeze-in-background is enabled
+  const suspendedRef = useRef(false)
+  const isSuspended = windowHidden && settings.suspendGraphicsInBackground
 
   useEffect(() => {
     const root = document.documentElement
@@ -43,9 +48,44 @@ export default function App() {
     root.classList.toggle('has-custom-bg', glassBgActive)
   }, [glassBgActive, settings.customBgBlur, settings.customBgDim, settings.customBgGlassOpacity])
 
+  // Apply/remove GPU freeze classes when window is hidden/minimized
   useEffect(() => {
-    return window.api.onWindowHidden(setWindowHidden)
-  }, [])
+    document.documentElement.classList.toggle('window-hidden', windowHidden)
+    document.documentElement.classList.toggle('app-suspended', isSuspended)
+    suspendedRef.current = isSuspended
+  }, [windowHidden, isSuspended])
+
+  // Apply/remove game-mode class
+  useEffect(() => {
+    document.documentElement.classList.toggle('game-mode', Boolean(settings.gameModeEnabled))
+  }, [settings.gameModeEnabled])
+
+  // Track visibility from both IPC (main process minimize/hide/show) and document.hidden
+  useEffect(() => {
+    let winHidden = false
+    let docHidden = document.hidden
+    const sync = (): void => setWindowHidden(winHidden || docHidden)
+    const onVis = (): void => {
+      docHidden = document.hidden
+      sync()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    const unsubWin = window.api.onWindowHidden((isHidden) => {
+      winHidden = isHidden
+      sync()
+    })
+    void window.api
+      .winIsHidden()
+      .then((isHidden) => {
+        winHidden = isHidden
+        sync()
+      })
+      .catch(() => undefined)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      unsubWin()
+    }
+  }, [setWindowHidden])
 
   useEffect(() => {
     void useStore.getState().init()
@@ -63,7 +103,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // Skip ambient extraction when window is hidden — wastes CPU with no visual benefit
   useEffect(() => {
+    if (windowHidden) return
     let alive = true
     void extractAmbientColors(current?.cover, current?.title ?? '').then((colors) => {
       if (alive) {
@@ -74,40 +116,46 @@ export default function App() {
     return () => {
       alive = false
     }
-  }, [current?.id, current?.cover, setAmbientStore])
+  }, [current?.id, current?.cover, setAmbientStore, windowHidden])
+
+  // Show ambient glows only when: not suspended, not in game mode, and window is visible
+  const showAmbient = !settings.gameModeEnabled && !windowHidden
 
   return (
     <div className="relative h-full flex flex-col bg-[#09090b] text-white overflow-hidden select-none">
       {/* New Year Tree preset or Custom GIF / WebP / Image background behind Glassmorphism UI */}
-      {newYearActive ? (
-        <NewYearTreeBackground paused={windowHidden && settings.customBgPauseOnHide} />
-      ) : (
-        <CustomBackground />
+      {!settings.gameModeEnabled &&
+        (newYearActive ? (
+          <NewYearTreeBackground paused={windowHidden || settings.gameModeEnabled} />
+        ) : (
+          <CustomBackground />
+        ))}
+
+      {/* Adaptive Ambient Glow backdrop — hidden in game mode and when hidden */}
+      {showAmbient && (
+        <div className="pointer-events-none fixed inset-0 overflow-hidden z-0 ambient-glow">
+          <div
+            className={`absolute -top-36 left-1/4 w-[560px] h-[380px] rounded-full blur-[130px] transition-all duration-1000 ${
+              newYearActive ? 'opacity-15' : customBgActive ? 'opacity-20' : 'opacity-45'
+            }`}
+            style={{ background: ambient[0] }}
+          />
+          <div
+            className={`absolute -top-24 right-1/5 w-[460px] h-[320px] rounded-full blur-[130px] transition-all duration-1000 ${
+              newYearActive ? 'opacity-10' : customBgActive ? 'opacity-15' : 'opacity-35'
+            }`}
+            style={{ background: ambient[1] }}
+          />
+        </div>
       )}
 
-      {/* Adaptive Ambient Glow backdrop reacting smoothly to current track cover */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden z-0">
-        <div
-          className={`absolute -top-36 left-1/4 w-[560px] h-[380px] rounded-full blur-[130px] transition-all duration-1000 ${
-            newYearActive ? 'opacity-15' : customBgActive ? 'opacity-20' : 'opacity-45'
-          }`}
-          style={{ background: ambient[0] }}
-        />
-        <div
-          className={`absolute -top-24 right-1/5 w-[460px] h-[320px] rounded-full blur-[130px] transition-all duration-1000 ${
-            newYearActive ? 'opacity-10' : customBgActive ? 'opacity-15' : 'opacity-35'
-          }`}
-          style={{ background: ambient[1] }}
-        />
-      </div>
-
-      {/* Smooth HTML5 Canvas snowfall overlay (non-blocking, auto-pauses when hidden) */}
+      {/* Smooth HTML5 Canvas snowfall overlay (non-blocking, hard-stops when hidden or in game mode) */}
       <SnowfallOverlay
-        enabled={settings.snowEnabled}
+        enabled={settings.snowEnabled && !settings.gameModeEnabled && !windowHidden}
         intensity={settings.snowIntensity}
         speed={settings.snowSpeed}
         scale={settings.snowScale}
-        paused={windowHidden}
+        paused={windowHidden || settings.gameModeEnabled}
       />
 
       <TitleBar />
@@ -139,12 +187,14 @@ export default function App() {
                 {view === 'home' && <HomeView />}
                 {view === 'search' && <SearchView />}
                 {view === 'library' && <LibraryView />}
+                {view === 'liked' && <LikedTracksView />}
                 {view === 'downloads' && <DownloadsView />}
                 {view === 'wave' && <WaveView />}
                 {view === 'radio' && <RadioView />}
                 {view === 'dj-album' && <DjAlbumView />}
                 {view === 'artist' && <ArtistView />}
                 {view === 'import' && <ImportView />}
+                {view === 'daylist' && <DaylistView />}
                 {view === 'settings' && <SettingsView />}
               </>
             )}

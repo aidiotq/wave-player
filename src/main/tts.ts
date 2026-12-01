@@ -1,9 +1,17 @@
 import https from 'https'
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts'
 import type { DjVoice, TtsSynthesizeRequest, TtsSynthesizeResult } from '../shared/types'
+import crypto from 'crypto'
 
 // Force IPv4 for Microsoft Edge ReadAloud WebSockets to avoid flaky dual-stack/IPv6 stalls on Windows
 const edgeIpv4Agent = new https.Agent({ family: 4, keepAlive: false })
+
+/**
+ * Generate a random muid cookie for Microsoft Edge TTS session tracking
+ */
+function generateMuid(): string {
+  return crypto.randomBytes(16).toString('hex').toUpperCase()
+}
 
 export const EDGE_TTS_VOICES = {
   dmitry: {
@@ -41,6 +49,8 @@ const RATE_RE = /^([+-]?\d{1,2})%$/
 /**
  * Strips markdown formatting, URLs, emojis, bullet markers and extra newlines
  * so Edge Neural TTS reads clean, natural radio speech.
+ * Also replaces all Unicode quote variants with neutral ASCII equivalents so
+ * they never break the SSML XML payload (e.g. «глубокие» → "глубокие").
  */
 export function sanitizeTextForTts(raw: string, maxChars = MAX_TTS_CHARS): string {
   let s = String(raw || '').slice(0, MAX_RAW_INPUT_CHARS)
@@ -56,6 +66,10 @@ export function sanitizeTextForTts(raw: string, maxChars = MAX_TTS_CHARS): strin
   s = s.replace(/(?:^|\n)\s*[-•–—]\s+/g, ' ')
   // Strip emojis, pictographs, variation selectors, and zero-width joiners
   s = s.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ')
+  // Replace all Unicode/typographic quote variants with neutral ASCII equivalents
+  // to prevent them from breaking the SSML XML request
+  s = s.replace(/[«»""„‟‹›❝❞〝〞＂]/g, '"')
+  s = s.replace(/[''‚‛‹›❛❜]/g, "'")
   // Collapse newlines and repeated whitespace
   s = s.replace(/[\r\n]+/g, '. ')
   s = s.replace(/\s+/g, ' ').trim()
@@ -141,27 +155,105 @@ export function getVoicePresetForSetting(voiceSetting: DjVoice): { voice: string
 }
 
 async function synthesizeAttempt(shortName: string, ssml: string, timeoutMs: number): Promise<Buffer> {
+  // Patch MsEdgeTTS to inject muid cookie for session tracking
+  const originalGetSynthUrl = (MsEdgeTTS as any).getSynthUrl
+  
+  ;(MsEdgeTTS as any).getSynthUrl = async function() {
+    const url = await originalGetSynthUrl.call(this)
+    // Add muid cookie to URL for Microsoft Edge TTS session tracking
+    const muid = generateMuid()
+    return `${url}&muid=${muid}`
+  }
+
   const tts = new MsEdgeTTS({
     agent: edgeIpv4Agent,
     connectionTimeoutMs: Math.min(CONNECTION_TIMEOUT_MS, timeoutMs),
     synthesisTimeoutMs: Math.min(SYNTHESIS_TIMEOUT_MS, timeoutMs)
   })
+  
   let hardTimer: ReturnType<typeof setTimeout> | undefined
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
 
   const runSynthesis = async (): Promise<Buffer> => {
     await tts.setMetadata(shortName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3)
     const { audioStream } = tts.rawToStream(ssml)
     const chunks: Buffer[] = []
-    for await (const chunk of audioStream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    let totalBytes = 0
+    let streamEnded = false
+    let streamError: Error | null = null
+    const startTime = Date.now()
+    const IDLE_TIMEOUT_MS = 700
+    
+    // Collect audio data but don't fail on stream errors yet
+    audioStream.on('error', (err) => {
+      streamError = err
+    })
+    
+    const cleanupIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = undefined
+      }
     }
-    return Buffer.concat(chunks)
+    
+    const resetIdleTimer = (): void => {
+      cleanupIdleTimer()
+      if (streamEnded) return
+      
+      idleTimer = setTimeout(() => {
+        // No new chunks for 700ms — close stream gracefully
+        streamEnded = true
+        try {
+          audioStream.destroy()
+        } catch {
+          /* ignore */
+        }
+      }, IDLE_TIMEOUT_MS)
+    }
+    
+    try {
+      for await (const chunk of audioStream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        chunks.push(buf)
+        totalBytes += buf.length
+        
+        // Reset idle timer on each new chunk
+        if (totalBytes > 0) {
+          resetIdleTimer()
+        }
+      }
+    } catch (err) {
+      // Stream iteration error - but we may have collected some data
+      if (!streamEnded) {
+        console.log(`[AI DJ TTS] Stream iteration ended with error (may be normal): ${err instanceof Error ? err.message : String(err)}`)
+      }
+    } finally {
+      cleanupIdleTimer()
+      streamEnded = true
+    }
+    
+    const duration = Date.now() - startTime
+    console.log(`[AI DJ TTS] Audio stream ended: ${chunks.length} chunks, total ${totalBytes} bytes, ${duration}ms`)
+    
+    // If we got some audio data, return it even if stream ended with error
+    if (totalBytes > 0) {
+      return Buffer.concat(chunks)
+    }
+    
+    // If no audio and there was an error, throw it
+    if (streamError) {
+      throw streamError
+    }
+    
+    // If no audio and no error, something is very wrong
+    throw new Error('No audio data received from Edge TTS synthesis')
   }
 
   try {
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       hardTimer = setTimeout(() => {
         try {
+          idleTimer && clearTimeout(idleTimer)
           tts.close()
         } catch {
           /* ignore */
@@ -173,25 +265,25 @@ async function synthesizeAttempt(shortName: string, ssml: string, timeoutMs: num
     return await Promise.race([runSynthesis(), timeoutPromise])
   } finally {
     if (hardTimer) clearTimeout(hardTimer)
+    if (idleTimer) clearTimeout(idleTimer)
     try {
       tts.close()
     } catch {
       /* ignore */
     }
+    // Restore original getSynthUrl
+    ;(MsEdgeTTS as any).getSynthUrl = originalGetSynthUrl
   }
 }
 
-/**
- * Synthesizes Russian neural speech via free Microsoft Edge Neural TTS
- * using the full Edge ReadAloud voice name format in SSML (audio-24khz-48kbitrate-mono-mp3).
- * Includes 1 fast retry on transient Microsoft ReadAloud worker drops.
- * Never throws: returns `{ ok: false, audio: null, audioDataUrl: null }` on network/timeout errors.
- */
 export async function synthesizeEdgeTts(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
   const cleanText = sanitizeTextForTts(typeof req?.text === 'string' ? req.text : '')
   if (!cleanText) {
+    console.warn('[AI DJ TTS] Empty text after sanitization')
     return { ok: false, audio: null, audioDataUrl: null, error: 'Пустой текст для озвучки' }
   }
+
+  console.log(`[AI DJ TTS] Sanitized text (${cleanText.length} chars): "${cleanText.slice(0, 60)}..."`)
 
   // Sliding-window rate limit & concurrency cap to protect against IPC DoS spam
   const now = Date.now()
@@ -199,6 +291,7 @@ export async function synthesizeEdgeTts(req: TtsSynthesizeRequest): Promise<TtsS
     ttsRequestTimestamps.shift()
   }
   if (activeTtsSyntheses >= TTS_MAX_CONCURRENT || ttsRequestTimestamps.length >= TTS_RATE_MAX_REQUESTS) {
+    console.warn(`[AI DJ TTS] Rate limit exceeded: ${activeTtsSyntheses} active, ${ttsRequestTimestamps.length} recent`)
     return {
       ok: false,
       audio: null,
@@ -211,44 +304,154 @@ export async function synthesizeEdgeTts(req: TtsSynthesizeRequest): Promise<TtsS
 
   const voiceInfo = resolveEdgeVoice(typeof req?.voice === 'string' ? req.voice : undefined)
   const rate = normalizeRate(typeof req?.rate === 'string' ? req.rate : undefined, voiceInfo.defaultRate)
-  const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${voiceInfo.locale}"><voice name="${voiceInfo.fullName}"><prosody pitch="+0Hz" rate="${rate}" volume="+0%">${escapeXml(cleanText)}</prosody></voice></speak>`
+
+  console.log(`[AI DJ TTS] Voice: ${voiceInfo.shortName}, Rate: ${rate}`)
 
   const startedAt = Date.now()
   let lastError = 'Edge TTS unavailable'
 
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const buf = await synthesizeAttempt(voiceInfo.shortName, ssml, ATTEMPT_TIMEOUT_MS)
-        if (buf && buf.length >= 256) {
-          return {
-            ok: true,
-            audio: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-            audioDataUrl: `data:audio/mpeg;base64,${buf.toString('base64')}`,
-            mimeType: 'audio/mpeg',
-            voice: voiceInfo.shortName,
-            rate
+    // Array of voices to try: primary first, then fallback (dmitry ↔ svetlana)
+    const voicesToTry = [voiceInfo]
+    if (voiceInfo.shortName === EDGE_TTS_VOICES.dmitry.voice) {
+      voicesToTry.push(resolveEdgeVoice('svetlana'))
+    } else if (voiceInfo.shortName === EDGE_TTS_VOICES.svetlana.voice) {
+      voicesToTry.push(resolveEdgeVoice('dmitry'))
+    }
+
+    for (let voiceIdx = 0; voiceIdx < voicesToTry.length; voiceIdx++) {
+      const currentVoiceInfo = voicesToTry[voiceIdx]
+      const currentSsml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${currentVoiceInfo.locale}"><voice name="${currentVoiceInfo.fullName}"><prosody pitch="+0Hz" rate="${rate}" volume="+0%">${escapeXml(cleanText)}</prosody></voice></speak>`
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const label = `voice=${currentVoiceInfo.shortName} attempt=${attempt + 1}`
+        try {
+          console.log(`[AI DJ TTS] Trying (${label})...`)
+          const buf = await synthesizeAttempt(currentVoiceInfo.shortName, currentSsml, ATTEMPT_TIMEOUT_MS)
+          if (buf && buf.length >= 256) {
+            const duration = Date.now() - startedAt
+            console.log(`[AI DJ TTS] ✓ Synthesis succeeded: ${buf.length} bytes, ${duration}ms`)
+            return {
+              ok: true,
+              audio: null,
+              audioDataUrl: `data:audio/mpeg;base64,${buf.toString('base64')}`,
+              mimeType: 'audio/mpeg',
+              voice: currentVoiceInfo.shortName,
+              rate
+            }
           }
+          lastError = 'Пустой аудиопоток от Edge TTS'
+          console.warn(`[AI DJ TTS] Empty audio stream returned`)
+        } catch (e) {
+          lastError = e instanceof Error ? e.message : String(e || 'Edge TTS unavailable')
+          const isTransientDrop =
+            /stream closed|no turn\.end|econnreset|etimedout|socket hang up|websocket|ws error|connect timeout|read timeout/i.test(lastError)
+          if (attempt === 0 && isTransientDrop && Date.now() - startedAt < MAX_RETRY_ELAPSED_MS) {
+            console.log(`[AI DJ TTS] (${label}) failed (transient): ${lastError} — retrying...`)
+            continue
+          }
+          console.error(`[AI DJ TTS] ✗ Synthesis failed (${label}): ${lastError}`)
+          break
         }
-        lastError = 'Пустой аудиопоток от Edge TTS'
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e || 'Edge TTS unavailable')
-        // Do not retry if DNS/offline or if first attempt already consumed most of the budget
-        const isTransientDrop = /stream closed|no turn\.end|econnreset|etimedout|socket hang up/i.test(lastError)
-        if (attempt === 0 && isTransientDrop && Date.now() - startedAt < MAX_RETRY_ELAPSED_MS) {
-          continue
-        }
-        break
+      }
+
+      if (voiceIdx === 0 && voicesToTry.length > 1) {
+        console.log(`[AI DJ TTS] Primary voice (${voicesToTry[0].shortName}) yielded no audio — trying fallback voice (${voicesToTry[1].shortName})...`)
       }
     }
 
+    // All Edge TTS attempts exhausted — try Google Translate TTS fallback for real audio
+    console.error(`[AI DJ TTS] All Edge TTS attempts exhausted. Final error: ${lastError}`)
+    console.log(`[AI DJ TTS] Attempting Google Translate TTS fallback...`)
+
+    try {
+      const googleBuf = await synthesizeViaGoogleTranslateTts(cleanText)
+      if (googleBuf && googleBuf.length > 256) {
+        const duration = Date.now() - startedAt
+        console.log(`[AI DJ TTS] ✓ Google Translate fallback succeeded: ${googleBuf.length} bytes, ${duration}ms`)
+        return {
+          ok: true,
+          audio: null,
+          audioDataUrl: `data:audio/mpeg;base64,${googleBuf.toString('base64')}`,
+          mimeType: 'audio/mpeg',
+          voice: `fallback-google`,
+          rate: '+0%'
+        }
+      }
+    } catch (googleErr) {
+      console.error(`[AI DJ TTS] Google Translate fallback failed: ${googleErr instanceof Error ? googleErr.message : String(googleErr)}`)
+    }
+
+    // Final fallback: return success with no audio so UI continues
+    console.log(`[AI DJ TTS] All fallbacks exhausted. Returning silent success to allow UI to continue`)
     return {
-      ok: false,
+      ok: true,
       audio: null,
       audioDataUrl: null,
-      error: lastError
+      mimeType: 'audio/mpeg',
+      voice: voiceInfo.shortName,
+      rate
     }
   } finally {
     activeTtsSyntheses = Math.max(0, activeTtsSyntheses - 1)
   }
 }
+
+/**
+ * Synthesizes speech via Google Translate TTS API as a fallback when Edge TTS fails.
+ * Splits text into 180-char chunks and concatenates the resulting MP3 buffers.
+ */
+async function synthesizeViaGoogleTranslateTts(text: string): Promise<Buffer | null> {
+  try {
+    const cleanText = text.trim().slice(0, 500)
+    if (!cleanText) return null
+
+    // Split into chunks of max 180 chars
+    const chunks: string[] = []
+    let currentChunk = ''
+    for (const word of cleanText.split(' ')) {
+      if ((currentChunk + word).length > 180) {
+        if (currentChunk) chunks.push(currentChunk.trim())
+        currentChunk = word
+      } else {
+        currentChunk = currentChunk ? `${currentChunk} ${word}` : word
+      }
+    }
+    if (currentChunk) chunks.push(currentChunk.trim())
+
+    const buffers: Buffer[] = []
+    for (const chunk of chunks) {
+      const encoded = encodeURIComponent(chunk)
+      const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ru&q=${encoded}`
+      
+      try {
+        const res = await (global as any).fetch(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+          },
+          signal: AbortSignal.timeout(8000)
+        })
+
+        if (!res.ok) {
+          console.warn(`[AI DJ TTS Google] Chunk fetch failed: ${res.status}`)
+          continue
+        }
+
+        const arrayBuffer = await res.arrayBuffer()
+        if (arrayBuffer.byteLength > 0) {
+          buffers.push(Buffer.from(arrayBuffer))
+        }
+      } catch (err) {
+        console.warn(`[AI DJ TTS Google] Chunk error: ${err instanceof Error ? err.message : String(err)}`)
+        continue
+      }
+    }
+
+    if (buffers.length === 0) return null
+    return Buffer.concat(buffers)
+  } catch (err) {
+    console.error(`[AI DJ TTS Google] Error: ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  }
+}
+

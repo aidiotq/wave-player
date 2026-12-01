@@ -23,6 +23,8 @@ import * as dz from './deezer'
 import { fetchSoundCloudWaveTracks, getSoundCloudToken } from './soundcloudAuth'
 import { fetchSpotifyWaveTracks, getSpotifyStatus } from './spotifyAuth'
 import { fetchYandexWaveTracks, getYandexToken } from './yandexAuth'
+import { getTracksInCooldown, getArtistAffinityByTod, getCurrentTimeOfDay } from './listeningProfile'
+
 
 type FeedbackEv = Exclude<PlayEvent, 'partial'> | 'like'
 
@@ -248,28 +250,40 @@ function scoreTimeOfDay(t: Track, tod: TimeOfDay): number {
   const flow = estimateTrackFlow(t)
   const g = `${t.genre || ''} ${t.title || ''}`.toLowerCase()
 
+  // Get artist affinity from live listening profile for this TOD
+  let artistBonus = 0
+  try {
+    const todAffinity = getArtistAffinityByTod(tod)
+    const trackArtists = splitArtistNames(t.artist)
+    for (const artist of trackArtists) {
+      const hit = todAffinity.find(
+        (a) => a.artist.toLowerCase() === artist.toLowerCase() || a.artist.toLowerCase().includes(artist.toLowerCase())
+      )
+      if (hit && hit.weight > 0) {
+        artistBonus = Math.max(artistBonus, hit.weight * 0.03)
+      }
+    }
+  } catch { /* ignore if DB not ready */ }
+
   if (tod === 'morning') {
-    // 06:00–11:59: upbeat, fresh, medium/high energy
     let s = 1 - Math.abs(flow.energy - 0.68)
     if (/(pop|indie|funk|dance|electronic|nu disco|synthwave)/i.test(g)) s += 0.35
     if (/(ambient|sleep|dark|doomer|metal)/i.test(g)) s -= 0.35
-    return s
+    return s + artistBonus
   }
   if (tod === 'evening') {
-    // 18:00–22:59: atmospheric, melodic, groovy
     let s = 1 - Math.abs(flow.energy - 0.55)
     if (/(synthwave|indie|r&b|soul|electronic|deep house|alternative|chill)/i.test(g)) s += 0.35
-    return s
+    return s + artistBonus
   }
   if (tod === 'night') {
-    // 23:00–05:59: calm, deep, lo-fi, chill; soft penalty to loud/aggressive genres
     let s = 1 - Math.abs(flow.energy - 0.3)
     if (/(ambient|lo-?fi|chill|synthwave|soul|r&b|jazz|acoustic|downtempo|night)/i.test(g)) s += 0.45
     if (/(metal|phonk|hardcore|dubstep|punk|hardstyle|thrash)/i.test(g)) s -= 0.75
-    return s
+    return s + artistBonus
   }
   // Day (12:00–17:59): neutral balanced universal mix
-  return 0.5
+  return 0.5 + artistBonus
 }
 
 function scorePromptMatch(t: Track, profile: WavePromptProfile): number {
@@ -371,6 +385,15 @@ function canAcceptCandidate(
   if (!t?.id || ctx.excludedIds.has(t.id)) return false
   if (isBlacklisted(t, ctx)) return false
   if (!opts.relaxCooldown48h && !ctx.smallLibrary && ctx.cooldown48h.has(t.id)) return false
+
+  // listeningProfile: short 3.5h cooldown in addition to 48h Wave cooldown
+  if (!opts.relaxCooldown48h) {
+    try {
+      const profileCooldown = getTracksInCooldown(3.5)
+      if (profileCooldown.size > 0 && profileCooldown.has(t.id)) return false
+    } catch { /* ignore if DB not ready */ }
+  }
+
   if (opts.requireUnheard && (ctx.playedEver.has(t.id) || ctx.likedIds.has(t.id))) return false
   const aKey = primaryArtistKey(t.artist)
   if (!opts.relaxArtistCooldown && aKey && ctx.recentArtistWindow.slice(-5).includes(aKey)) {

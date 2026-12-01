@@ -576,6 +576,12 @@ async function fetchSpotifyEmbedPlaylistTracks(playlistId: string): Promise<Trac
   }
 }
 
+function parseIsoTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : undefined
+}
+
 function applySpotifyLikesToDb(tracks: Track[]): Track[] {
   if (!tracks.length) return []
 
@@ -587,11 +593,18 @@ function applySpotifyLikesToDb(tracks: Track[]): Track[] {
     | undefined
   const alreadySeeded = seededRow?.value === '1'
 
-  upsertTracks(tracks)
-  const markLiked = db().prepare('UPDATE tracks SET liked=1 WHERE id=?')
+  const baseNow = Date.now()
+  const stamped = tracks.map((t, idx) => ({
+    ...t,
+    addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : baseNow - idx * 1000
+  }))
+
+  upsertTracks(stamped, { updateAddedAt: true })
+  const markLiked = db().prepare('UPDATE tracks SET liked=1, added_at=? WHERE id=?')
   db().transaction((list: Track[]) => {
-    for (const t of list) {
-      markLiked.run(t.id)
+    for (let idx = 0; idx < list.length; idx++) {
+      const t = list[idx]
+      markLiked.run(t.addedAt ?? baseNow - idx * 1000, t.id)
       // Boost user_preferences (+5 per artist) for newly liked Spotify tracks (or on initial seed)
       if (!alreadyLiked.has(t.id) || !alreadySeeded) {
         const names = splitArtistNames(t.artist)
@@ -607,15 +620,16 @@ function applySpotifyLikesToDb(tracks: Track[]): Track[] {
         )
         .run()
     }
-  })(tracks)
+  })(stamped)
 
-  return hydrateTracks(tracks)
+  return hydrateTracks(stamped)
 }
 
 export async function fetchSpotifyLikedTracks(syncToDb = true): Promise<Track[]> {
   const tracks: Track[] = []
   let nextUrl: string | null = 'https://api.spotify.com/v1/me/tracks?limit=50'
   let firstPageRaw: unknown = null
+  const baseNow = Date.now()
 
   while (nextUrl) {
     const r = await spotifyFetch(nextUrl, {}, 15000)
@@ -630,7 +644,10 @@ export async function fetchSpotifyLikedTracks(syncToDb = true): Promise<Track[]>
       const rawTrack = item.track ?? item.item
       if (!rawTrack || rawTrack.is_local === true) continue
       const mapped = mapSpotifyTrack(rawTrack)
-      if (mapped) tracks.push(mapped)
+      if (mapped) {
+        mapped.addedAt = parseIsoTimestampMs(item.added_at) ?? baseNow - tracks.length * 1000
+        tracks.push(mapped)
+      }
     }
     nextUrl = typeof data?.next === 'string' && data.next ? data.next : null
   }
@@ -654,6 +671,7 @@ export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Tr
     const tracks: Track[] = []
     let nextUrl: string | null = initialUrl
     let firstRaw: unknown = null
+    const baseNow = Date.now()
     while (nextUrl) {
       const r = await spotifyFetch(nextUrl, {}, 15000)
       if (!r.ok) {
@@ -668,7 +686,10 @@ export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Tr
         const rawTrack = entry.item ?? entry.track
         if (!rawTrack || rawTrack.is_local === true) continue
         const mapped = mapSpotifyTrack(rawTrack)
-        if (mapped) tracks.push(mapped)
+        if (mapped) {
+          mapped.addedAt = parseIsoTimestampMs(entry.added_at) ?? baseNow - tracks.length * 1000
+          tracks.push(mapped)
+        }
       }
       nextUrl = typeof data?.next === 'string' && data.next ? data.next : null
     }

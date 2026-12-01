@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   Ban,
+  BookmarkPlus,
+  Check,
   CheckCircle2,
   Clock,
   CloudDownload,
@@ -23,6 +27,7 @@ import {
   Image as ImageIcon,
   Info,
   KeyRound,
+  Library,
   Link2,
   ListMusic,
   Loader2,
@@ -84,6 +89,7 @@ import { ContrastSlider, Cover, PlayingBars, PlaylistCard, SourceBadge, TrackLis
 import { ArtistAvatar, formatFansRu } from './ArtistView'
 import { NewYearTreeBackground } from './NewYearEffects'
 import { PlaylistContextMenu } from './PlaylistModals'
+import { PlaylistTrackSearch, SaveRecommendedButton } from './PlaylistLibrary'
 import { RadioCollageCover } from './RadioView'
 import { SharedPlaylistsSection } from './socialUi'
 import { getCustomBgUrl, getOfflineTrackKey, useStore } from './store'
@@ -313,7 +319,7 @@ export function HomeView() {
   const [chart, setChart] = useState<Track[]>([])
   const [lists, setLists] = useState<PlaylistInfo[]>([])
   const [hist, setHist] = useState<Track[]>([])
-  const [plTracks, setPlTracks] = useState<{ title: string; tracks: Track[] } | null>(null)
+  const [plTracks, setPlTracks] = useState<{ id?: number; title: string; tracks: Track[] } | null>(null)
   const [playlistMenu, setPlaylistMenu] = useState<{ playlist: LocalPlaylist; x: number; y: number } | null>(null)
   const {
     current,
@@ -331,7 +337,8 @@ export function HomeView() {
     playRadioStation,
     playingRadio,
     playing,
-    toggle
+    toggle,
+    generateDaylist
   } = useStore(
     useShallow((s) => ({
       current: s.current,
@@ -349,7 +356,8 @@ export function HomeView() {
       playRadioStation: s.playRadioStation,
       playingRadio: s.playingRadio,
       playing: s.playing,
-      toggle: s.toggle
+      toggle: s.toggle,
+      generateDaylist: s.generateDaylist
     }))
   )
   useEffect(() => {
@@ -358,10 +366,10 @@ export function HomeView() {
     window.api.history(12).then(setHist).catch(() => undefined)
   }, [notify])
   const open = async (p: PlaylistInfo): Promise<void> =>
-    setPlTracks({ title: p.title, tracks: await window.api.playlistTracks(p.id) })
+    setPlTracks({ id: p.id, title: p.title, tracks: await window.api.playlistTracks(p.id) })
   const quickPlay = async (p: PlaylistInfo): Promise<void> => {
     const tracks = await window.api.playlistTracks(p.id)
-    setPlTracks({ title: p.title, tracks })
+    setPlTracks({ id: p.id, title: p.title, tracks })
     if (tracks.length) playList(tracks, 0)
   }
   const quickPlayLocalPl = async (p: LocalPlaylist): Promise<void> => {
@@ -406,6 +414,7 @@ export function HomeView() {
       </div>
 
       <h1 className="text-3xl font-extrabold tracking-tight text-white">Добро пожаловать</h1>
+
 
       {(filter === 'all' || filter === 'radio') && recentRadios.length > 0 && (
         <>
@@ -570,7 +579,10 @@ export function HomeView() {
       {(filter === 'all' || filter === 'playlists') && plTracks && (
         <div className="mt-8 rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-5">
           <div className="mb-4 flex flex-col gap-3">
-            <h2 className="text-2xl font-bold text-white">{plTracks.title}</h2>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="text-2xl font-bold text-white">{plTracks.title}</h2>
+              {plTracks.id && <SaveRecommendedButton id={plTracks.id} />}
+            </div>
             <PlaylistActionBar title={plTracks.title} tracks={plTracks.tracks} />
           </div>
           <TrackList tracks={plTracks.tracks} />
@@ -628,6 +640,7 @@ export function HomeView() {
                 cover={p.cover}
                 onOpen={() => void open(p)}
                 onPlay={() => void quickPlay(p)}
+                footer={<SaveRecommendedButton id={p.id} />}
               />
             ))}
           </div>
@@ -1150,10 +1163,190 @@ function PlaylistHeaderMorePopover({
   )
 }
 
+type TrackSortField = 'addedAt' | 'custom' | 'title' | 'artist' | 'duration'
+type TrackSortDir = 'desc' | 'asc'
+
+function readStoredSort<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw && (allowed as readonly string[]).includes(raw)) return raw as T
+  } catch {
+    /* ignore */
+  }
+  return fallback
+}
+
+function saveStoredSort(key: string, val: string): void {
+  try {
+    localStorage.setItem(key, val)
+  } catch {
+    /* ignore */
+  }
+}
+
+function sortTracksList(tracks: Track[], sortBy: TrackSortField, dir: TrackSortDir): Track[] {
+  if (sortBy === 'custom') {
+    return dir === 'asc' ? tracks : [...tracks].reverse()
+  }
+  const factor = dir === 'desc' ? -1 : 1
+  return tracks
+    .map((t, idx) => ({ t, idx }))
+    .sort((a, b) => {
+      let cmp = 0
+      if (sortBy === 'addedAt') {
+        cmp = (a.t.addedAt ?? 0) - (b.t.addedAt ?? 0)
+      } else if (sortBy === 'title') {
+        cmp = a.t.title.localeCompare(b.t.title, 'ru')
+      } else if (sortBy === 'artist') {
+        cmp = a.t.artist.localeCompare(b.t.artist, 'ru')
+      } else if (sortBy === 'duration') {
+        cmp = (a.t.duration || 0) - (b.t.duration || 0)
+      }
+      if (cmp !== 0) return cmp * factor
+      return a.idx - b.idx
+    })
+    .map((x) => x.t)
+}
+
+export function LikedTracksView() {
+  const liked = useStore((s) => s.liked)
+  const playList = useStore((s) => s.playList)
+  const cached = useStore((s) => s.cached)
+  const offlineKeys = useStore((s) => s.offlineKeys)
+  const settings = useStore((s) => s.settings)
+  const downloadProgress = useStore((s) => s.downloadProgress)
+  const downloadPlaylistOffline = useStore((s) => s.downloadPlaylistOffline)
+  const current = useStore((s) => s.current)
+  const playing = useStore((s) => s.playing)
+  const notify = useStore((s) => s.notify)
+  const [tracks, setTracks] = useState<Track[]>([])
+  const [query, setQuery] = useState('')
+  const [sortBy, setSortBy] = useState<TrackSortField>(() =>
+    readStoredSort('wave_liked_sort', ['addedAt', 'custom', 'title', 'artist', 'duration'] as const, 'addedAt')
+  )
+  const [sortDir, setSortDir] = useState<TrackSortDir>(() =>
+    readStoredSort('wave_liked_sort_dir', ['desc', 'asc'] as const, 'desc')
+  )
+  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [selectedGenre, setSelectedGenre] = useState<string | null>(null)
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    setFailed(false)
+    window.api.library().then((all) => {
+      if (alive) setTracks(all.filter((t) => liked.has(t.id)))
+    }).catch(() => {
+      if (alive) { setFailed(true); notify('Не удалось загрузить любимые треки') }
+    }).finally(() => { if (alive) setLoading(false) })
+    return () => { alive = false }
+  }, [liked, notify])
+  const genreTags = useMemo(() => {
+    const genreMap = new Map<string, number>()
+    for (const track of tracks) {
+      if (track.genre) {
+        for (const g of track.genre.split(',').map((g) => g.trim()).filter(Boolean)) {
+          genreMap.set(g, (genreMap.get(g) ?? 0) + 1)
+        }
+      }
+    }
+    return Array.from(genreMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([genre]) => genre)
+  }, [tracks])
+  let filtered = tracks.filter((t) => liked.has(t.id) && `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(query.trim().toLowerCase()))
+  if (selectedGenre) {
+    filtered = filtered.filter((t) => t.genre?.split(',').map((g) => g.trim()).includes(selectedGenre) ?? false)
+  }
+  filtered = sortTracksList(filtered, sortBy, sortDir)
+  const updateLikedSort = (nextField: TrackSortField): void => {
+    setSortBy(nextField)
+    saveStoredSort('wave_liked_sort', nextField)
+    const defaultDir: TrackSortDir = nextField === 'addedAt' ? 'desc' : 'asc'
+    setSortDir(defaultDir)
+    saveStoredSort('wave_liked_sort_dir', defaultDir)
+  }
+  const toggleLikedSortDir = (): void => {
+    const nextDir: TrackSortDir = sortDir === 'desc' ? 'asc' : 'desc'
+    setSortDir(nextDir)
+    saveStoredSort('wave_liked_sort_dir', nextDir)
+  }
+  const totalDuration = tracks.reduce((sum, t) => sum + t.duration, 0)
+  const durationStr = `${Math.floor(totalDuration / 3600)} ч ${Math.floor((totalDuration % 3600) / 60)} мин`
+  const dlProgress = downloadProgress && typeof downloadProgress === 'object' && downloadProgress.title === 'Любимые треки' ? downloadProgress : null
+  const downloadableTracks = tracks.filter((t) => t.source !== 'local')
+  const offlineSavedCount = downloadableTracks.filter((t) => cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))).length
+  const allOffline = downloadableTracks.length > 0 && offlineSavedCount >= downloadableTracks.length
+  return (
+    <div>
+      <div className="rounded-2xl bg-gradient-to-br from-indigo-500/30 via-emerald-500/10 to-transparent border border-white/10 p-6 flex items-end gap-6 flex-wrap shadow-xl">
+        <div className="w-40 h-40 rounded-2xl bg-gradient-to-br from-indigo-600 via-violet-400 to-[#00F5D4] flex items-center justify-center shadow-2xl shrink-0">
+          <Heart size={70} className="fill-white text-white drop-shadow-lg" />
+        </div>
+        <div className="min-w-0 pb-1">
+          <div className="text-xs font-semibold uppercase tracking-widest text-zinc-300">Плейлист</div>
+          <h1 className="mt-2 text-4xl font-extrabold tracking-tight text-white">Любимые треки</h1>
+          <div className="mt-3 text-sm text-zinc-300">{liked.size} треков · {durationStr}</div>
+        </div>
+      </div>
+      <div className="my-5 flex items-center justify-between gap-4 flex-wrap pb-5 border-b border-white/10">
+        <div className="flex items-center gap-2">
+          <button type="button" disabled={loading || failed || !filtered.length} onClick={() => playList(filtered, 0)} className="w-14 h-14 rounded-full bg-accent text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-40 shadow-lg">
+            {current && tracks.some((t) => t.id === current.id) && playing ? <Pause size={25} className="fill-black" /> : <Play size={25} className="fill-black ml-1" />}
+          </button>
+          <button type="button" disabled={loading || failed || !filtered.length} onClick={() => playList([...filtered].sort(() => Math.random() - 0.5), 0)} className="px-4 py-2.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-white font-semibold text-sm flex items-center gap-1.5 active:scale-95 transition-all disabled:opacity-40">
+            <Shuffle size={15} className="text-[#00F5D4]" /> Перемешать
+          </button>
+          <button type="button" onClick={() => void downloadPlaylistOffline(tracks, 'Любимые треки', settings.yandexQuality)} disabled={Boolean(dlProgress) || allOffline || loading} className={`px-4 py-2.5 rounded-full font-semibold text-sm flex items-center gap-1.5 active:scale-95 transition-all ${allOffline ? 'bg-accent/15 text-accent border border-accent/30' : 'bg-white/10 hover:bg-white/15 border border-white/10 text-white'}`}>
+            {dlProgress ? <Loader2 size={15} className="animate-spin" /> : <Download size={15} />}
+          </button>
+        </div>
+        <div className="flex gap-2 items-center">
+          <div className="relative"><button type="button" onClick={() => setSearchOpen(!searchOpen)} className="p-2.5 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white transition-all"><SearchIcon size={18} /></button>{searchOpen && (<div className="absolute right-0 top-full mt-2 bg-zinc-900/95 backdrop-blur-xl border border-white/15 rounded-2xl p-2.5 w-56 shadow-xl z-20"><input autoFocus type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Найти трек..." className="w-full bg-black/40 border border-white/15 focus:border-[#00F5D4]/60 rounded-xl px-3 py-2 text-sm text-white placeholder:text-zinc-400 outline-none transition-colors" /></div>)}</div>
+          <select
+            value={sortBy}
+            onChange={(e) => updateLikedSort(e.target.value as TrackSortField)}
+            className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-white outline-none cursor-pointer transition-colors"
+          >
+            <option value="addedAt" className="bg-zinc-900">По дате добавления</option>
+            <option value="title" className="bg-zinc-900">По названию</option>
+            <option value="artist" className="bg-zinc-900">По исполнителю</option>
+            <option value="duration" className="bg-zinc-900">По длительности</option>
+          </select>
+          <button
+            type="button"
+            onClick={toggleLikedSortDir}
+            className="px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1 active:scale-95 transition-all"
+            title={sortDir === 'desc' ? 'Сначала новые / по убыванию' : 'Сначала старые / по возрастанию'}
+          >
+            {sortDir === 'desc' ? <ArrowDown size={13} className="text-[#00F5D4]" /> : <ArrowUp size={13} className="text-[#00F5D4]" />}
+            <span>{sortBy === 'addedAt' ? (sortDir === 'desc' ? 'Новые' : 'Старые') : sortDir === 'desc' ? 'Я–А' : 'А–Я'}</span>
+          </button>
+        </div>
+      </div>
+      {genreTags.length > 0 && (<div className="mb-5 pb-5 border-b border-white/10"><div className="flex items-center gap-2 overflow-x-auto pb-2 -mx-1 px-1">{genreTags.map((genre) => (<button key={genre} onClick={() => setSelectedGenre(selectedGenre === genre ? null : genre)} className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap active:scale-95 transition-all ${selectedGenre === genre ? 'bg-accent text-black shadow' : 'bg-white/10 hover:bg-white/15 text-zinc-200 border border-white/10'}`}>{genre}{selectedGenre === genre && <Check size={12} className="inline ml-1" />}</button>))}</div></div>)}
+      {dlProgress && (<div className="mb-5 bg-black/45 backdrop-blur-xl border border-white/10 rounded-2xl p-3.5"><div className="flex items-center justify-between gap-2 text-xs mb-2"><span className="truncate font-medium text-white">Скачиваю: {dlProgress.currentTrack || 'Любимые треки'}</span><span className="text-[#00F5D4] font-semibold tabular-nums">{dlProgress.done} / {dlProgress.total}</span></div><div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden"><div className="h-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4]" style={{ width: `${dlProgress.total ? Math.round((dlProgress.done / dlProgress.total) * 100) : 0}%` }} /></div></div>)}
+      {loading ? <p className="text-zinc-400">Загрузка…</p> : failed ? <p className="text-zinc-400">Не удалось загрузить коллекцию. Откройте этот экран ещё раз.</p> : filtered.length ? <TrackList tracks={filtered} /> : <p className="py-8 text-center text-sm text-zinc-400">{query ? 'Ничего не найдено' : 'Нажмите сердечко у трека, чтобы добавить его сюда'}</p>}
+    </div>
+  )
+}
+
 export function LibraryView() {
+  const setView = useStore((s) => s.setView)
   const [plSubTab, setPlSubTab] = useState<'personal' | 'shared'>('personal')
   const [all, setAll] = useState<Track[]>([])
   const [localQuery, setLocalQuery] = useState('')
+  const [libSortBy, setLibSortBy] = useState<TrackSortField>(() =>
+    readStoredSort('wave_library_sort', ['addedAt', 'title', 'artist', 'duration'] as const, 'addedAt')
+  )
+  const [libSortDir, setLibSortDir] = useState<TrackSortDir>(() =>
+    readStoredSort('wave_library_sort_dir', ['desc', 'asc'] as const, 'desc')
+  )
+  const [plSortBy, setPlSortBy] = useState<TrackSortField>(() =>
+    readStoredSort('wave_playlist_sort', ['addedAt', 'custom', 'title', 'artist', 'duration'] as const, 'addedAt')
+  )
+  const [plSortDir, setPlSortDir] = useState<TrackSortDir>(() =>
+    readStoredSort('wave_playlist_sort_dir', ['desc', 'asc'] as const, 'desc')
+  )
   const [scan, setScan] = useState<number | null>(null)
   const [loadingPl, setLoadingPl] = useState(false)
   const [playlistMenu, setPlaylistMenu] = useState<{ playlist: LocalPlaylist; x: number; y: number } | null>(null)
@@ -1246,31 +1439,67 @@ export function LibraryView() {
   const list = useMemo(
     () =>
       all.filter((t) =>
-        tab === 'liked'
-          ? liked.has(t.id)
-          : tab === 'yandex'
-            ? t.source === 'yandex'
-            : tab === 'soundcloud'
-              ? t.source === 'soundcloud'
-              : tab === 'cached'
-                ? cached.has(t.id)
-                : tab === 'local'
-                  ? t.source === 'local'
-                  : true
+        tab === 'yandex'
+          ? t.source === 'yandex'
+          : tab === 'soundcloud'
+            ? t.source === 'soundcloud'
+            : tab === 'local'
+              ? t.source === 'local'
+              : true
       ),
-    [all, tab, liked, cached]
+    [all, tab]
   )
 
   const filteredList = useMemo(() => {
     const clean = localQuery.trim().toLowerCase()
-    if (!clean) return list
-    return list.filter(
-      (t) =>
-        t.title.toLowerCase().includes(clean) ||
-        t.artist.toLowerCase().includes(clean) ||
-        (t.album || '').toLowerCase().includes(clean)
-    )
-  }, [list, localQuery])
+    const base = !clean
+      ? list
+      : list.filter(
+          (t) =>
+            t.title.toLowerCase().includes(clean) ||
+            t.artist.toLowerCase().includes(clean) ||
+            (t.album || '').toLowerCase().includes(clean)
+        )
+    return sortTracksList(base, libSortBy, libSortDir)
+  }, [list, localQuery, libSortBy, libSortDir])
+
+  const sortedLocalPlaylistTracks = useMemo(
+    () => sortTracksList(openedLocalPlaylistTracks, plSortBy, plSortDir),
+    [openedLocalPlaylistTracks, plSortBy, plSortDir]
+  )
+
+  const sortedOpenPlTracks = useMemo(
+    () => (openPl ? sortTracksList(openPl.tracks, plSortBy, plSortDir) : []),
+    [openPl, plSortBy, plSortDir]
+  )
+
+  const updateLibSort = (nextField: TrackSortField): void => {
+    setLibSortBy(nextField)
+    saveStoredSort('wave_library_sort', nextField)
+    const defaultDir: TrackSortDir = nextField === 'addedAt' ? 'desc' : 'asc'
+    setLibSortDir(defaultDir)
+    saveStoredSort('wave_library_sort_dir', defaultDir)
+  }
+
+  const toggleLibSortDir = (): void => {
+    const nextDir: TrackSortDir = libSortDir === 'desc' ? 'asc' : 'desc'
+    setLibSortDir(nextDir)
+    saveStoredSort('wave_library_sort_dir', nextDir)
+  }
+
+  const updatePlSort = (nextField: TrackSortField): void => {
+    setPlSortBy(nextField)
+    saveStoredSort('wave_playlist_sort', nextField)
+    const defaultDir: TrackSortDir = nextField === 'addedAt' ? 'desc' : 'asc'
+    setPlSortDir(defaultDir)
+    saveStoredSort('wave_playlist_sort_dir', defaultDir)
+  }
+
+  const togglePlSortDir = (): void => {
+    const nextDir: TrackSortDir = plSortDir === 'desc' ? 'asc' : 'desc'
+    setPlSortDir(nextDir)
+    saveStoredSort('wave_playlist_sort_dir', nextDir)
+  }
   const doScan = async (): Promise<void> => {
     setScan(0)
     await window.api.scanFolder()
@@ -1349,11 +1578,9 @@ export function LibraryView() {
     social.sharedPlaylists.length
   const tabs = [
     ['all', 'Все'],
-    ['liked', 'Любимые'],
     ['playlists', `Плейлисты (${totalPlaylists})`],
     ['yandex', 'Яндекс'],
     ['soundcloud', 'SoundCloud'],
-    ['cached', 'В кеше'],
     ['local', 'Локальные']
   ] as const
 
@@ -1408,6 +1635,13 @@ export function LibraryView() {
             {l}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => setView('downloads')}
+          className="px-4 py-1.5 rounded-full text-sm active:scale-95 transition-all border bg-white/5 hover:bg-white/10 text-zinc-300 border-white/10 flex items-center gap-1.5"
+        >
+          <Download size={14} className="text-[#00F5D4]" /> Скачанное
+        </button>
       </div>
 
       {tab === 'playlists' ? (
@@ -1620,7 +1854,18 @@ export function LibraryView() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const input = document.getElementById(`playlist-track-search-${activeLocalPl.id}`)
+                        input?.scrollIntoView({ block: 'center' })
+                        input?.focus({ preventScroll: true })
+                      }}
+                      className="rounded-full border border-white/15 bg-white/5 hover:bg-white/15 px-3 py-2 text-xs font-semibold text-zinc-200 active:scale-95 transition-all"
+                    >
+                      + Добавить треки
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditPlaylistModal(activeLocalPl)}
@@ -1648,12 +1893,39 @@ export function LibraryView() {
                   </div>
                 </div>
 
-                <PlaylistActionBar
-                  title={activeLocalPl.title}
-                  tracks={openedLocalPlaylistTracks}
-                  localId={activeLocalPl.id}
-                  onDelete={() => openDeletePlaylistModal(activeLocalPl)}
-                />
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <PlaylistActionBar
+                    title={activeLocalPl.title}
+                    tracks={sortedLocalPlaylistTracks}
+                    localId={activeLocalPl.id}
+                    onDelete={() => openDeletePlaylistModal(activeLocalPl)}
+                  />
+                  {openedLocalPlaylistTracks.length > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={plSortBy}
+                        onChange={(e) => updatePlSort(e.target.value as TrackSortField)}
+                        aria-label="Сортировка плейлиста"
+                        className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-white outline-none cursor-pointer transition-colors"
+                      >
+                        <option value="addedAt" className="bg-zinc-900">По дате добавления</option>
+                        <option value="custom" className="bg-zinc-900">Порядок плейлиста</option>
+                        <option value="title" className="bg-zinc-900">По названию</option>
+                        <option value="artist" className="bg-zinc-900">По исполнителю</option>
+                        <option value="duration" className="bg-zinc-900">По длительности</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={togglePlSortDir}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1 active:scale-95 transition-all"
+                        title={plSortDir === 'desc' ? 'Сначала новые / по убыванию' : 'Сначала старые / по возрастанию'}
+                      >
+                        {plSortDir === 'desc' ? <ArrowDown size={13} className="text-[#00F5D4]" /> : <ArrowUp size={13} className="text-[#00F5D4]" />}
+                        <span>{plSortBy === 'addedAt' ? (plSortDir === 'desc' ? 'Новые' : 'Старые') : plSortDir === 'desc' ? '↓' : '↑'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {openedLocalPlaylistTracks.length === 0 ? (
@@ -1662,10 +1934,11 @@ export function LibraryView() {
                 </div>
               ) : (
                 <TrackList
-                  tracks={openedLocalPlaylistTracks}
+                  tracks={sortedLocalPlaylistTracks}
                   onRemoveFromPlaylist={(tr) => void removeTrackFromPlaylist(activeLocalPl.id, tr.id)}
                 />
               )}
+              <PlaylistTrackSearch key={activeLocalPl.id} playlistId={activeLocalPl.id} tracks={openedLocalPlaylistTracks} />
             </div>
           )}
 
@@ -1679,13 +1952,40 @@ export function LibraryView() {
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">{openPl.tracks.length} треков</div>
                 </div>
-                <PlaylistActionBar
-                  title={openPl.title}
-                  tracks={openPl.tracks}
-                  isLikes={openPl.isLikes}
-                />
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <PlaylistActionBar
+                    title={openPl.title}
+                    tracks={sortedOpenPlTracks}
+                    isLikes={openPl.isLikes}
+                  />
+                  {openPl.tracks.length > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={plSortBy}
+                        onChange={(e) => updatePlSort(e.target.value as TrackSortField)}
+                        aria-label="Сортировка плейлиста"
+                        className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-white outline-none cursor-pointer transition-colors"
+                      >
+                        <option value="addedAt" className="bg-zinc-900">По дате добавления</option>
+                        <option value="custom" className="bg-zinc-900">Порядок плейлиста</option>
+                        <option value="title" className="bg-zinc-900">По названию</option>
+                        <option value="artist" className="bg-zinc-900">По исполнителю</option>
+                        <option value="duration" className="bg-zinc-900">По длительности</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={togglePlSortDir}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1 active:scale-95 transition-all"
+                        title={plSortDir === 'desc' ? 'Сначала новые / по убыванию' : 'Сначала старые / по возрастанию'}
+                      >
+                        {plSortDir === 'desc' ? <ArrowDown size={13} className="text-[#00F5D4]" /> : <ArrowUp size={13} className="text-[#00F5D4]" />}
+                        <span>{plSortBy === 'addedAt' ? (plSortDir === 'desc' ? 'Новые' : 'Старые') : plSortDir === 'desc' ? '↓' : '↑'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-              <TrackList tracks={openPl.tracks} />
+              <TrackList tracks={sortedOpenPlTracks} />
             </div>
           )}
 
@@ -1728,11 +2028,33 @@ export function LibraryView() {
                   </button>
                 )}
               </div>
-              {localQuery.trim() && (
-                <span className="text-xs text-zinc-400 tabular-nums">
-                  Найдено: <b className="text-white">{filteredList.length}</b> из {list.length}
-                </span>
-              )}
+              <div className="flex items-center gap-2 flex-wrap">
+                {localQuery.trim() && (
+                  <span className="text-xs text-zinc-400 tabular-nums">
+                    Найдено: <b className="text-white">{filteredList.length}</b> из {list.length}
+                  </span>
+                )}
+                <select
+                  value={libSortBy}
+                  onChange={(e) => updateLibSort(e.target.value as TrackSortField)}
+                  aria-label="Сортировка библиотеки"
+                  className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-white outline-none cursor-pointer transition-colors"
+                >
+                  <option value="addedAt" className="bg-zinc-900">По дате добавления</option>
+                  <option value="title" className="bg-zinc-900">По названию</option>
+                  <option value="artist" className="bg-zinc-900">По исполнителю</option>
+                  <option value="duration" className="bg-zinc-900">По длительности</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={toggleLibSortDir}
+                  className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1 active:scale-95 transition-all"
+                  title={libSortDir === 'desc' ? 'Сначала новые / по убыванию' : 'Сначала старые / по возрастанию'}
+                >
+                  {libSortDir === 'desc' ? <ArrowDown size={13} className="text-[#00F5D4]" /> : <ArrowUp size={13} className="text-[#00F5D4]" />}
+                  <span>{libSortBy === 'addedAt' ? (libSortDir === 'desc' ? 'Новые' : 'Старые') : libSortDir === 'desc' ? 'Я–А' : 'А–Я'}</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -1772,6 +2094,7 @@ function formatBytesMb(bytes: number): string {
 }
 
 export function DownloadsView() {
+  const setView = useStore((s) => s.setView)
   const {
     offlineTracks,
     offlineCacheStats,
@@ -1847,6 +2170,13 @@ export function DownloadsView() {
 
   return (
     <div>
+      <button
+        type="button"
+        onClick={() => setView('library')}
+        className="mb-3 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-zinc-400 hover:bg-white/10 hover:text-white active:scale-95 transition-all"
+      >
+        <Library size={14} /> Моя медиатека
+      </button>
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <div className="flex items-center gap-3">
@@ -2464,7 +2794,6 @@ export function WaveView() {
     startMoodMix,
     jumpInQueue,
     toggle,
-    toggleDjChat,
     changeWaveVibe,
     waveMode,
     waveSource,
@@ -2482,8 +2811,6 @@ export function WaveView() {
     activeVibe,
     blendFriend,
     manualWaveIds,
-    djSpeaking,
-    djChatOpen,
     current,
     playing,
     queue,
@@ -2502,7 +2829,6 @@ export function WaveView() {
       startMoodMix: s.startMoodMix,
       jumpInQueue: s.jumpInQueue,
       toggle: s.toggle,
-      toggleDjChat: s.toggleDjChat,
       changeWaveVibe: s.changeWaveVibe,
       waveMode: s.waveMode,
       waveSource: s.waveSource,
@@ -2520,8 +2846,6 @@ export function WaveView() {
       activeVibe: s.activeVibe,
       blendFriend: s.blendFriend,
       manualWaveIds: s.manualWaveIds,
-      djSpeaking: s.djSpeaking,
-      djChatOpen: s.djChatOpen,
       current: s.current,
       playing: s.playing,
       queue: s.queue,
@@ -2550,6 +2874,7 @@ export function WaveView() {
           : 'Ночь · спокойный поток'
 
   const refresh = (): void => {
+    if (document.hidden || useStore.getState().windowHidden) return
     void window.api.prefs().then(setPrefs)
     void window.api.stats().then(setStats)
   }
@@ -2731,23 +3056,8 @@ export function WaveView() {
           </button>
         </div>
 
-        {/* AI DJ Chat & Change Vibe controls */}
+        {/* Change Vibe control */}
         <div className="relative z-10 flex items-center justify-center gap-2.5 flex-wrap mt-5">
-          <button
-            onClick={toggleDjChat}
-            className={`px-5 py-2 rounded-full text-xs font-bold flex items-center gap-2 active:scale-95 transition-all ${
-              djChatOpen || djSpeaking || (settings.aiDjHasKey && settings.aiDjEnabled)
-                ? 'bg-[#00F5D4]/20 text-[#00F5D4] ai-dj-pulse'
-                : 'bg-white/10 hover:bg-white/15 text-white border border-white/15'
-            }`}
-          >
-            <Radio size={15} className={djSpeaking ? 'animate-pulse' : ''} />
-            {djSpeaking
-              ? 'AI DJ говорит…'
-              : settings.aiDjHasKey
-                ? 'Открыть чат AI DJ'
-                : 'Настроить AI DJ'}
-          </button>
           <button
             onClick={() => void changeWaveVibe()}
             className="px-5 py-2 rounded-full text-xs font-bold bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 hover:from-indigo-500/35 hover:to-cyan-500/35 text-white border border-white/15 flex items-center gap-2 active:scale-95 transition-all shadow-lg"
@@ -3102,6 +3412,47 @@ export function WaveView() {
   )
 }
 
+export function DaylistView() {
+  const {
+    playList,
+    localPlaylists,
+    openedLocalPlaylistId,
+    openedLocalPlaylistTracks,
+    saveDaylistAsPlaylist
+  } = useStore(
+    useShallow((s) => ({
+      playList: s.playList,
+      localPlaylists: s.localPlaylists,
+      openedLocalPlaylistId: s.openedLocalPlaylistId,
+      openedLocalPlaylistTracks: s.openedLocalPlaylistTracks,
+      saveDaylistAsPlaylist: s.saveDaylistAsPlaylist
+    }))
+  )
+
+  const daylist = localPlaylists.find((pl) => pl.isDaylist)
+  if (!daylist) return <div className="p-4 text-zinc-400">Daylist не найден</div>
+
+  return (
+    <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-5">
+      <div className="mb-5 flex items-center justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="text-2xl font-bold text-white">{daylist.title}</h2>
+          <div className="text-sm text-zinc-400 mt-1">{daylist.description}</div>
+        </div>
+        <button
+          onClick={() => void saveDaylistAsPlaylist()}
+          className="flex items-center gap-2 bg-accent text-black font-bold text-sm rounded-full px-4 py-2 hover:scale-105 active:scale-95 transition-transform shadow-[0_6px_20px_rgba(30,215,96,0.35)]"
+          title="Сохранить эту версию Daylist как постоянный плейлист"
+        >
+          <BookmarkPlus size={16} /> Сохранить плейлист
+        </button>
+      </div>
+      <PlaylistActionBar title={daylist.title} tracks={openedLocalPlaylistTracks} />
+      <TrackList tracks={openedLocalPlaylistTracks} />
+    </div>
+  )
+}
+
 export function SettingsView() {
   const {
     settings,
@@ -3111,7 +3462,6 @@ export function SettingsView() {
     toggleNewYearTheme,
     saveDjApiKey,
     testDjApiKey,
-    toggleDjChat,
     djSpeaking,
     djVoicePreviewBusy,
     previewDjVoice,
@@ -3148,7 +3498,8 @@ export function SettingsView() {
     sinkId,
     setOutputDevice,
     setView,
-    notify
+    notify,
+    windowHidden
   } = useStore()
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [modelInput, setModelInput] = useState(settings.aiDjModel)
@@ -3468,6 +3819,7 @@ export function SettingsView() {
             <NewYearTreeBackground
               positioning="absolute"
               compact
+              paused={windowHidden || settings.gameModeEnabled}
               blurPx={Math.min(7, Math.round(settings.customBgBlur * 0.45))}
               dimOpacity={Math.max(0.28, settings.customBgDim / 100)}
             />
@@ -3822,13 +4174,6 @@ export function SettingsView() {
                 <KeyRound size={12} /> Требуется ваш API-ключ
               </span>
             )}
-            <button
-              type="button"
-              onClick={toggleDjChat}
-              className="px-3 py-1 rounded-full bg-white/10 hover:bg-[#00F5D4]/20 text-zinc-200 hover:text-[#00F5D4] border border-white/10 text-xs font-semibold active:scale-95 transition-all"
-            >
-              Открыть чат DJ
-            </button>
           </div>
         </div>
 
@@ -4630,6 +4975,65 @@ export function SettingsView() {
           </button>
         </label>
       </section>
+
+       {/* ===== PERFORMANCE & OPTIMIZATION SETTINGS ===== */}
+       <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-4 shadow-lg">
+         <div className="flex items-center gap-2 font-bold text-base text-white mb-2">
+           <Zap size={18} className="text-yellow-400" /> Производительность
+         </div>
+
+         <label className="flex items-center justify-between gap-4 cursor-pointer">
+           <div>
+             <div className="font-semibold text-sm text-white">Игровой режим (Экономия ресурсов)</div>
+             <div className="text-xs text-zinc-400 mt-0.5">
+               Отключает размытие стекла, эффекты фона и снег — даже в открытом окне. Идеально для игр на втором мониторе.
+             </div>
+           </div>
+           <button
+             type="button"
+             role="switch"
+             aria-checked={settings.gameModeEnabled}
+             onClick={() => void updateSettings({ gameModeEnabled: !settings.gameModeEnabled })}
+             className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 active:scale-95 ${
+               settings.gameModeEnabled ? 'bg-accent' : 'bg-white/20'
+             }`}
+           >
+             <span
+               className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                 settings.gameModeEnabled ? 'translate-x-6' : 'translate-x-0'
+               }`}
+             />
+           </button>
+         </label>
+
+         <div className="border-t border-white/10" />
+
+         <label className="flex items-center justify-between gap-4 cursor-pointer">
+           <div>
+             <div className="font-semibold text-sm text-white">Замораживать графику в фоне</div>
+             <div className="text-xs text-zinc-400 mt-0.5">
+               Останавливает анимации и отключает размытие при сворачивании в трей. Музыка, медиаклавиши и автопереключение треков работают без изменений.
+             </div>
+           </div>
+           <button
+             type="button"
+             role="switch"
+             aria-checked={settings.suspendGraphicsInBackground}
+             onClick={() => void updateSettings({ suspendGraphicsInBackground: !settings.suspendGraphicsInBackground })}
+             className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 active:scale-95 ${
+               settings.suspendGraphicsInBackground ? 'bg-accent' : 'bg-white/20'
+             }`}
+           >
+             <span
+               className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                 settings.suspendGraphicsInBackground ? 'translate-x-6' : 'translate-x-0'
+               }`}
+             />
+           </button>
+         </label>
+       </section>
+
+
 
       <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-3 shadow-lg">
         <div className="flex items-center justify-between gap-2 flex-wrap">

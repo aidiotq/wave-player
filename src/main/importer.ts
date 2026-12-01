@@ -18,6 +18,22 @@ interface RawItem {
   artist: string
   title: string
   album?: string
+  addedAt?: number
+}
+
+function parseAddedTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw.trim())
+    if (Number.isFinite(num) && num > 1_000_000_000) {
+      return num < 1e12 ? Math.round(num * 1000) : Math.round(num)
+    }
+    const ms = Date.parse(raw.trim())
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms)
+  }
+  return undefined
 }
 
 const UA =
@@ -180,7 +196,8 @@ async function fetchSpotifyApiAll(
         const t = entry.item ?? entry.track
         if (!t || t.is_local === true || (t.type && t.type !== 'track') || !t.name) continue
         const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
-        items.push({ artist, title: String(t.name), album: t.album?.name })
+        const addedAt = parseAddedTimestampMs(entry.added_at)
+        items.push({ artist, title: String(t.name), album: t.album?.name, addedAt })
       }
       nextUrl = typeof page?.next === 'string' && page.next ? page.next : null
     }
@@ -358,6 +375,7 @@ function parseCsvItems(content: string): RawItem[] {
   let cArtist = findCol([/^artist/, /исполнитель/, /^performer/, /^author/])
   let cTitle = findCol([/^track/, /^title/, /^song/, /название/, /^name$/])
   const cAlbum = findCol([/^album/, /альбом/])
+  const cAdded = findCol([/^added/, /date.?added/, /дата/, /timestamp/])
   if (cArtist < 0 && cTitle < 0) {
     cArtist = 0
     cTitle = 1
@@ -368,7 +386,8 @@ function parseCsvItems(content: string): RawItem[] {
     const artist = cArtist >= 0 ? (r[cArtist] ?? '').replace(/;/g, ', ') : ''
     const title = cTitle >= 0 ? r[cTitle] ?? '' : ''
     const album = cAlbum >= 0 ? r[cAlbum] ?? '' : undefined
-    if (title || artist) items.push({ artist, title: title || artist, album })
+    const addedAt = cAdded >= 0 ? parseAddedTimestampMs(r[cAdded]) : undefined
+    if (title || artist) items.push({ artist, title: title || artist, album, addedAt })
   }
   return items
 }
@@ -385,7 +404,8 @@ function parseJsonItems(content: string): RawItem[] {
       t.artist ?? t.artistName ?? (Array.isArray(t.artists) ? t.artists.map((a: any) => a?.name ?? a).join(', ') : '')
     ).trim()
     const album = t.album?.name ?? t.albumName ?? (typeof t.album === 'string' ? t.album : undefined)
-    if (title) items.push({ artist, title, album })
+    const addedAt = parseAddedTimestampMs(row?.added_at ?? row?.addedAt ?? t.added_at ?? t.addedAt ?? t.timestamp)
+    if (title) items.push({ artist, title, album, addedAt })
   }
   return items
 }
@@ -445,12 +465,18 @@ async function matchAndSave(
   })
   await Promise.all(workers)
 
+  const baseNow = Date.now()
   const seen = new Set<string>()
   const matched: Track[] = []
-  for (const t of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const t = ordered[i]
     if (t && !seen.has(t.id)) {
       seen.add(t.id)
-      matched.push(t)
+      const itemTs = items[i]?.addedAt
+      matched.push({
+        ...t,
+        addedAt: itemTs && itemTs > 0 ? itemTs : baseNow - matched.length * 1000
+      })
     }
   }
 
@@ -483,7 +509,12 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
   if (dzMatch) {
     const { title, tracks } = await dz.playlistInfo(Number(dzMatch[1]))
     if (!tracks.length) throw new Error('Не удалось загрузить треки из плейлиста Deezer.')
-    const hydrated = hydrateTracks(tracks)
+    const baseNow = Date.now()
+    const stamped = tracks.map((t, idx) => ({
+      ...t,
+      addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : baseNow - idx * 1000
+    }))
+    const hydrated = hydrateTracks(stamped)
     const playlist = saveLocalPlaylist(title, hydrated, extractedUrl)
     onProgress({ stage: 'done', done: hydrated.length, total: hydrated.length, found: hydrated.length, title })
     return { playlist, total: hydrated.length, matched: hydrated.length, tracks: hydrated }
@@ -494,9 +525,14 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
     try {
       const sc = await importSoundCloudUrl(extractedUrl, onProgress)
       if (sc.tracks.length) {
-        const playlist = saveLocalPlaylist(sc.title, sc.tracks, sc.normalizedUrl)
-        onProgress({ stage: 'done', done: sc.tracks.length, total: sc.tracks.length, found: sc.tracks.length, title: sc.title })
-        return { playlist, total: sc.tracks.length, matched: sc.tracks.length, tracks: sc.tracks }
+        const baseNow = Date.now()
+        const stamped = sc.tracks.map((t, idx) => ({
+          ...t,
+          addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : baseNow - idx * 1000
+        }))
+        const playlist = saveLocalPlaylist(sc.title, stamped, sc.normalizedUrl)
+        onProgress({ stage: 'done', done: stamped.length, total: stamped.length, found: stamped.length, title: sc.title })
+        return { playlist, total: stamped.length, matched: stamped.length, tracks: stamped }
       }
     } catch (scErr) {
       // Last-resort fallback to yt-dlp for edge cases

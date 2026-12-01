@@ -48,6 +48,7 @@ import type {
   JamTrackMeta,
   MiniPlayerCommand,
   MiniPlayerState,
+  MiniProgressTick,
   MoodKind,
   PlayEvent,
   SuperWaveMix,
@@ -60,6 +61,7 @@ import type {
 } from '../shared/types'
 import {
   addTrackBookmark,
+  addTrackToLocalPlaylist,
   addWaveBlacklist,
   closeDb,
   db,
@@ -90,6 +92,7 @@ import {
   unfollowArtist,
   updateLocalPlaylist,
   updateSettings,
+  upsertDaylistPlaylist,
   upsertTracks
 } from './db'
 import * as dz from './deezer'
@@ -99,6 +102,7 @@ import { applyEvent, moodMix, waveNext } from './recommend'
 import { generateArtistRadio, generateTrackRadio } from './trackRadio'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
 import { fetchLyrics, searchByLyrics } from './lyrics'
+import { normalizeTrackTitle, scoreTrackQuality, scoreDurationMatch } from './trackResolver'
 import {
   generateDjAlbum,
   generateDjSpeech,
@@ -165,6 +169,7 @@ import {
   offlineCacheDir,
   offlineCoversDir
 } from './offlineCache'
+import { APP_USER_MODEL_ID, getAppIconPath, getTrayIconImage } from './icon'
 import {
   hasValidImageMagicBytes,
   isAllowedAudioFile,
@@ -213,7 +218,7 @@ import {
 } from './yandexAuth'
 
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.wave.player')
+  app.setAppUserModelId(APP_USER_MODEL_ID)
 }
 app.setName('Wave')
 
@@ -289,6 +294,8 @@ let isQuitting = false
 let lastMiniState: MiniPlayerState | null = null
 let miniBounds: { x: number; y: number } | null = null
 let waveSupabaseAccessToken: string | null = null
+let windowHideTimer: ReturnType<typeof setTimeout> | undefined
+const WINDOW_HIDDEN_THRESHOLD_MS = 5000 // Clean cache after 5 seconds in background
 
 const ALLOWED_EXTERNAL_HOSTS = [
   't.me',
@@ -447,27 +454,26 @@ function clearCustomBgFiles(): void {
   }
 }
 
-function iconPath(): string | undefined {
-  if (process.platform === 'win32') {
-    const ico = app.isPackaged
-      ? join(process.resourcesPath, 'icon.ico')
-      : join(app.getAppPath(), 'build', 'icon.ico')
-    if (existsSync(ico)) return ico
+function sendToMain(channel: string, ...args: unknown[]): void {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    win.webContents.send(channel, ...args)
   }
-  const p = app.isPackaged
-    ? join(process.resourcesPath, 'icon.png')
-    : join(app.getAppPath(), 'resources', 'icon.png')
-  return existsSync(p) ? p : undefined
+}
+
+function sendToMini(channel: string, ...args: unknown[]): void {
+  if (miniWin && !miniWin.isDestroyed() && !miniWin.webContents.isDestroyed()) {
+    miniWin.webContents.send(channel, ...args)
+  }
 }
 
 function closeMiniPlayer(restoreMain = true): void {
   const mw = miniWin
   miniWin = null
   if (mw && !mw.isDestroyed()) {
-    mw.removeAllListeners('closed')
-    mw.close()
+    mw.removeAllListeners()
+    mw.destroy()
   }
-  win?.webContents.send('mini:open', false)
+  sendToMain('mini:open', false)
   if (restoreMain) showMainWindow()
 }
 
@@ -475,9 +481,9 @@ function showMainWindow(): void {
   if (miniWin && !miniWin.isDestroyed()) {
     const mw = miniWin
     miniWin = null
-    mw.removeAllListeners('closed')
-    mw.close()
-    win?.webContents.send('mini:open', false)
+    mw.removeAllListeners()
+    mw.destroy()
+    sendToMain('mini:open', false)
   }
   if (!win || win.isDestroyed()) {
     createWindow()
@@ -485,6 +491,7 @@ function showMainWindow(): void {
   if (!win) return
   if (win.isMinimized()) win.restore()
   if (!win.isVisible()) win.show()
+  sendToMain('win:hidden', false)
   win.moveTop()
   if (process.platform === 'win32') {
     win.setAlwaysOnTop(true)
@@ -496,30 +503,36 @@ function showMainWindow(): void {
   }
 }
 
-function openMiniPlayer(): void {
+const MINI_WIDTH = 350
+const MINI_HEIGHT = 116
+
+function openMiniPlayer(initialState?: MiniPlayerState): void {
+  if (initialState) {
+    lastMiniState = { ...initialState, alwaysOnTop: true }
+  }
   if (miniWin && !miniWin.isDestroyed()) {
     miniWin.show()
     miniWin.focus()
+    if (lastMiniState) sendToMini('mini:state', lastMiniState)
     win?.hide()
-    win?.webContents.send('mini:open', true)
+    sendToMain('mini:open', true)
     return
   }
 
   const wa = screen.getPrimaryDisplay().workArea
-  const width = 328
-  const height = 116
-  const x = miniBounds?.x ?? Math.max(wa.x + 12, wa.x + wa.width - width - 20)
-  const y = miniBounds?.y ?? Math.max(wa.y + 12, wa.y + wa.height - height - 20)
+  const x = miniBounds?.x ?? Math.max(wa.x + 12, wa.x + wa.width - MINI_WIDTH - 20)
+  const y = miniBounds?.y ?? Math.max(wa.y + 12, wa.y + wa.height - MINI_HEIGHT - 20)
 
-  miniWin = new BrowserWindow({
-    width,
-    height,
+  const mw = new BrowserWindow({
+    width: MINI_WIDTH,
+    height: MINI_HEIGHT,
     x,
     y,
-    minWidth: width,
-    maxWidth: width,
-    minHeight: height,
-    maxHeight: height,
+    minWidth: MINI_WIDTH,
+    maxWidth: MINI_WIDTH,
+    minHeight: MINI_HEIGHT,
+    maxHeight: MINI_HEIGHT,
+    show: false,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
@@ -530,7 +543,7 @@ function openMiniPlayer(): void {
     minimizable: false,
     fullscreenable: false,
     autoHideMenuBar: true,
-    icon: iconPath(),
+    icon: getAppIconPath(),
     title: 'Wave Mini',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -538,33 +551,46 @@ function openMiniPlayer(): void {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      backgroundThrottling: false
+      backgroundThrottling: true
     }
   })
+  miniWin = mw
 
-  miniWin.setMenuBarVisibility(false)
-  lockWindowNavigation(miniWin)
-  miniWin.setAlwaysOnTop(true, 'floating')
+  mw.setMenuBarVisibility(false)
+  lockWindowNavigation(mw)
+  mw.setAlwaysOnTop(true, 'floating')
   try {
-    miniWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    mw.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   } catch {
     /* ignore on unsupported OS */
   }
 
-  miniWin.on('move', () => {
-    if (miniWin && !miniWin.isDestroyed()) {
-      const b = miniWin.getBounds()
+  let shown = false
+  const revealMini = (): void => {
+    if (shown || mw.isDestroyed()) return
+    shown = true
+    mw.show()
+    mw.focus()
+  }
+  mw.once('ready-to-show', revealMini)
+  const fallbackShowTimer = setTimeout(revealMini, 700)
+
+  mw.on('move', () => {
+    if (!mw.isDestroyed()) {
+      const b = mw.getBounds()
       miniBounds = { x: b.x, y: b.y }
     }
   })
-  miniWin.webContents.on('did-finish-load', () => {
-    if (lastMiniState && miniWin && !miniWin.isDestroyed()) {
-      miniWin.webContents.send('mini:state', lastMiniState)
+  mw.webContents.on('did-finish-load', () => {
+    if (lastMiniState) {
+      sendToMini('mini:state', lastMiniState)
     }
+    sendToMain('mini:open', true)
   })
-  miniWin.on('closed', () => {
-    miniWin = null
-    win?.webContents.send('mini:open', false)
+  mw.on('closed', () => {
+    clearTimeout(fallbackShowTimer)
+    if (miniWin === mw) miniWin = null
+    sendToMain('mini:open', false)
     if (!isQuitting && win && !win.isDestroyed() && !win.isVisible()) {
       showMainWindow()
     }
@@ -573,18 +599,17 @@ function openMiniPlayer(): void {
   if (process.env['ELECTRON_RENDERER_URL']) {
     const base = process.env['ELECTRON_RENDERER_URL']
     const sep = base.includes('?') ? '&' : '?'
-    void miniWin.loadURL(`${base}${sep}mini=1`)
+    void mw.loadURL(`${base}${sep}mini=1`)
   } else {
-    void miniWin.loadFile(join(__dirname, '../renderer/index.html'), { query: { mini: '1' } })
+    void mw.loadFile(join(__dirname, '../renderer/index.html'), { query: { mini: '1' } })
   }
 
   win?.hide()
-  win?.webContents.send('mini:open', true)
+  sendToMain('mini:open', true)
 }
 
 function createTray(): void {
-  const p = iconPath()
-  const img = p ? nativeImage.createFromPath(p).resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
+  const img = getTrayIconImage()
   tray = new Tray(img)
   tray.setToolTip('Wave')
   tray.setContextMenu(
@@ -592,8 +617,8 @@ function createTray(): void {
       { label: 'Показать Wave', click: () => showMainWindow() },
       { label: 'Мини-плеер поверх окон', click: () => openMiniPlayer() },
       { type: 'separator' },
-      { label: 'Пауза / Воспроизвести', click: () => win?.webContents.send('media', 'play-pause') },
-      { label: 'Следующий трек', click: () => win?.webContents.send('media', 'next') },
+      { label: 'Пауза / Воспроизвести', click: () => sendToMain('media', 'play-pause') },
+      { label: 'Следующий трек', click: () => sendToMain('media', 'next') },
       { type: 'separator' },
       {
         label: 'Выход',
@@ -618,7 +643,7 @@ function createWindow(): void {
     titleBarStyle: 'hidden',
     backgroundColor: '#09090b',
     autoHideMenuBar: true,
-    icon: iconPath(),
+    icon: getAppIconPath(),
     title: 'Wave',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -631,19 +656,97 @@ function createWindow(): void {
   })
   win.setMenuBarVisibility(false)
   lockWindowNavigation(win)
-  win.on('maximize', () => win?.webContents.send('win:maximized', true))
-  win.on('unmaximize', () => win?.webContents.send('win:maximized', false))
-  win.on('minimize', () => win?.webContents.send('win:hidden', true))
-  win.on('hide', () => win?.webContents.send('win:hidden', true))
-  win.on('restore', () => win?.webContents.send('win:hidden', false))
-  win.on('show', () => win?.webContents.send('win:hidden', false))
+  
+  // Track window hidden state for cache cleanup and graphics optimization
+  win.on('maximize', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = undefined
+    win?.webContents.send('win:maximized', true)
+    win?.webContents.send('win:hidden', false)
+  })
+  win.on('unmaximize', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = undefined
+    win?.webContents.send('win:maximized', false)
+    win?.webContents.send('win:hidden', false)
+  })
+  win.on('minimize', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = setTimeout(() => {
+      // Safely clear non-essential caches after 5 seconds in background
+      try {
+        const settings = getSettings()
+        if (settings.suspendGraphicsInBackground) {
+          session.defaultSession.clearCache().catch(() => undefined)
+        }
+      } catch {
+        /* ignore */
+      }
+    }, WINDOW_HIDDEN_THRESHOLD_MS)
+    win?.webContents.send('win:hidden', true)
+  })
+  win.on('hide', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = setTimeout(() => {
+      try {
+        const settings = getSettings()
+        if (settings.suspendGraphicsInBackground) {
+          session.defaultSession.clearCache().catch(() => undefined)
+        }
+      } catch {
+        /* ignore */
+      }
+    }, WINDOW_HIDDEN_THRESHOLD_MS)
+    win?.webContents.send('win:hidden', true)
+  })
+  win.on('restore', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = undefined
+    win?.webContents.send('win:hidden', false)
+  })
+  win.on('show', () => {
+    clearTimeout(windowHideTimer)
+    windowHideTimer = undefined
+    win?.webContents.send('win:hidden', false)
+  })
   win.on('close', (e) => {
+    clearTimeout(windowHideTimer)
     if (!isQuitting && getSettings().minimizeToTray) {
       e.preventDefault()
       win?.hide()
     }
   })
-  if (process.env['ELECTRON_RENDERER_URL']) win.loadURL(process.env['ELECTRON_RENDERER_URL'])
+
+  // Auto-retry renderer URL load when the Vite dev server is not ready yet
+  // (fixes the black-screen startup race on Windows where localhost may
+  // initially resolve to the IPv6 ::1 listener before Vite binds 127.0.0.1).
+  let rendererLoadRetries = 0
+  const maxRendererLoadRetries = 5
+  const rendererUrl = process.env['ELECTRON_RENDERER_URL']
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    if (!rendererUrl || win?.isDestroyed()) return
+    if (rendererLoadRetries >= maxRendererLoadRetries) {
+      console.error(`[renderer] load failed permanently: ${errorCode} ${errorDescription} ${validatedURL}`)
+      return
+    }
+    rendererLoadRetries++
+    console.warn(`[renderer] load failed (${errorCode} ${errorDescription}), retry ${rendererLoadRetries}/${maxRendererLoadRetries}...`)
+    setTimeout(() => {
+      if (win && !win.isDestroyed() && rendererUrl) {
+        void win.loadURL(rendererUrl)
+      }
+    }, 500)
+  })
+
+  // Surface renderer console output (errors/warnings) into the main terminal
+  win.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (level >= 2) {
+      // 2 = warning, 3 = error
+      console.error(`[renderer ${level === 2 ? 'warn' : 'error'}] ${message} (${sourceId}:${line})`)
+    }
+  })
+
+  if (rendererUrl) win.loadURL(rendererUrl)
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
@@ -718,7 +821,34 @@ function registerSecurityHeaders(): void {
     "frame-ancestors 'none'"
   ].join('; ')
 
+  // CDN image origins that need CORS headers injected so the renderer canvas can read them
+  // (canvas taint check / color extraction via getImageData would fail otherwise)
+  const CDN_CORS_ORIGINS = [
+    'https://cdn-images.dzcdn.net/',
+    'https://e-cdns-images.dzcdn.net/',
+    'https://cdn.last.fm/',
+    'https://lastfm.freetls.fastly.net/',
+    'https://i.scdn.co/'
+  ]
+
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const isCdnImage = CDN_CORS_ORIGINS.some((origin) => details.url.startsWith(origin))
+    if (isCdnImage) {
+      // Inject CORS header so renderer/canvas can read image pixels without taint
+      const responseHeaders = { ...(details.responseHeaders ?? {}) }
+      // Remove any existing access-control-allow-origin headers to avoid duplication (e.g., '*, *' from Spotify CDN)
+      for (const key in responseHeaders) {
+        if (key.toLowerCase() === 'access-control-allow-origin') {
+          delete responseHeaders[key]
+        }
+      }
+      responseHeaders['Access-Control-Allow-Origin'] = ['*']
+      responseHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, OPTIONS']
+      responseHeaders['Access-Control-Expose-Headers'] = ['Content-Length, Content-Type']
+      callback({ responseHeaders })
+      return
+    }
+
     const isAppDoc = details.resourceType === 'mainFrame' && details.url.startsWith('file://')
     if (!isAppDoc) {
       callback({ cancel: false })
@@ -733,6 +863,46 @@ function registerSecurityHeaders(): void {
     })
   })
 }
+/**
+ * Strict matching verification for fallback search results.
+ * Returns true only if artist + title match well, duration ≈ expected, and no unwanted variants.
+ */
+function isStrictTrackMatch(
+  candidate: { artist?: string; title?: string; duration?: number },
+  expectedArtist: string,
+  expectedTitle: string,
+  expectedDuration?: number
+): boolean {
+  if (!candidate.artist || !candidate.title) return false
+
+  const normExpectedArtist = normalizeTrackTitle(expectedArtist)
+  const normExpectedTitle = normalizeTrackTitle(expectedTitle)
+  const normCandidateArtist = normalizeTrackTitle(candidate.artist)
+  const normCandidateTitle = normalizeTrackTitle(candidate.title)
+
+  // Require artist AND title to match (allow some flexibility but core must match)
+  const artistMatch = normCandidateArtist === normExpectedArtist || normCandidateArtist.includes(normExpectedArtist) || normExpectedArtist.includes(normCandidateArtist)
+  const titleMatch = normCandidateTitle === normExpectedTitle || normCandidateTitle.includes(normExpectedTitle) || normExpectedTitle.includes(normCandidateTitle)
+  if (!artistMatch || !titleMatch) return false
+
+  // Duration check: ±20 sec
+  if (expectedDuration && candidate.duration) {
+    const diff = Math.abs(candidate.duration - expectedDuration)
+    if (diff > 20) return false
+  }
+
+  // Reject unwanted variants (unless original had them)
+  const undesired = ['slowed', 'reverb', 'nightcore', '8d', 'karaoke', 'live', 'remix']
+  const originalHasTag = undesired.some((tag) => normalizeTrackTitle(expectedTitle).includes(tag))
+  if (!originalHasTag) {
+    const candidateHasTag = undesired.some((tag) => candidate.title!.toLowerCase().includes(tag))
+    if (candidateHasTag && scoreTrackQuality(candidate.title!) < -0.15) return false
+  }
+
+  return true
+}
+
+
 
 function registerProtocol(): void {
   protocol.handle('wave', async (req) => {
@@ -748,6 +918,11 @@ function registerProtocol(): void {
     }
     const u = new URL(req.url)
     try {
+      if (u.hostname === 'app-icon') {
+        const appIconPng = getAppIconPath('png')
+        if (!appIconPng) return new Response('not found', { status: 404 })
+        return serveFile(appIconPng, req)
+      }
       if (u.hostname === 'cover') {
         const rawName = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
         const safeCover = resolveSafeChildPath(coversDir(), rawName)
@@ -831,8 +1006,9 @@ function registerProtocol(): void {
       if (t.source === 'spotify') {
         if (getYandexToken()) {
           try {
-            const alt = await searchYandexTrack(t.artist, t.title)
-            if (alt) {
+            const altList = await searchYandexTracks(t.artist, t.title, 1)
+             const alt = altList.find((c) => isStrictTrackMatch(c, t.artist, t.title, t.duration))
+             if (alt) {
               const r = await fetchYandexStreamResponse(alt.id, rangeHdr, quality)
               if (r.ok || r.status === 206) {
                 win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'yandex' })
@@ -845,8 +1021,9 @@ function registerProtocol(): void {
         }
         if (getSoundCloudToken()) {
           try {
-            const scAlt = await searchSoundCloudTrack(t.artist, t.title)
-            if (scAlt) {
+            const scAltList = await searchSoundCloudTracks(t.artist, t.title, 1)
+             const scAlt = scAltList.find((c) => isStrictTrackMatch(c, t.artist, t.title, t.duration))
+             if (scAlt) {
               const r = await fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr)
               if (r.ok || r.status === 206) {
                 win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'soundcloud' })
@@ -945,7 +1122,11 @@ function registerIpc(): void {
     upsertTracks([safeTrack])
     const cur = db().prepare('SELECT liked FROM tracks WHERE id=?').get(safeTrack.id) as { liked: number }
     const next = cur.liked ? 0 : 1
-    db().prepare('UPDATE tracks SET liked=? WHERE id=?').run(next, safeTrack.id)
+    if (next) {
+      db().prepare('UPDATE tracks SET liked=1, added_at=? WHERE id=?').run(Date.now(), safeTrack.id)
+    } else {
+      db().prepare('UPDATE tracks SET liked=0 WHERE id=?').run(safeTrack.id)
+    }
     if (next) void applyEvent(getTrack(safeTrack.id) ?? safeTrack, 'like')
     const crossSync = getSettings().crossSyncLikes
     // Always sync native service; if Cross-Sync bridge is enabled, sync to BOTH connected services!
@@ -1218,11 +1399,30 @@ function registerIpc(): void {
     if (!Number.isSafeInteger(cleanId) || cleanId <= 0) return []
     return getLocalPlaylistTracks(cleanId)
   })
+  h('playlists:save-recommended', async (id: number) => {
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Некорректный плейлист Deezer')
+    const source = `https://www.deezer.com/playlist/${id}`
+    const existing = () => listLocalPlaylists().find((pl) => pl.sourceUrl === source)
+    const saved = existing()
+    if (saved) return saved
+    const { title, description, cover, tracks } = await dz.recommendedPlaylist(id)
+    if (!tracks.length) throw new Error('Не удалось загрузить треки плейлиста')
+    return existing() ?? db().transaction(() => {
+      const created = saveLocalPlaylist(title, tracks, source, description)
+      return (cover && updateLocalPlaylist(created.id, { title, description, cover })) || created
+    })()
+  })
   h('createLocalPlaylist', (title: string, tracks: Track[], description = '') => {
     const safeTracks = sanitizeRendererTracks(Array.isArray(tracks) ? tracks : [])
     const cleanTitle = (typeof title === 'string' ? title : '').trim().slice(0, 80) || 'Мой плейлист'
     const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 250) : ''
     return saveLocalPlaylist(cleanTitle, safeTracks, 'local', cleanDesc)
+  })
+  h('daylist:upsert', (title: string, tracks: Track[], description = '', daylistMeta?: { timeOfDay: string; lastUpdated: number; nextUpdateAt: number }) => {
+    const safeTracks = sanitizeRendererTracks(Array.isArray(tracks) ? tracks : [])
+    const cleanTitle = (typeof title === 'string' ? title : '').trim().slice(0, 80) || 'Daylist'
+    const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 250) : ''
+    return upsertDaylistPlaylist(cleanTitle, safeTracks, cleanDesc, daylistMeta)
   })
   h('playlists:pick-cover', async () => {
     if (!win) return null
@@ -1343,6 +1543,13 @@ function registerIpc(): void {
   }
   h('playlists:delete', handleDeletePlaylist)
   h('deleteLocalPlaylist', handleDeletePlaylist)
+  h('playlists:add-track', (playlistId: number, track: Track) => {
+    const safeTrack = sanitizeRendererTracks([track])[0]
+    if (!Number.isSafeInteger(playlistId) || playlistId <= 0 || !safeTrack) {
+      throw new Error('Некорректный плейлист или трек')
+    }
+    return addTrackToLocalPlaylist(playlistId, safeTrack)
+  })
   h('playlists:remove-track', (playlistId: number, trackId: string) => {
     const cleanId = Math.round(Number(playlistId) || 0)
     const cleanTrackId = String(trackId ?? '').trim()
@@ -1367,10 +1574,37 @@ function registerIpc(): void {
       fans: Number(artist.fans) || 0
     })
   })
-  h('artist:get-page', async (ref: { artistId?: number; artistName?: string }) => {
-    const fallbackProviderSearch = async (artistName: string): Promise<Track[]> => {
+  const artistControllers = new Map<string, AbortController>()
+
+  const abortArtistControllers = (requestId?: string): void => {
+    if (requestId) {
+      const ctrl = artistControllers.get(requestId)
+      if (ctrl) {
+        ctrl.abort()
+        artistControllers.delete(requestId)
+      }
+      return
+    }
+    for (const ctrl of artistControllers.values()) ctrl.abort()
+    artistControllers.clear()
+  }
+
+  const getLocalTracksForArtist = (artistId?: number, artistName?: string): Track[] => {
+    const cleanName = (artistName || '').trim()
+    if (!artistId && !cleanName) return []
+    const rows = db()
+      .prepare(
+        "SELECT * FROM tracks WHERE source='local' OR liked=1 OR cached_path IS NOT NULL ORDER BY added_at DESC, title"
+      )
+      .all()
+      .map(toTrack)
+    return rows.filter((tr) => dz.doesTrackMatchArtist(tr, artistId ?? null, cleanName, false))
+  }
+
+  const buildArtistFallbackSearch = (signal?: AbortSignal) => {
+    return async (artistName: string): Promise<Track[]> => {
       const clean = artistName.trim()
-      if (!clean) return []
+      if (!clean || signal?.aborted) return []
       const collected: Track[] = []
       const seenIds = new Set<string>()
       const addMatched = (candidates: Track[], allowTitleMatch = false): void => {
@@ -1383,38 +1617,120 @@ function registerIpc(): void {
         }
       }
 
-      if (getYandexToken()) {
+      if (!signal?.aborted && getYandexToken()) {
         const ymHits = await searchYandexTracks(clean, '', 25).catch(() => [])
         addMatched(ymHits, false)
       }
-      if (collected.length < 5 && getSpotifyStatus().connected) {
+      if (!signal?.aborted && collected.length < 15 && getSpotifyStatus().connected) {
         const spHits = await searchSpotifyTracks(clean, '', 25).catch(() => [])
         addMatched(spHits, false)
       }
-      if (collected.length < 5 && getSoundCloudToken()) {
+      if (!signal?.aborted && collected.length < 15 && getSoundCloudToken()) {
         const scHits = await searchSoundCloudTracks(clean, '', 25).catch(() => [])
         addMatched(scHits, false)
       }
-      if (collected.length < 5) {
+      if (!signal?.aborted && collected.length < 15) {
         const ytHits = await yt.searchYoutube(clean).catch(() => [])
         addMatched(ytHits, true)
       }
       return collected
     }
+  }
 
-    const safeArtistId =
-      ref?.artistId !== undefined && Number.isSafeInteger(Math.round(Number(ref.artistId))) && Math.round(Number(ref.artistId)) > 0
-        ? Math.round(Number(ref.artistId))
-        : undefined
-    const safeArtistName = typeof ref?.artistName === 'string' ? ref.artistName.trim().slice(0, 160) : undefined
-    const data = await dz.fetchArtistPage({ artistId: safeArtistId, artistName: safeArtistName }, fallbackProviderSearch)
-    if (!data) return null
-    return {
-      artist: data.artist,
-      topTracks: hydrateTracks(data.topTracks),
-      relatedArtists: data.relatedArtists
-    }
+  h('artist:cancel', (requestId?: string) => {
+    abortArtistControllers(typeof requestId === 'string' && requestId.trim() ? requestId.trim() : undefined)
   })
+
+  h(
+    'artist:get-page',
+    async (ref: { artistId?: number; artistName?: string; requestId?: string; pageSize?: number }) => {
+      // Abort any previous in-flight artist page / load-more requests immediately
+      abortArtistControllers()
+      const reqId = typeof ref?.requestId === 'string' && ref.requestId.trim() ? ref.requestId.trim() : `page:${Date.now()}`
+      const controller = new AbortController()
+      artistControllers.set(reqId, controller)
+
+      const safeArtistId =
+        ref?.artistId !== undefined &&
+        Number.isSafeInteger(Math.round(Number(ref.artistId))) &&
+        Math.round(Number(ref.artistId)) > 0
+          ? Math.round(Number(ref.artistId))
+          : undefined
+      const safeArtistName = typeof ref?.artistName === 'string' ? ref.artistName.trim().slice(0, 160) : undefined
+      const safePageSize =
+        ref?.pageSize !== undefined ? Math.max(20, Math.min(60, Math.round(Number(ref.pageSize) || 40))) : 40
+
+      try {
+        const localTracks = getLocalTracksForArtist(safeArtistId, safeArtistName)
+        const data = await dz.fetchArtistPage(
+          { artistId: safeArtistId, artistName: safeArtistName, pageSize: safePageSize },
+          {
+            fallbackProviderSearch: buildArtistFallbackSearch(controller.signal),
+            localTracks,
+            signal: controller.signal
+          }
+        )
+        if (controller.signal.aborted || !data) return null
+        return {
+          artist: data.artist,
+          topTracks: hydrateTracks(data.topTracks),
+          relatedArtists: data.relatedArtists,
+          hasMore: data.hasMore,
+          nextOffset: data.nextOffset,
+          totalTracks: data.totalTracks,
+          localTracksCount: data.localTracksCount
+        }
+      } finally {
+        if (artistControllers.get(reqId) === controller) {
+          artistControllers.delete(reqId)
+        }
+      }
+    }
+  )
+
+  h(
+    'artist:get-tracks-page',
+    async (ref: { artistId?: number; artistName?: string; offset: number; limit?: number; requestId?: string }) => {
+      const reqId = typeof ref?.requestId === 'string' && ref.requestId.trim() ? ref.requestId.trim() : `more:${Date.now()}`
+      const controller = new AbortController()
+      artistControllers.set(reqId, controller)
+
+      const safeArtistId =
+        ref?.artistId !== undefined &&
+        Number.isSafeInteger(Math.round(Number(ref.artistId))) &&
+        Math.round(Number(ref.artistId)) > 0
+          ? Math.round(Number(ref.artistId))
+          : undefined
+      const safeArtistName = typeof ref?.artistName === 'string' ? ref.artistName.trim().slice(0, 160) : undefined
+      const safeOffset = Math.max(0, Math.round(Number(ref?.offset) || 0))
+      const safeLimit = Math.max(20, Math.min(60, Math.round(Number(ref?.limit) || 40)))
+
+      try {
+        const localTracks = getLocalTracksForArtist(safeArtistId, safeArtistName)
+        const page = await dz.fetchArtistTracksPage(
+          { artistId: safeArtistId, artistName: safeArtistName, offset: safeOffset, limit: safeLimit },
+          {
+            fallbackProviderSearch: buildArtistFallbackSearch(controller.signal),
+            localTracks,
+            signal: controller.signal
+          }
+        )
+        if (controller.signal.aborted) {
+          return { tracks: [], hasMore: false, nextOffset: safeOffset, total: safeOffset }
+        }
+        return {
+          tracks: hydrateTracks(page.tracks),
+          hasMore: page.hasMore,
+          nextOffset: page.nextOffset,
+          total: page.total
+        }
+      } finally {
+        if (artistControllers.get(reqId) === controller) {
+          artistControllers.delete(reqId)
+        }
+      }
+    }
+  )
   h('artists:get-followed', () => listFollowedArtists())
   h('artists:follow', (artist: ArtistSummary | { id?: string | number; name: string; picture?: string; pictureUrl?: string; fans?: number }) =>
     followArtist(artist)
@@ -1464,21 +1780,49 @@ function registerIpc(): void {
     if (enabled) openMiniPlayer()
     else closeMiniPlayer(true)
   })
-  h('openMiniPlayer', () => openMiniPlayer())
+  h('openMiniPlayer', (initialState?: MiniPlayerState) => openMiniPlayer(initialState))
   h('closeMiniPlayer', (restoreMain = true) => closeMiniPlayer(restoreMain))
-  h('miniGetState', () => lastMiniState)
+  h('miniGetState', () => {
+    sendToMain('mini:open', true)
+    return lastMiniState
+  })
   ipcMain.on('mini:state', (_e, state: MiniPlayerState) => {
-    lastMiniState = state
-    if (miniWin && !miniWin.isDestroyed()) {
-      miniWin.webContents.send('mini:state', state)
+    lastMiniState = {
+      ...state,
+      alwaysOnTop: miniWin && !miniWin.isDestroyed() ? miniWin.isAlwaysOnTop() : (state.alwaysOnTop ?? true)
+    }
+    sendToMini('mini:state', lastMiniState)
+  })
+  ipcMain.on('mini:progress', (_e, tick: MiniProgressTick) => {
+    if (!tick || typeof tick !== 'object') return
+    if (lastMiniState) {
+      lastMiniState = {
+        ...lastMiniState,
+        progress: tick.progress,
+        duration: tick.duration,
+        playing: tick.playing,
+        ...(tick.loading !== undefined ? { loading: tick.loading } : {})
+      }
+    }
+    if (miniWin && !miniWin.isDestroyed() && miniWin.isVisible()) {
+      sendToMini('mini:progress', tick)
     }
   })
   h('miniSendCommand', (cmd: MiniPlayerCommand) => {
-    if (cmd.type === 'restore') {
+    if (cmd.type === 'restore' || cmd.type === 'restoreWindow') {
       closeMiniPlayer(true)
       return
     }
-    win?.webContents.send('mini:command', cmd)
+    if (cmd.type === 'togglePin') {
+      if (miniWin && !miniWin.isDestroyed()) {
+        const nextPin = !miniWin.isAlwaysOnTop()
+        miniWin.setAlwaysOnTop(nextPin, 'floating')
+        lastMiniState = lastMiniState ? { ...lastMiniState, alwaysOnTop: nextPin } : lastMiniState
+        if (lastMiniState) sendToMini('mini:state', lastMiniState)
+      }
+      return
+    }
+    sendToMain('mini:command', cmd)
   })
   h('winMinimize', () => win?.minimize())
   h('winToggleMaximize', () => {
@@ -1488,6 +1832,7 @@ function registerIpc(): void {
   })
   h('winClose', () => win?.close())
   h('winIsMaximized', () => Boolean(win?.isMaximized()))
+  h('winIsHidden', () => Boolean(!win || win.isDestroyed() || win.isMinimized() || !win.isVisible()))
   h('download', async (t: Track) => {
     const safeTrack = sanitizeRendererTracks([t])[0]
     if (!safeTrack) return false

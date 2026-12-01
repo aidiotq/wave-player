@@ -72,40 +72,27 @@ import type {
 import { EQ_LABELS, EQ_PRESETS, fmt, getAnalyser } from './audio'
 import { PlaylistContextMenu } from './PlaylistModals'
 import { getCustomBgUrl, getOfflineTrackKey, useStore, type AbLoopState } from './store'
+import {
+  dedupeTrackResults,
+  getTrackDedupeKey,
+  matchesTrackSearchQuery,
+  scoreLocalTrackMatch
+} from './trackSearchUtils'
 
 export function CustomBackground() {
   const settings = useStore((s) => s.settings)
-  const [hidden, setHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
+  const windowHidden = useStore((s) => s.windowHidden)
   const [broken, setBroken] = useState(false)
 
   const bgUrl = getCustomBgUrl(settings)
-  const active = Boolean(settings.customBgEnabled && bgUrl && !broken)
+  const active = Boolean(settings.customBgEnabled && !settings.gameModeEnabled && bgUrl && !broken)
 
   useEffect(() => {
     setBroken(false)
   }, [bgUrl])
 
-  useEffect(() => {
-    let docHidden = document.hidden
-    let winHidden = false
-    const sync = (): void => setHidden(docHidden || winHidden)
-    const onVis = (): void => {
-      docHidden = document.hidden
-      sync()
-    }
-    document.addEventListener('visibilitychange', onVis)
-    const unsubWin = window.api.onWindowHidden((isHidden) => {
-      winHidden = isHidden
-      sync()
-    })
-    return () => {
-      document.removeEventListener('visibilitychange', onVis)
-      unsubWin()
-    }
-  }, [])
-
   if (!active) return null
-  const shouldPause = Boolean(settings.customBgPauseOnHide && hidden)
+  const shouldPause = Boolean(windowHidden)
 
   return (
     <div
@@ -346,38 +333,6 @@ function TopProfileMenuPopover({
 
         <button
           type="button"
-          onClick={() => {
-            onClose()
-            openDjChatWithFocus()
-          }}
-          className="w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-zinc-200 hover:text-white hover:bg-white/8 transition-all active:scale-[0.99]"
-        >
-          <span className="flex items-center gap-2.5 min-w-0">
-            <Radio size={15} className="text-[#00F5D4] shrink-0" />
-            <span className="truncate">Чат AI Диджея</span>
-          </span>
-          {djSpeaking && (
-            <span className="px-1.5 py-0.5 rounded-full bg-[#00F5D4]/20 text-[#00F5D4] text-[10px] font-bold shrink-0">
-              В эфире
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => go('settings')}
-          className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
-            view === 'settings'
-              ? 'bg-white/12 text-white'
-              : 'text-zinc-200 hover:text-white hover:bg-white/8'
-          }`}
-        >
-          <Sparkles size={15} className="text-violet-400 shrink-0" />
-          <span className="truncate">AI Диджей (настройки)</span>
-        </button>
-
-        <button
-          type="button"
           onClick={() => go('settings')}
           className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
             view === 'settings'
@@ -609,6 +564,7 @@ export function TitleBar() {
   const [maximized, setMaximized] = useState(false)
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
   const [supportOpen, setSupportOpen] = useState(false)
+  const [logoFailed, setLogoFailed] = useState(false)
   const profileBtnRef = useRef<HTMLButtonElement>(null)
   const {
     view,
@@ -672,10 +628,26 @@ export function TitleBar() {
           <button
             type="button"
             onClick={() => setView('home')}
-            className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#1ED760] to-[#00F5D4] text-black flex items-center justify-center shadow-[0_0_14px_rgba(30,215,96,0.45)] hover:brightness-110 active:scale-95 transition-all shrink-0 mr-1"
+            className="w-8 h-8 rounded-xl overflow-hidden flex items-center justify-center shadow-[0_0_14px_rgba(30,215,96,0.35)] hover:brightness-110 active:scale-95 transition-all shrink-0 mr-1 bg-zinc-900"
             title="Wave — Главная"
           >
-            <Music2 size={16} strokeWidth={2.5} />
+            {!logoFailed ? (
+              <img
+                src="wave://app-icon"
+                alt="Wave"
+                draggable={false}
+                onError={() => setLogoFailed(true)}
+                className="w-8 h-8 object-cover"
+              />
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-5 h-5 text-[#1ED760]" fill="currentColor" aria-hidden="true">
+                <rect x="2" y="10" width="2.4" height="4" rx="1.2" />
+                <rect x="6" y="6" width="2.4" height="12" rx="1.2" />
+                <rect x="10.8" y="3" width="2.4" height="18" rx="1.2" />
+                <rect x="15.6" y="7" width="2.4" height="10" rx="1.2" />
+                <rect x="19.6" y="10" width="2.4" height="4" rx="1.2" />
+              </svg>
+            )}
           </button>
 
           <button
@@ -1552,26 +1524,34 @@ function SupportModal({ onClose }: { onClose: () => void }) {
 function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
   const { current, liked, localPlaylists, createLocalPlaylist, setView } = useStore()
   const [title, setTitle] = useState(() => `Мой плейлист #${localPlaylists.length + 1}`)
-  const [libraryTracks, setLibraryTracks] = useState<Track[]>([])
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(current ? [current.id] : []))
+  const [allLibraryTracks, setAllLibraryTracks] = useState<Track[]>([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [remoteResults, setRemoteResults] = useState<Track[]>([])
+  const [remoteLoading, setRemoteLoading] = useState(false)
+  const [remoteError, setRemoteError] = useState(false)
+  const [selectedTracks, setSelectedTracks] = useState<Track[]>(() => (current ? [current] : []))
   const [saving, setSaving] = useState(false)
+  const searchAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
+    let alive = true
     void window.api
       .library()
       .then((all) => {
-        const favs = all.filter((t) => liked.has(t.id))
-        const pool = favs.length ? favs : all.slice(0, 40)
-        if (current && !pool.some((t) => t.id === current.id)) {
-          setLibraryTracks([current, ...pool])
+        if (!alive) return
+        if (current && !all.some((t) => t.id === current.id)) {
+          setAllLibraryTracks([current, ...all])
         } else {
-          setLibraryTracks(pool)
+          setAllLibraryTracks(all)
         }
       })
       .catch(() => {
-        if (current) setLibraryTracks([current])
+        if (alive && current) setAllLibraryTracks([current])
       })
-  }, [current, liked])
+    return () => {
+      alive = false
+    }
+  }, [current])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -1581,12 +1561,87 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const toggleTrack = (id: string): void => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
+  // Debounced external catalog search with AbortController cancellation
+  useEffect(() => {
+    const trimmed = searchQuery.trim()
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort()
+      searchAbortRef.current = null
+    }
+    if (!trimmed) {
+      setRemoteResults([])
+      setRemoteLoading(false)
+      setRemoteError(false)
+      return
+    }
+
+    const controller = new AbortController()
+    searchAbortRef.current = controller
+    setRemoteLoading(true)
+    setRemoteError(false)
+
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      void window.api
+        .search(trimmed, { limit: 25 })
+        .then((res) => {
+          if (controller.signal.aborted) return
+          setRemoteResults([...(res.deezer ?? []), ...(res.youtube ?? [])])
+          setRemoteLoading(false)
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return
+          setRemoteResults([])
+          setRemoteError(true)
+          setRemoteLoading(false)
+        })
+    }, 350)
+
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [searchQuery])
+
+  const selectedIdSet = useMemo(() => new Set(selectedTracks.map((t) => t.id)), [selectedTracks])
+  const selectedKeySet = useMemo(() => new Set(selectedTracks.map((t) => getTrackDedupeKey(t))), [selectedTracks])
+  const libraryIdSet = useMemo(() => new Set(allLibraryTracks.map((t) => t.id)), [allLibraryTracks])
+
+  const isSelected = (tr: Track): boolean =>
+    selectedIdSet.has(tr.id) || selectedKeySet.has(getTrackDedupeKey(tr))
+
+  const quickSuggestions = useMemo(() => {
+    const favs = allLibraryTracks.filter((t) => liked.has(t.id))
+    const base = favs.length ? favs : allLibraryTracks.slice(0, 40)
+    const pool = current && !base.some((t) => t.id === current.id) ? [current, ...base] : base
+    return dedupeTrackResults(pool).slice(0, 60)
+  }, [allLibraryTracks, liked, current])
+
+  const localMatches = useMemo(() => {
+    const trimmed = searchQuery.trim()
+    if (!trimmed) return []
+    return allLibraryTracks
+      .filter((t) => matchesTrackSearchQuery(t, trimmed))
+      .sort(
+        (a, b) =>
+          scoreLocalTrackMatch({ ...b, liked: liked.has(b.id) }, trimmed) -
+          scoreLocalTrackMatch({ ...a, liked: liked.has(a.id) }, trimmed)
+      )
+  }, [allLibraryTracks, searchQuery, liked])
+
+  const displayTracks = useMemo(() => {
+    if (!searchQuery.trim()) return quickSuggestions
+    return dedupeTrackResults([...localMatches, ...remoteResults]).slice(0, 80)
+  }, [searchQuery, quickSuggestions, localMatches, remoteResults])
+
+  const toggleTrack = (track: Track): void => {
+    const trackKey = getTrackDedupeKey(track)
+    setSelectedTracks((prev) => {
+      const exists = prev.some((t) => t.id === track.id || getTrackDedupeKey(t) === trackKey)
+      if (exists) {
+        return prev.filter((t) => t.id !== track.id && getTrackDedupeKey(t) !== trackKey)
+      }
+      return [...prev, track]
     })
   }
 
@@ -1595,8 +1650,7 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
     if (!title.trim() || saving) return
     setSaving(true)
     try {
-      const chosen = libraryTracks.filter((t) => selectedIds.has(t.id))
-      const created = await createLocalPlaylist(title.trim(), chosen)
+      const created = await createLocalPlaylist(title.trim(), selectedTracks)
       if (created) {
         setView('library')
         onClose()
@@ -1606,6 +1660,8 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const hasQuery = Boolean(searchQuery.trim())
+
   return createPortal(
     <div
       onClick={onClose}
@@ -1614,7 +1670,7 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
       <form
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
-        className="wave-glass-modal w-full max-w-md bg-zinc-900/92 backdrop-blur-2xl border border-white/15 rounded-2xl p-5 shadow-2xl flex flex-col gap-4 max-h-[85vh]"
+        className="wave-glass-modal w-full max-w-lg bg-zinc-900/92 backdrop-blur-2xl border border-white/15 rounded-2xl p-5 shadow-2xl flex flex-col gap-3.5 max-h-[88vh]"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -1650,38 +1706,89 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="flex flex-col gap-2 min-h-0 flex-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-zinc-400">
-              Добавить любимые треки ({selectedIds.size} выбрано)
-            </span>
-            {libraryTracks.length > 0 && (
+          <div className="relative">
+            <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Поиск треков по автору или названию (библиотека + каталог)..."
+              aria-label="Поиск треков по автору и названию"
+              className="w-full bg-black/45 border border-white/15 focus:border-[#00F5D4]/60 rounded-xl pl-9 pr-8 py-2 text-xs text-white placeholder:text-zinc-500 outline-none transition-colors"
+            />
+            {searchQuery && (
               <button
                 type="button"
-                onClick={() =>
-                  setSelectedIds((prev) =>
-                    prev.size === libraryTracks.length ? new Set() : new Set(libraryTracks.map((t) => t.id))
-                  )
-                }
-                className="text-[11px] font-semibold text-[#00F5D4] hover:underline"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-all"
+                title="Очистить поиск"
               >
-                {selectedIds.size === libraryTracks.length ? 'Снять всё' : `Выбрать все (${libraryTracks.length})`}
+                <X size={13} />
               </button>
             )}
           </div>
 
-          <div className="flex flex-col gap-1 overflow-y-auto max-h-56 pr-1">
-            {libraryTracks.length === 0 ? (
-              <div className="rounded-xl bg-black/30 border border-white/5 px-3 py-4 text-center text-xs text-zinc-400">
-                Пока нет сохранённых треков — можно создать пустой плейлист и наполнить позже.
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[11px] font-semibold text-zinc-400 flex items-center gap-1.5">
+              <span>
+                {hasQuery ? 'Результаты поиска' : 'Быстрый выбор (избранное)'} ·{' '}
+                <b className="text-white">{selectedTracks.length}</b> выбрано
+              </span>
+              {remoteLoading && (
+                <span className="inline-flex items-center gap-1 text-[#00F5D4]">
+                  <Loader2 size={11} className="animate-spin" /> каталог…
+                </span>
+              )}
+            </span>
+            <div className="flex items-center gap-2.5">
+              {selectedTracks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedTracks([])}
+                  className="text-[11px] font-semibold text-zinc-400 hover:text-rose-300 transition-colors"
+                >
+                  Снять выбор
+                </button>
+              )}
+              {!hasQuery && quickSuggestions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedTracks((prev) =>
+                      prev.length >= quickSuggestions.length ? [] : dedupeTrackResults(quickSuggestions)
+                    )
+                  }
+                  className="text-[11px] font-semibold text-[#00F5D4] hover:underline"
+                >
+                  {selectedTracks.length >= quickSuggestions.length
+                    ? 'Снять всё'
+                    : `Выбрать все (${quickSuggestions.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1 overflow-y-auto max-h-64 pr-1">
+            {displayTracks.length === 0 ? (
+              <div className="rounded-xl bg-black/30 border border-white/5 px-3 py-5 text-center text-xs text-zinc-400">
+                {remoteLoading
+                  ? 'Ищем треки в каталоге…'
+                  : hasQuery
+                    ? remoteError
+                      ? 'Не удалось получить результаты из каталога. Попробуйте другой запрос.'
+                      : `По запросу «${searchQuery.trim()}» ничего не найдено.`
+                    : 'Пока нет сохранённых треков — введите автора или название выше, либо создайте пустой плейлист.'}
               </div>
             ) : (
-              libraryTracks.slice(0, 60).map((tr) => {
-                const checked = selectedIds.has(tr.id)
+              displayTracks.map((tr) => {
+                const checked = isSelected(tr)
+                const isInLib = libraryIdSet.has(tr.id)
+                const isFav = liked.has(tr.id)
                 return (
                   <button
                     key={tr.id}
                     type="button"
-                    onClick={() => toggleTrack(tr.id)}
+                    onClick={() => toggleTrack(tr)}
                     className={`w-full text-left px-2.5 py-1.5 rounded-xl border flex items-center gap-2.5 transition-all ${
                       checked
                         ? 'bg-accent/15 border-accent/35 text-white'
@@ -1700,6 +1807,15 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
                       <div className="text-xs font-semibold truncate">{tr.title}</div>
                       <div className="text-[11px] text-zinc-400 truncate">{tr.artist}</div>
                     </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isFav && <Heart size={11} className="fill-accent text-accent" />}
+                      {isInLib && !isFav && (
+                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-[9.5px] font-semibold text-zinc-300">
+                          Медиатека
+                        </span>
+                      )}
+                      <SourceBadge source={tr.source} compact />
+                    </div>
                   </button>
                 )
               })
@@ -1707,7 +1823,7 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 pt-1">
+        <div className="flex items-center justify-end gap-2 pt-1 border-t border-white/10">
           <button
             type="button"
             onClick={onClose}
@@ -1721,7 +1837,7 @@ function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
             className="px-5 py-2 rounded-full bg-accent hover:bg-[#1ed760] disabled:opacity-45 text-black text-xs font-extrabold active:scale-95 transition-all shadow-[0_6px_20px_rgba(30,215,96,0.35)] flex items-center gap-1.5"
           >
             {saving && <Loader2 size={13} className="animate-spin" />}
-            Создать плейлист
+            Создать плейлист{selectedTracks.length > 0 ? ` (${selectedTracks.length})` : ''}
           </button>
         </div>
       </form>
@@ -2151,7 +2267,7 @@ export function Sidebar() {
     return matched
   }, [libFilter, offlineTracks, normalizedQuery, sortMode])
 
-  const isLikedActive = view === 'library' && libraryTab === 'liked' && openedLocalPlaylistId == null
+  const isLikedActive = view === 'liked' && openedLocalPlaylistId == null
   const isDownloadsActive = view === 'downloads'
   const filterPills: { id: Exclude<SidebarLibFilter, 'all'>; label: string }[] = [
     { id: 'playlists', label: 'Плейлисты' },
@@ -2177,6 +2293,16 @@ export function Sidebar() {
               aria-label="Развернуть медиатеку"
             >
               <PanelLeftOpen size={18} />
+            <button
+              type="button"
+              onClick={() => openLibraryTab('all')}
+              className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-cyan-500 text-white flex items-center justify-center active:scale-95 transition-all shadow-md hover:scale-105"
+              title="Открыть Мою медиатеку"
+              aria-label="Медиатека"
+            >
+              <Library size={18} />
+            </button>
+
             </button>
             <button
               ref={createBtnRef}
@@ -2341,11 +2467,29 @@ export function Sidebar() {
             sidebarCollapsed ? 'px-2 py-2.5 flex flex-col items-center gap-2' : 'p-2 flex flex-col gap-1'
           }`}
         >
+          {/* Pinned: Моя медиатека (clickable pinned header above Liked) */}
+          {!sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={() => openLibraryTab('all')}
+              className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-xl text-left border border-transparent hover:bg-white/6 transition-all active:scale-[0.98] group mb-1"
+              title="Открыть всю медиатеку — Плейлисты & Исполнители"
+            >
+              <span className="w-11 h-11 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-500 text-white flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform">
+                <Library size={18} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-semibold truncate text-white">Моя медиатека</div>
+                <div className="text-[11px] text-zinc-400 truncate mt-0.5">Плейлисты &amp; Исполнители</div>
+              </div>
+            </button>
+          )}
+
           {/* Pinned: Любимые треки */}
           {showLikedPinned && (
             <button
               type="button"
-              onClick={() => openLibraryTab('liked')}
+              onClick={() => setView('liked')}
               title={`Любимые треки · ${liked.size} ${pluralTracksRu(liked.size)}`}
               className={`group flex items-center transition-all active:scale-[0.98] border ${
                 sidebarCollapsed
@@ -3125,30 +3269,62 @@ export const TrackList = memo(function TrackList({
 
 export function Visualizer() {
   const ref = useRef<HTMLCanvasElement>(null)
+  const playing = useStore((s) => s.playing)
+  const windowHidden = useStore((s) => s.windowHidden)
+  const gameModeEnabled = useStore((s) => s.settings.gameModeEnabled)
+
+  const active = playing && !windowHidden && !gameModeEnabled
+
   useEffect(() => {
-    let raf = 0
-    const c = ref.current!
-    const g = c.getContext('2d')!
-    const grad = g.createLinearGradient(0, c.height, 0, 0)
+    const c = ref.current
+    if (!c) return
+    const g = c.getContext('2d')
+    if (!g) return
+    const w = c.width
+    const h = c.height
+    const n = 34
+    const bw = w / n
+    const barW = Math.max(2, bw - 2)
+
+    const drawIdle = (): void => {
+      g.clearRect(0, 0, w, h)
+      g.fillStyle = 'rgba(255,255,255,0.16)'
+      for (let i = 0; i < n; i++) {
+        g.fillRect(i * bw + 1, h - 3, barW, 3)
+      }
+    }
+
+    if (!active) {
+      drawIdle()
+      return
+    }
+
+    const grad = g.createLinearGradient(0, h, 0, 0)
     grad.addColorStop(0, '#1DB954')
     grad.addColorStop(0.55, '#00F5D4')
     grad.addColorStop(1, '#E0FFFF')
 
-    const draw = (): void => {
+    let raf = 0
+    let lastDraw = 0
+    let data: Uint8Array | null = null
+
+    const draw = (now: number): void => {
       raf = requestAnimationFrame(draw)
+      if (now - lastDraw < 32) return
+      lastDraw = now
+
       const a = getAnalyser()
-      const w = c.width
-      const h = c.height
       g.clearRect(0, 0, w, h)
-      const n = 34
-      const data = new Uint8Array(a ? a.frequencyBinCount : n)
-      a?.getByteFrequencyData(data)
-      const bw = w / n
+      const binCount = a ? a.frequencyBinCount : n
+      if (!data || data.length !== binCount) {
+        data = new Uint8Array(binCount)
+      }
+      if (a) a.getByteFrequencyData(data)
+
       for (let i = 0; i < n; i++) {
         const v = (data[Math.floor((i / n) * data.length * 0.8)] ?? 0) / 255
         const bh = Math.max(3, v * (h - 2))
         const x = i * bw + 1
-        const barW = Math.max(2, bw - 2)
         const y = h - bh
         g.fillStyle = v > 0.02 ? grad : 'rgba(255,255,255,0.16)'
         g.fillRect(x, y, barW, bh)
@@ -3158,9 +3334,11 @@ export function Visualizer() {
         }
       }
     }
-    draw()
+
+    raf = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(raf)
-  }, [])
+  }, [active])
+
   return (
     <div className="hidden xl:block bg-black/45 border border-white/10 rounded-xl px-2 py-1 shrink-0 shadow-inner">
       <canvas ref={ref} width={140} height={32} className="w-[140px] h-[32px] block" />
@@ -3169,7 +3347,7 @@ export function Visualizer() {
 }
 
 function EqPanel({ onClose }: { onClose: () => void }) {
-  const { eq, setEq, crossfade, setCrossfade, settings, updateSettings } = useStore()
+  const { eq, eqEnabled, setEqEnabled, setEq, crossfade, setCrossfade, settings, updateSettings } = useStore()
   const levels: { id: AutoGainLevel; label: string }[] = [
     { id: 'quiet', label: 'Тихий' },
     { id: 'standard', label: 'Стандарт' },
@@ -3179,6 +3357,7 @@ function EqPanel({ onClose }: { onClose: () => void }) {
     <div className="wave-glass-modal fixed bottom-[104px] right-4 w-[450px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60]">
       <div className="flex justify-between items-center mb-3">
         <b className="text-white text-sm">10-полосный эквалайзер и звук</b>
+        <button type="button" role="switch" aria-label="Эквалайзер" aria-checked={eqEnabled} onClick={() => setEqEnabled(!eqEnabled)} className={eqEnabled ? 'text-xs text-accent' : 'text-xs text-zinc-400'}>{eqEnabled ? 'Вкл' : 'Выкл'}</button>
         <button onClick={onClose} className="text-zinc-400 hover:text-white text-xs active:scale-95 transition-all">
           Закрыть
         </button>
@@ -4330,7 +4509,7 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
         <button
           onClick={() => void s.openMiniPlayer()}
           className={s.miniOpen ? 'text-[#00F5D4] active:scale-95 transition-transform' : btn}
-          title="Плавающий мини-плеер поверх окон (320×110)"
+          title="Плавающий мини-плеер поверх окон"
         >
           <PictureInPicture2 size={17} />
         </button>

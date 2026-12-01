@@ -1,5 +1,6 @@
 import { BrowserWindow, session } from 'electron'
 import type { ImportProgress } from '../shared/types'
+import { getAppIconPath } from './icon'
 import { isSafeHttpUrl } from './security'
 import { getYandexToken } from './yandexAuth'
 
@@ -15,6 +16,7 @@ export interface YandexRawItem {
   artist: string
   title: string
   album?: string
+  addedAt?: number
 }
 
 interface YandexTarget {
@@ -187,13 +189,23 @@ async function parsePlaylistJsonPayload(
 
   for (const tr of rawTracks) {
     const t = tr?.track ?? tr
+    const rawTs = tr?.timestamp ?? t?.timestamp
+    const parsedTs =
+      typeof rawTs === 'string' && rawTs.trim()
+        ? Date.parse(rawTs)
+        : typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0
+          ? rawTs < 1e12
+            ? rawTs * 1000
+            : rawTs
+          : NaN
+    const addedAt = Number.isFinite(parsedTs) && parsedTs > 0 ? Math.round(parsedTs) : undefined
     if (t?.title) {
       if (t.id) seenIds.add(String(t.id))
       const artist = (t.artists ?? [])
         .map((a: any) => a?.name)
         .filter(Boolean)
         .join(', ')
-      items.push({ artist, title: String(t.title), album: t.albums?.[0]?.title })
+      items.push({ artist, title: String(t.title), album: t.albums?.[0]?.title, addedAt })
     } else if (tr?.id) {
       const key = tr.albumId ? `${tr.id}:${tr.albumId}` : String(tr.id)
       if (!seenIds.has(String(tr.id))) {
@@ -278,6 +290,7 @@ async function resolveViaBrowserWindow(
       height: 640,
       show: false,
       autoHideMenuBar: true,
+      icon: getAppIconPath(),
       title: 'Яндекс Музыка — загрузка плейлиста (пройдите проверку, если появится)',
       backgroundColor: '#121212',
       webPreferences: {

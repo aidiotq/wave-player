@@ -96,6 +96,7 @@ export function PlaylistContextMenu({
         <Pencil size={14} className="text-zinc-300 shrink-0" />
         <span>Редактировать</span>
       </button>
+      {!playlist.isDaylist && (
       <button
         type="button"
         onClick={() => {
@@ -107,6 +108,7 @@ export function PlaylistContextMenu({
         <Trash2 size={14} className="text-rose-400 shrink-0" />
         <span>Удалить</span>
       </button>
+      )}
     </div>,
     document.body
   )
@@ -358,6 +360,11 @@ export function DeletePlaylistModal() {
 
   useEffect(() => {
     if (!playlist) return
+    // Auto-close if someone tries to delete Daylist (should never happen, but safety measure)
+    if (playlist.isDaylist) {
+      closeDeletePlaylistModal()
+      return
+    }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape' && !busy) closeDeletePlaylistModal()
     }
@@ -365,7 +372,7 @@ export function DeletePlaylistModal() {
     return () => window.removeEventListener('keydown', onKey)
   }, [playlist, busy, closeDeletePlaylistModal])
 
-  if (!playlist) return null
+  if (!playlist || playlist.isDaylist) return null
 
   const confirmDelete = async (): Promise<void> => {
     if (busy) return

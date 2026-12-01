@@ -10,16 +10,8 @@ for (const el of [deckA, deckB]) {
 export const decks = [deckA, deckB] as const
 let activeIdx: 0 | 1 = 0
 
-export const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-export const EQ_LABELS = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k']
-export const EQ_PRESETS: Record<string, number[]> = {
-  Плоский: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  Бас: [8, 7, 5, 3, 1, 0, -1, -1, -2, -2],
-  Вокал: [-2, -2, -1, 1, 3, 5, 4, 3, 1, 0],
-  Яркий: [-2, -2, -1, 0, 1, 2, 4, 5, 6, 7],
-  Рок: [5, 4, 3, 1, -1, -1, 1, 3, 4, 5],
-  Электроника: [6, 5, 2, 0, -1, 1, 3, 4, 5, 6]
-}
+import { EQ_FREQS } from './equalizer'
+export { EQ_LABELS, EQ_PRESETS } from './equalizer'
 
 export const DEFAULT_AUDIO_EFFECTS: AudioEffectsState = {
   slowedReverb: false,
@@ -35,7 +27,7 @@ const TARGET_DBFS: Record<AutoGainLevel, number> = {
 const NOISE_GATE_DBFS = -45 // hold gain during silence / quiet intros
 const MIN_NORMALIZE_GAIN = 0.45
 const MAX_NORMALIZE_GAIN = 1.65
-const NORMALIZE_INTERVAL_MS = 180
+const NORMALIZE_INTERVAL_MS = 300
 const NORMALIZE_TIME_CONSTANT = 0.5
 
 let ctx: AudioContext | null = null
@@ -45,9 +37,11 @@ let normalizeGain: GainNode | null = null
 let dryGain: GainNode | null = null
 let wetGain: GainNode | null = null
 let reverbConvolver: ConvolverNode | null = null
+let reverbConnected = false
 let panner8d: StereoPannerNode | null = null
 let lfo8d: OscillatorNode | null = null
 let lfo8dDepth: GainNode | null = null
+let lfo8dConnected = false
 let safetyLimiter: DynamicsCompressorNode | null = null
 let musicDuckGain: GainNode | null = null
 let masterGainNode: GainNode | null = null
@@ -67,6 +61,7 @@ let musicDucked = false
 let currentSinkId = 'default'
 let fadeCleanup: ReturnType<typeof setTimeout> | undefined
 let djFallbackTimer: ReturnType<typeof setTimeout> | undefined
+let idleSuspendTimer: ReturnType<typeof setTimeout> | undefined
 
 const DUCK_TARGET_GAIN = 0.22 // Smoothly duck music to 22% during live DJ speech
 const DUCK_DOWN_SEC = 0.3 // 300 ms smooth fade down
@@ -97,10 +92,16 @@ function applyDeckPlaybackRate(el: HTMLAudioElement): void {
   el.playbackRate = rate
 }
 
-// Re-apply pitch/rate whenever Chromium loads a new media source on either deck
+// Re-apply pitch/rate and manage AudioContext idle suspension on playback transitions
 for (const el of decks) {
   el.addEventListener('loadedmetadata', () => applyDeckPlaybackRate(el))
-  el.addEventListener('play', () => applyDeckPlaybackRate(el))
+  el.addEventListener('play', () => {
+    applyDeckPlaybackRate(el)
+    resumeAudioForPlayback()
+  })
+  el.addEventListener('playing', () => resumeAudioForPlayback())
+  el.addEventListener('pause', () => scheduleSuspendAudioIfIdle())
+  el.addEventListener('ended', () => scheduleSuspendAudioIfIdle())
 }
 
 /** Synthesizes a warm, low-pass damped stereo hall Impulse Response for ConvolverNode reverb. */
@@ -160,6 +161,31 @@ function applyEffectsToGraph(): void {
   for (const el of decks) applyDeckPlaybackRate(el)
   if (!ctx || !dryGain || !wetGain || !lfo8dDepth || !panner8d) return
 
+  const eqOut = filters[filters.length - 1]
+  const needReverb = Boolean(effectsState.slowedReverb || effectsState.audio8d)
+  if (eqOut && reverbConvolver) {
+    if (needReverb && !reverbConnected) {
+      if (!reverbConvolver.buffer) {
+        reverbConvolver.buffer = createReverbImpulse(ctx)
+      }
+      eqOut.connect(reverbConvolver)
+      reverbConvolver.connect(wetGain)
+      reverbConnected = true
+    } else if (!needReverb && reverbConnected) {
+      try {
+        eqOut.disconnect(reverbConvolver)
+      } catch {
+        /* ignore */
+      }
+      try {
+        reverbConvolver.disconnect(wetGain)
+      } catch {
+        /* ignore */
+      }
+      reverbConnected = false
+    }
+  }
+
   const now = ctx.currentTime
   const reverbWet = effectsState.slowedReverb ? 0.42 : effectsState.audio8d ? 0.22 : 0.0
   const reverbDry = effectsState.slowedReverb ? 0.82 : effectsState.audio8d ? 0.9 : 1.0
@@ -168,10 +194,22 @@ function applyEffectsToGraph(): void {
   wetGain.gain.setTargetAtTime(reverbWet, now, 0.08)
 
   if (effectsState.audio8d) {
+    if (!lfo8dConnected) {
+      lfo8dDepth.connect(panner8d.pan)
+      lfo8dConnected = true
+    }
     lfo8dDepth.gain.setTargetAtTime(0.88, now, 0.25)
   } else {
     lfo8dDepth.gain.setTargetAtTime(0, now, 0.12)
     panner8d.pan.setTargetAtTime(0, now, 0.12)
+    if (lfo8dConnected) {
+      try {
+        lfo8dDepth.disconnect(panner8d.pan)
+      } catch {
+        /* ignore */
+      }
+      lfo8dConnected = false
+    }
   }
 }
 
@@ -204,12 +242,53 @@ function resetNormalizeForNewTrack(): void {
   }
 }
 
+function stopNormalizeLoop(): void {
+  if (normalizeTimer) {
+    clearInterval(normalizeTimer)
+    normalizeTimer = undefined
+  }
+}
+
+function isAnyAudioActive(): boolean {
+  if (activeDjSource) return true
+  return decks.some((d) => !d.paused && !d.ended && Boolean(d.src))
+}
+
+export function resumeAudioForPlayback(): void {
+  clearTimeout(idleSuspendTimer)
+  idleSuspendTimer = undefined
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined)
+  }
+  if (connected && autoGainEnabled) {
+    startNormalizeLoop()
+  }
+}
+
+export function scheduleSuspendAudioIfIdle(): void {
+  clearTimeout(idleSuspendTimer)
+  idleSuspendTimer = setTimeout(() => {
+    idleSuspendTimer = undefined
+    if (isAnyAudioActive()) return
+    stopNormalizeLoop()
+    if (ctx && ctx.state === 'running') {
+      void ctx.suspend().catch(() => undefined)
+    }
+  }, 250)
+}
+
 function startNormalizeLoop(): void {
-  if (normalizeTimer) return
+  if (normalizeTimer || !autoGainEnabled) return
   normalizeTimer = setInterval(() => {
-    if (!ctx || !rmsAnalyser || !normalizeGain || !autoGainEnabled) return
+    if (!ctx || ctx.state !== 'running' || !rmsAnalyser || !normalizeGain || !autoGainEnabled) {
+      stopNormalizeLoop()
+      return
+    }
     const active = decks[activeIdx]
-    if (active.paused || active.ended || active.readyState < 2) return
+    if (active.paused || active.ended || active.readyState < 2) {
+      if (!isAnyAudioActive()) stopNormalizeLoop()
+      return
+    }
 
     if (!rmsBuffer || rmsBuffer.length !== rmsAnalyser.fftSize) {
       rmsBuffer = new Float32Array(rmsAnalyser.fftSize)
@@ -255,6 +334,11 @@ export function setAutoGainConfig(enabled: boolean, level: AutoGainLevel): void 
   }
   applySafetyLimiterConfig()
   syncNormalizeBypass()
+  if (enabled && isAnyAudioActive()) {
+    startNormalizeLoop()
+  } else if (!enabled) {
+    stopNormalizeLoop()
+  }
 }
 
 export async function enumerateAudioOutputDevices(): Promise<MediaDeviceInfo[]> {
@@ -414,6 +498,10 @@ export function playDjVoice(
   stopActiveDjSourceOnly()
 
   const rawBuffer = extractSpeechArrayBuffer(speech)
+  const audioDataUrl = speech.audioDataUrl || ''
+  const byteEstimate = rawBuffer ? rawBuffer.byteLength : 0
+  console.log(`[TTS Play] start, bytes=${byteEstimate}, hasDataUrl=${!!audioDataUrl}`)
+
   if (!rawBuffer) {
     setMusicDucking(false)
     onEnd()
@@ -428,6 +516,7 @@ export function playDjVoice(
     if (token === djPlayToken) {
       activeDjSource = null
       setMusicDucking(false)
+      scheduleSuspendAudioIfIdle()
     }
     onEnd()
   }
@@ -474,8 +563,9 @@ export function playDjVoice(
           finish()
         }
       }, safetyMs)
-    } catch {
-      // Silently skip audio on decode/playback error and restore music volume immediately
+    } catch (err) {
+      // Log decode/playback errors and restore music volume immediately
+      console.log(`[TTS Play] error: ${err instanceof Error ? err.message : String(err)}`)
       if (token === djPlayToken) {
         stopActiveDjSourceOnly()
         finish()
@@ -518,13 +608,12 @@ export function ensureAudioCtx(): AnalyserNode | null {
         return b
       })
 
-      // Parallel Dry/Wet Convolver Reverb + 8D StereoPanner with 0.15 Hz sine LFO
+      // Parallel Dry/Wet Convolver Reverb (lazily connected only when Slowed+Reverb / 8D is active)
       dryGain = ctx.createGain()
       dryGain.gain.value = 1
       wetGain = ctx.createGain()
       wetGain.gain.value = 0
       reverbConvolver = ctx.createConvolver()
-      reverbConvolver.buffer = createReverbImpulse(ctx)
 
       panner8d = ctx.createStereoPanner()
       panner8d.pan.value = 0
@@ -534,7 +623,6 @@ export function ensureAudioCtx(): AnalyserNode | null {
       lfo8dDepth = ctx.createGain()
       lfo8dDepth.gain.value = 0
       lfo8d.connect(lfo8dDepth)
-      lfo8dDepth.connect(panner8d.pan)
       lfo8d.start()
 
       // Gentle anti-clipping safety limiter (DynamicsCompressorNode)
@@ -597,8 +685,6 @@ export function ensureAudioCtx(): AnalyserNode | null {
 
       const eqOut = filters[filters.length - 1]
       eqOut.connect(dryGain)
-      eqOut.connect(reverbConvolver)
-      reverbConvolver.connect(wetGain)
       dryGain.connect(panner8d)
       wetGain.connect(panner8d)
 
@@ -617,8 +703,10 @@ export function ensureAudioCtx(): AnalyserNode | null {
       applySafetyLimiterConfig()
       syncNormalizeBypass()
       applyEffectsToGraph()
-      startNormalizeLoop()
+      if (isAnyAudioActive() && autoGainEnabled) startNormalizeLoop()
     }
+    clearTimeout(idleSuspendTimer)
+    idleSuspendTimer = undefined
     if (ctx.state === 'suspended') void ctx.resume()
     if (currentSinkId && currentSinkId !== 'default') {
       void applySinkToTarget(ctx as unknown as SinkAware, currentSinkId).then((ok) => {

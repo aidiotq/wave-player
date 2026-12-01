@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS playlist_tracks(
   playlist_id INTEGER NOT NULL,
   track_id TEXT NOT NULL,
   position INTEGER NOT NULL,
+  added_at INTEGER DEFAULT 0,
   PRIMARY KEY(playlist_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS idx_playlists_created_at ON playlists(created_at DESC);
@@ -141,6 +142,27 @@ CREATE TABLE IF NOT EXISTS followed_artists(
   fans INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_listening_profile(
+   artist TEXT NOT NULL,
+   tod TEXT NOT NULL CHECK(tod IN ('morning', 'day', 'evening', 'night')),
+   event_count INTEGER DEFAULT 0,
+   weight_delta REAL DEFAULT 0,
+   last_updated INTEGER NOT NULL,
+   PRIMARY KEY(artist, tod)
+);
+CREATE INDEX IF NOT EXISTS idx_listening_profile_weight ON user_listening_profile(tod, weight_delta DESC);
+CREATE TABLE IF NOT EXISTS time_of_day_sessions(
+   tod TEXT PRIMARY KEY CHECK(tod IN ('morning', 'day', 'evening', 'night')),
+   session_count INTEGER DEFAULT 0,
+   last_session_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS track_cooldown(
+   track_id TEXT PRIMARY KEY,
+   played_at INTEGER NOT NULL,
+   tod TEXT NOT NULL CHECK(tod IN ('morning', 'day', 'evening', 'night'))
+);
+CREATE INDEX IF NOT EXISTS idx_track_cooldown_time ON track_cooldown(played_at DESC);
+
 `
 
 function migrateFollowedArtistsSchema(database: Database.Database): void {
@@ -219,6 +241,27 @@ export function db(): Database.Database {
     if (!cols.some((c) => c.name === 'bpm')) {
       _db.exec('ALTER TABLE tracks ADD COLUMN bpm REAL DEFAULT 0')
     }
+    if (!cols.some((c) => c.name === 'added_at')) {
+      _db.exec('ALTER TABLE tracks ADD COLUMN added_at INTEGER DEFAULT 0')
+    }
+    const ptCols = _db.prepare("PRAGMA table_info('playlist_tracks')").all() as { name: string }[]
+    if (!ptCols.some((c) => c.name === 'added_at')) {
+      _db.transaction(() => {
+        _db!.exec('ALTER TABLE playlist_tracks ADD COLUMN added_at INTEGER DEFAULT 0')
+        const fallbackNow = Date.now()
+        _db!
+          .prepare(
+            `UPDATE playlist_tracks
+             SET added_at = COALESCE(
+               (SELECT created_at FROM playlists WHERE playlists.id = playlist_tracks.playlist_id),
+               ?
+             ) - (position * 1000)
+             WHERE COALESCE(added_at, 0) = 0`
+          )
+          .run(fallbackNow)
+      })()
+    }
+    _db.exec('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_added_at ON playlist_tracks(playlist_id, added_at DESC)')
     const prefCols = _db.prepare("PRAGMA table_info('user_preferences')").all() as { name: string }[]
     if (!prefCols.some((c) => c.name === 'last_updated')) {
       _db.exec('ALTER TABLE user_preferences ADD COLUMN last_updated INTEGER DEFAULT 0')
@@ -272,6 +315,14 @@ export function getOrCreateDeviceId(): string {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function toTrack(r: any): Track {
+  const plAdded = Number(r.playlist_added_at)
+  const trAdded = Number(r.added_at)
+  const addedAt =
+    Number.isFinite(plAdded) && plAdded > 0
+      ? plAdded
+      : Number.isFinite(trAdded) && trAdded > 0
+        ? trAdded
+        : undefined
   return {
     id: r.id,
     title: r.title,
@@ -287,7 +338,8 @@ export function toTrack(r: any): Track {
     ref: r.ref,
     spotifyId: r.source === 'spotify' ? r.ref : undefined,
     liked: !!r.liked,
-    cached: !!r.cached_path
+    cached: !!r.cached_path,
+    addedAt
   }
 }
 
@@ -446,11 +498,12 @@ export function splitArtistNames(artist: string): string[] {
   return [...new Set(parts)]
 }
 
-export function upsertTracks(tracks: Track[]): void {
+export function upsertTracks(tracks: Track[], opts?: { updateAddedAt?: boolean }): void {
   if (!tracks.length) return
+  const updateAddedAt = Boolean(opts?.updateAddedAt)
   const stmt = db().prepare(`
     INSERT INTO tracks(id,title,artist,artist_id,album,album_id,duration,cover,genre,bpm,source,ref,added_at)
-    VALUES(@id,@title,@artist,@artistId,@album,@albumId,@duration,@cover,@genre,@bpm,@source,@ref,@now)
+    VALUES(@id,@title,@artist,@artistId,@album,@albumId,@duration,@cover,@genre,@bpm,@source,@ref,@addedAt)
     ON CONFLICT(id) DO UPDATE SET
       title=excluded.title,
       artist=excluded.artist,
@@ -459,11 +512,20 @@ export function upsertTracks(tracks: Track[]): void {
       duration=CASE WHEN excluded.duration>0 THEN excluded.duration ELSE duration END,
       cover=CASE WHEN excluded.cover!='' THEN excluded.cover ELSE cover END,
       genre=CASE WHEN excluded.genre!='' THEN excluded.genre ELSE genre END,
-      bpm=CASE WHEN excluded.bpm>0 THEN excluded.bpm ELSE bpm END
+      bpm=CASE WHEN excluded.bpm>0 THEN excluded.bpm ELSE bpm END,
+      added_at=CASE
+        WHEN @updateAddedAt = 1 AND excluded.added_at > 0 THEN excluded.added_at
+        WHEN COALESCE(added_at, 0) = 0 AND excluded.added_at > 0 THEN excluded.added_at
+        ELSE added_at
+      END
   `)
-  const now = Date.now()
+  const baseNow = Date.now()
   db().transaction((list: Track[]) => {
-    for (const t of list) {
+    for (let idx = 0; idx < list.length; idx++) {
+      const t = list[idx]
+      const rawAdded = Number(t.addedAt)
+      const resolvedAddedAt =
+        Number.isFinite(rawAdded) && rawAdded > 0 ? Math.round(rawAdded) : baseNow - idx * 1000
       stmt.run({
         id: t.id,
         title: t.title,
@@ -477,7 +539,8 @@ export function upsertTracks(tracks: Track[]): void {
         bpm: t.bpm ?? 0,
         source: t.source,
         ref: t.ref,
-        now
+        addedAt: resolvedAddedAt,
+        updateAddedAt: updateAddedAt ? 1 : 0
       })
     }
   })(tracks)
@@ -591,6 +654,11 @@ export function hydrateTracks(tracks: Track[]): Track[] {
   const cachedSet = new Set(
     (db().prepare('SELECT id FROM tracks WHERE cached_path IS NOT NULL').all() as { id: string }[]).map((r) => r.id)
   )
+  const addedMap = new Map<string, number>(
+    (db().prepare('SELECT id, added_at FROM tracks WHERE added_at IS NOT NULL AND added_at > 0').all() as { id: string; added_at: number }[]).map(
+      (r) => [r.id, r.added_at]
+    )
+  )
   const offlineRows = db().prepare('SELECT track_key, track_id, file_path FROM offline_tracks').all() as {
     track_key: string
     track_id: string
@@ -606,7 +674,8 @@ export function hydrateTracks(tracks: Track[]): Track[] {
   return tracks.map((t) => ({
     ...t,
     liked: likedSet.has(t.id),
-    cached: cachedSet.has(t.id) || offlineKeySet.has(makeOfflineTrackKey(t)) || t.source === 'local'
+    cached: cachedSet.has(t.id) || offlineKeySet.has(makeOfflineTrackKey(t)) || t.source === 'local',
+    addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : addedMap.get(t.id)
   }))
 }
 
@@ -617,11 +686,53 @@ export function getTrack(id: string): (Track & { cachedPath?: string }) | null {
 }
 
 export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = '', description = ''): LocalPlaylist {
+  const now = Date.now()
+  const stampedTracks = tracks.map((t, pos) => ({
+    ...t,
+    addedAt:
+      t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0
+        ? Math.round(Number(t.addedAt))
+        : now - pos * 1000
+  }))
+  upsertTracks(stampedTracks, { updateAddedAt: true })
+  const cover = stampedTracks.find((t) => t.cover)?.cover ?? ''
+  const cleanTitle = title.trim().slice(0, 80) || 'Мой плейлист'
+  const cleanDesc = description.trim().slice(0, 250)
+  const info = db()
+    .prepare('INSERT INTO playlists(title,description,cover,source_url,created_at) VALUES(?,?,?,?,?)')
+    .run(cleanTitle, cleanDesc, cover, sourceUrl, now)
+  const id = Number(info.lastInsertRowid)
+  const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position,added_at) VALUES(?,?,?,?)')
+  db().transaction((list: Track[]) => {
+    list.forEach((t, pos) => {
+      const ts = t.addedAt && Number.isFinite(t.addedAt) && t.addedAt > 0 ? Math.round(t.addedAt) : now - pos * 1000
+      ins.run(id, t.id, pos, ts)
+    })
+  })(stampedTracks)
+  const count = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(id) as { c: number }).c
+  return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now }
+}
+
+export function upsertDaylistPlaylist(title: string, tracks: Track[], description = '', daylistMeta?: { timeOfDay: string; lastUpdated: number; nextUpdateAt: number }): LocalPlaylist {
   upsertTracks(tracks)
   const cover = tracks.find((t) => t.cover)?.cover ?? ''
   const now = Date.now()
-  const cleanTitle = title.trim().slice(0, 80) || 'Мой плейлист'
+  const cleanTitle = title.trim().slice(0, 80) || 'Daylist'
   const cleanDesc = description.trim().slice(0, 250)
+  
+  // Store daylist metadata in source_url as JSON: "daylist:{...}"
+  const sourceUrl = daylistMeta ? `daylist:${JSON.stringify(daylistMeta)}` : 'daylist:'
+  
+  // Find and delete existing daylist
+  const existing = db()
+    .prepare("SELECT id FROM playlists WHERE source_url LIKE 'daylist:%'")
+    .get() as { id: number } | undefined
+  
+  if (existing) {
+    deleteLocalPlaylist(existing.id)
+  }
+  
+  // Create new daylist
   const info = db()
     .prepare('INSERT INTO playlists(title,description,cover,source_url,created_at) VALUES(?,?,?,?,?)')
     .run(cleanTitle, cleanDesc, cover, sourceUrl, now)
@@ -631,7 +742,41 @@ export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = ''
     list.forEach((t, pos) => ins.run(id, t.id, pos))
   })(tracks)
   const count = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(id) as { c: number }).c
-  return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now }
+  
+  const result: LocalPlaylist = { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now }
+  if (daylistMeta) {
+    result.isDaylist = true
+    result.daylistMeta = {
+      timeOfDay: daylistMeta.timeOfDay as 'morning' | 'afternoon' | 'evening' | 'night',
+      lastUpdated: daylistMeta.lastUpdated,
+      nextUpdateAt: daylistMeta.nextUpdateAt
+    }
+  }
+  return result
+}
+
+
+function parseDaylistMeta(sourceUrl: string): { isDaylist: boolean; daylistMeta?: { timeOfDay: 'morning' | 'afternoon' | 'evening' | 'night'; lastUpdated: number; nextUpdateAt: number } } {
+  if (!sourceUrl?.startsWith('daylist:')) {
+    return { isDaylist: false }
+  }
+  const metaStr = sourceUrl.slice(8)
+  if (!metaStr) {
+    return { isDaylist: true }
+  }
+  try {
+    const meta = JSON.parse(metaStr)
+    return {
+      isDaylist: true,
+      daylistMeta: {
+        timeOfDay: meta.timeOfDay as 'morning' | 'afternoon' | 'evening' | 'night',
+        lastUpdated: meta.lastUpdated,
+        nextUpdateAt: meta.nextUpdateAt
+      }
+    }
+  } catch {
+    return { isDaylist: true }
+  }
 }
 
 export function getLocalPlaylistById(id: number): LocalPlaylist | null {
@@ -646,7 +791,8 @@ export function getLocalPlaylistById(id: number): LocalPlaylist | null {
     )
     .get(cleanId) as any
   if (!r) return null
-  return {
+  const { isDaylist, daylistMeta } = parseDaylistMeta(r.source_url ?? '')
+  const result: LocalPlaylist = {
     id: r.id,
     title: r.title,
     description: r.description ?? '',
@@ -655,6 +801,11 @@ export function getLocalPlaylistById(id: number): LocalPlaylist | null {
     count: r.count ?? 0,
     createdAt: r.created_at
   }
+  if (isDaylist) {
+    result.isDaylist = true
+    if (daylistMeta) result.daylistMeta = daylistMeta
+  }
+  return result
 }
 
 export function listLocalPlaylists(): LocalPlaylist[] {
@@ -665,21 +816,29 @@ export function listLocalPlaylists(): LocalPlaylist[] {
        GROUP BY p.id ORDER BY p.created_at DESC`
     )
     .all()
-    .map((r: any) => ({
-      id: r.id,
-      title: r.title,
-      description: r.description ?? '',
-      cover: r.cover ?? '',
-      sourceUrl: r.source_url ?? '',
-      count: r.count ?? 0,
-      createdAt: r.created_at
-    }))
+    .map((r: any) => {
+      const { isDaylist, daylistMeta } = parseDaylistMeta(r.source_url ?? '')
+      const result: LocalPlaylist = {
+        id: r.id,
+        title: r.title,
+        description: r.description ?? '',
+        cover: r.cover ?? '',
+        sourceUrl: r.source_url ?? '',
+        count: r.count ?? 0,
+        createdAt: r.created_at
+      }
+      if (isDaylist) {
+        result.isDaylist = true
+        if (daylistMeta) result.daylistMeta = daylistMeta
+      }
+      return result
+    })
 }
 
 export function getLocalPlaylistTracks(id: number): Track[] {
   return db()
     .prepare(
-      `SELECT t.* FROM tracks t JOIN playlist_tracks pt ON pt.track_id=t.id
+      `SELECT t.*, pt.added_at AS playlist_added_at FROM tracks t JOIN playlist_tracks pt ON pt.track_id=t.id
        WHERE pt.playlist_id=? ORDER BY pt.position ASC`
     )
     .all(id)
@@ -713,6 +872,28 @@ export function deleteLocalPlaylist(id: number): void {
   })(cleanId)
 }
 
+export function addTrackToLocalPlaylist(playlistId: number, track: Track) {
+  return db().transaction(() => {
+    const playlist = getLocalPlaylistById(playlistId)
+    if (!playlist) throw new Error('Плейлист не найден')
+    const exists = db().prepare('SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?').get(playlistId, track.id)
+    if (!exists) {
+      const addedAt =
+        track.addedAt && Number.isFinite(Number(track.addedAt)) && Number(track.addedAt) > 0
+          ? Math.round(Number(track.addedAt))
+          : Date.now()
+      upsertTracks([{ ...track, addedAt }])
+      db().prepare(`INSERT INTO playlist_tracks(playlist_id, track_id, position, added_at)
+        SELECT ?, ?, COALESCE(MAX(position), -1) + 1, ? FROM playlist_tracks WHERE playlist_id=?`)
+        .run(playlistId, track.id, addedAt, playlistId)
+      if (!playlist.cover && track.cover) {
+        db().prepare('UPDATE playlists SET cover=? WHERE id=?').run(track.cover, playlistId)
+      }
+    }
+    return { added: !exists, tracks: getLocalPlaylistTracks(playlistId), playlist: getLocalPlaylistById(playlistId) }
+  })()
+}
+
 export function removeTrackFromLocalPlaylist(
   playlistId: number,
   trackId: string
@@ -728,7 +909,7 @@ export function removeTrackFromLocalPlaylist(
   const tracks = getLocalPlaylistTracks(cleanId)
   const cur = getLocalPlaylistById(cleanId)
   // If cover was NOT a custom user cover and is now empty or broken, refresh fallback cover from remaining tracks
-  if (cur && !cur.cover.startsWith('wave://playlist-cover/')) {
+  if (cur && !cur.cover.startsWith('wave://playlist-cover/') && !/^https:\/\/www\.deezer\.com\/playlist\/\d+$/.test(cur.sourceUrl)) {
     const firstCover = tracks.find((t) => t.cover)?.cover ?? ''
     if (!cur.cover || (tracks.length > 0 && !tracks.some((t) => t.cover === cur.cover))) {
       db().prepare('UPDATE playlists SET cover=? WHERE id=?').run(firstCover, cleanId)
@@ -1025,11 +1206,16 @@ export function mergeCloudBookmarks(items: CloudBookmarkInput[]): void {
 
 export function likeTracksBatch(tracks: Track[]): string[] {
   if (tracks.length) {
-    upsertTracks(tracks)
-    const stmt = db().prepare('UPDATE tracks SET liked=1 WHERE id=?')
+    const now = Date.now()
+    const stamped = tracks.map((t, idx) => ({
+      ...t,
+      addedAt: t.addedAt && t.addedAt > 0 ? Math.round(t.addedAt) : now - idx * 1000
+    }))
+    upsertTracks(stamped, { updateAddedAt: true })
+    const stmt = db().prepare('UPDATE tracks SET liked=1, added_at=COALESCE(NULLIF(added_at, 0), ?) WHERE id=?')
     db().transaction((list: Track[]) => {
-      for (const t of list) stmt.run(t.id)
-    })(tracks)
+      list.forEach((t, idx) => stmt.run(t.addedAt ?? now - idx * 1000, t.id))
+    })(stamped)
   }
   return (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
 }
@@ -1121,7 +1307,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   snowSpeed: 1.0,
   snowScale: 1.0,
   discoveryMode: 'balanced',
-  waveTimeAdapt: true
+  waveTimeAdapt: true,
+  gameModeEnabled: false,
+  suspendGraphicsInBackground: true
 }
 
 function djKeyFilePath(): string {
@@ -1251,7 +1439,9 @@ export function getSettings(): AppSettings {
       ),
       discoveryMode:
         parsed.discoveryMode === 'familiar' || parsed.discoveryMode === 'discovery' ? parsed.discoveryMode : 'balanced',
-      waveTimeAdapt: parsed.waveTimeAdapt ?? DEFAULT_SETTINGS.waveTimeAdapt
+      waveTimeAdapt: parsed.waveTimeAdapt ?? DEFAULT_SETTINGS.waveTimeAdapt,
+      gameModeEnabled: Boolean(parsed.gameModeEnabled),
+      suspendGraphicsInBackground: parsed.suspendGraphicsInBackground ?? DEFAULT_SETTINGS.suspendGraphicsInBackground
     }
   } catch {
     return {
@@ -1344,7 +1534,9 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
         ? Math.max(0.5, Math.min(1.5, Math.round(patch.snowScale * 100) / 100))
         : cur.snowScale,
     discoveryMode: patch.discoveryMode ?? cur.discoveryMode,
-    waveTimeAdapt: patch.waveTimeAdapt ?? cur.waveTimeAdapt
+    waveTimeAdapt: patch.waveTimeAdapt ?? cur.waveTimeAdapt,
+    gameModeEnabled: patch.gameModeEnabled ?? cur.gameModeEnabled,
+    suspendGraphicsInBackground: patch.suspendGraphicsInBackground ?? cur.suspendGraphicsInBackground
   }
   const { aiDjHasKey: _has, aiDjKeyMasked: _mask, ...safeToStore } = next
   db()

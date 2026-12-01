@@ -3,6 +3,7 @@ import { execFile } from 'child_process'
 import { existsSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import type { Track } from '../shared/types'
+import { matchTracks, normalizeTrackTitle, primaryArtist } from './trackResolver'
 import { db, getTrack } from './db'
 import { isPathInsideDir, sanitizeFileBase } from './security'
 
@@ -78,18 +79,27 @@ export function invalidateUrl(id: string): void {
 export async function resolveStreamUrl(t: Track): Promise<string> {
   const hit = urlCache.get(t.id)
   if (hit && hit.exp > Date.now()) return hit.url
-  const out = await run([
-    '-f',
-    'bestaudio[ext=m4a]/bestaudio',
-    '-g',
-    '--no-playlist',
-    '--no-warnings',
-    '--',
-    target(t)
-  ])
-  const url = out.split(/\r?\n/).find((l) => l.startsWith('http'))
-  if (!url) throw new Error('No stream URL')
-  urlCache.set(t.id, { url, exp: Date.now() + 90 * 60 * 1000 })
+
+  let streamTarget = target(t)
+  if (t.source !== 'youtube' || !YT_ID_RE.test(t.ref)) {
+    const query = `${primaryArtist(t.artist)} ${normalizeTrackTitle(t.title)}`.trim()
+    const metadata = await run(['--flat-playlist', '-J', '--no-warnings', '--', `ytsearch8:${query}`])
+    const entries = JSON.parse(metadata).entries ?? []
+    const candidates = entries.filter((e: any) => YT_ID_RE.test(e?.id ?? '')).map((e: any) => ({
+      id: String(e.id), title: String(e.title ?? ''), artist: String(e.artist || e.channel || e.uploader || ''),
+      duration: Number(e.duration) || 0
+    })) as Array<{ id: string; title: string; artist: string; duration: number }>
+    if (!candidates.length) throw new Error('resolver: empty search')
+    const match = matchTracks(candidates, t, true)[0]
+    if (!match) throw new Error('resolver: no matching result')
+    streamTarget = `https://www.youtube.com/watch?v=${match.id}`
+  }
+
+  const out = await run(['-f', 'bestaudio[ext=m4a]/bestaudio', '-g', '--no-playlist', '--no-warnings', '--', streamTarget])
+  const url = out.split(/\r?\n/).find((l) => l.startsWith('https://'))
+  if (!url) throw new Error('resolver: empty stream URL')
+  if (urlCache.size >= 256) urlCache.delete(urlCache.keys().next().value!)
+  urlCache.set(t.id, { url, exp: Date.now() + 15 * 60 * 1000 })
   return url
 }
 

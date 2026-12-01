@@ -16,6 +16,7 @@ import type {
   YandexStatus
 } from '../shared/types'
 import { db, getTrack, hydrateTracks, upsertTracks } from './db'
+import { getAppIconPath } from './icon'
 import { coversDir } from './scanner'
 import { resolveSafeChildPath, sanitizeFileBase } from './security'
 
@@ -69,7 +70,9 @@ export function getYandexToken(): string | null {
 }
 
 export function invalidateYandexUrl(id: string): void {
-  streamCache.delete(id)
+  for (const key of streamCache.keys()) {
+    if (key.startsWith(`ym:${id}:`)) streamCache.delete(key)
+  }
 }
 
 function saveAuth(next: StoredYandexAuth | null): void {
@@ -269,6 +272,7 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
       modal: false,
       autoHideMenuBar: true,
       backgroundColor: '#121212',
+      icon: getAppIconPath(),
       title: 'Вход через Яндекс ID — Wave',
       webPreferences: {
         partition: YM_PARTITION,
@@ -343,21 +347,43 @@ async function fetchTracksByIds(ids: string[], token: string): Promise<Track[]> 
   return out
 }
 
+function parseYandexTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw)
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms)
+  }
+  return undefined
+}
+
 export async function fetchYandexLikes(syncToDb = true): Promise<Track[]> {
   if (!auth) throw new Error('Сначала войдите в Яндекс Музыку')
   const res = await ymJson(`/users/${auth.uid}/likes/tracks`, auth.accessToken)
   const entries: any[] = res?.library?.tracks ?? []
-  const ids = entries
-    .map((e) => (e?.id ? (e.albumId ? `${e.id}:${e.albumId}` : String(e.id)) : ''))
-    .filter(Boolean)
+  const baseNow = Date.now()
+  const tsByTrackId = new Map<string, number>()
+  const ids: string[] = []
+  entries.forEach((e, idx) => {
+    if (!e?.id) return
+    const key = e.albumId ? `${e.id}:${e.albumId}` : String(e.id)
+    ids.push(key)
+    const ts = parseYandexTimestampMs(e.timestamp) ?? baseNow - idx * 1000
+    tsByTrackId.set(String(e.id), ts)
+  })
   if (!ids.length) return []
 
-  const tracks = await fetchTracksByIds(ids, auth.accessToken)
+  const rawTracks = await fetchTracksByIds(ids, auth.accessToken)
+  const tracks = rawTracks.map((t, idx) => ({
+    ...t,
+    addedAt: tsByTrackId.get(String(t.ref)) ?? baseNow - idx * 1000
+  }))
   if (syncToDb && tracks.length) {
-    upsertTracks(tracks)
-    const mark = db().prepare('UPDATE tracks SET liked=1 WHERE id=?')
+    upsertTracks(tracks, { updateAddedAt: true })
+    const mark = db().prepare('UPDATE tracks SET liked=1, added_at=? WHERE id=?')
     db().transaction((list: Track[]) => {
-      for (const t of list) mark.run(t.id)
+      list.forEach((t, idx) => mark.run(t.addedAt ?? baseNow - idx * 1000, t.id))
     })(tracks)
   }
   return hydrateTracks(tracks)
@@ -406,13 +432,27 @@ export async function fetchYandexPlaylistTracks(uid: number, kind: number | 'lik
   const rawTracks: any[] = res?.tracks ?? []
   const out: Track[] = []
   const missingIds: string[] = []
-  for (const entry of rawTracks) {
+  const tsByTrackId = new Map<string, number>()
+  const baseNow = Date.now()
+  rawTracks.forEach((entry, idx) => {
+    const ts = parseYandexTimestampMs(entry?.timestamp) ?? baseNow - idx * 1000
     const mapped = mapYandexTrack(entry)
-    if (mapped) out.push(mapped)
-    else if (entry?.id) missingIds.push(entry.albumId ? `${entry.id}:${entry.albumId}` : String(entry.id))
-  }
+    if (mapped) {
+      mapped.addedAt = ts
+      out.push(mapped)
+    } else if (entry?.id) {
+      tsByTrackId.set(String(entry.id), ts)
+      missingIds.push(entry.albumId ? `${entry.id}:${entry.albumId}` : String(entry.id))
+    }
+  })
   if (missingIds.length) {
-    out.push(...(await fetchTracksByIds(missingIds, auth.accessToken)))
+    const extra = await fetchTracksByIds(missingIds, auth.accessToken)
+    extra.forEach((t, idx) => {
+      out.push({
+        ...t,
+        addedAt: tsByTrackId.get(String(t.ref)) ?? baseNow - (out.length + idx) * 1000
+      })
+    })
   }
   return hydrateTracks(out)
 }

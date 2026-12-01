@@ -31,9 +31,13 @@ async function* walk(dir: string): AsyncGenerator<string> {
 export async function scanFolder(dir: string, onProgress: (n: number) => void): Promise<number> {
   let n = 0
   let batch: Track[] = []
+  const scanStart = Date.now()
   for await (const file of walk(dir)) {
     try {
-      const md = await parseFile(file, { duration: true, skipPostHeaders: true })
+      const [md, st] = await Promise.all([
+        parseFile(file, { duration: true, skipPostHeaders: true }),
+        fs.stat(file).catch(() => null)
+      ])
       const hash = createHash('md5').update(file).digest('hex')
       let cover = ''
       const pic = md.common.picture?.[0]
@@ -44,6 +48,12 @@ export async function scanFolder(dir: string, onProgress: (n: number) => void): 
         if (!existsSync(full)) writeFileSync(full, pic.data)
         cover = `wave://cover/${name}`
       }
+      const fileAddedAt =
+        st && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0
+          ? Math.round(st.mtimeMs)
+          : st && Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0
+            ? Math.round(st.birthtimeMs)
+            : scanStart - n * 1000
       batch.push({
         id: `local:${hash}`,
         title: md.common.title || basename(file, extname(file)),
@@ -54,11 +64,12 @@ export async function scanFolder(dir: string, onProgress: (n: number) => void): 
         genre: md.common.genre?.[0] ?? '',
         bpm: md.common.bpm ? Math.round(md.common.bpm) : undefined,
         source: 'local',
-        ref: file
+        ref: file,
+        addedAt: fileAddedAt
       })
       n++
       if (batch.length >= 50) {
-        upsertTracks(batch)
+        upsertTracks(batch, { updateAddedAt: true })
         batch = []
         onProgress(n)
       }
@@ -66,7 +77,7 @@ export async function scanFolder(dir: string, onProgress: (n: number) => void): 
       /* skip unreadable file */
     }
   }
-  if (batch.length) upsertTracks(batch)
+  if (batch.length) upsertTracks(batch, { updateAddedAt: true })
   onProgress(n)
   return n
 }

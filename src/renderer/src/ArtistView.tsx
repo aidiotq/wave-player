@@ -357,12 +357,14 @@ export function ArtistView() {
     activeArtist,
     activeArtistHint,
     activeArtistLoading,
+    activeArtistLoadingMore,
     followedArtists,
     playingArtistId,
     playing,
     playArtistTracks,
     toggleFollowArtist,
     openArtistPage,
+    loadMoreArtistTracks,
     openArtistRadio,
     toggle,
     setView
@@ -371,19 +373,21 @@ export function ArtistView() {
       activeArtist: s.activeArtist,
       activeArtistHint: s.activeArtistHint,
       activeArtistLoading: s.activeArtistLoading,
+      activeArtistLoadingMore: s.activeArtistLoadingMore,
       followedArtists: s.followedArtists,
       playingArtistId: s.playingArtistId,
       playing: s.playing,
       playArtistTracks: s.playArtistTracks,
       toggleFollowArtist: s.toggleFollowArtist,
       openArtistPage: s.openArtistPage,
+      loadMoreArtistTracks: s.loadMoreArtistTracks,
       openArtistRadio: s.openArtistRadio,
       toggle: s.toggle,
       setView: s.setView
     }))
   )
   const [moreRect, setMoreRect] = useState<DOMRect | null>(null)
-  const [showAll, setShowAll] = useState(false)
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null)
 
   const artist: ArtistSummary | null = activeArtist?.artist ?? (activeArtistHint
     ? {
@@ -397,9 +401,26 @@ export function ArtistView() {
   const palette = useRadioPalette(artist?.picture, artist?.name || 'artist')
 
   useEffect(() => {
-    setShowAll(false)
     setMoreRect(null)
   }, [artist?.id, artist?.name])
+
+  const hasMoreTracks = Boolean(activeArtist?.hasMore)
+
+  // Passive scroll-triggered pagination (zero intervals / zero idle CPU)
+  useEffect(() => {
+    const el = loadMoreSentinelRef.current
+    if (!el || !hasMoreTracks || activeArtistLoading || activeArtistLoadingMore) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void loadMoreArtistTracks()
+        }
+      },
+      { rootMargin: '240px 0px' }
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [hasMoreTracks, activeArtistLoading, activeArtistLoadingMore, loadMoreArtistTracks, activeArtist?.topTracks.length])
 
   if (!artist) {
     return (
@@ -420,6 +441,7 @@ export function ArtistView() {
 
   const topTracks = activeArtist?.topTracks ?? []
   const relatedArtists = activeArtist?.relatedArtists ?? []
+  const localTracksCount = activeArtist?.localTracksCount ?? 0
   const normArtistName = artist.name.trim().toLowerCase()
   const isFollowed = followedArtists.some(
     (a) =>
@@ -427,7 +449,6 @@ export function ArtistView() {
       (normArtistName !== '' && a.name.trim().toLowerCase() === normArtistName)
   )
   const isPlayingThisArtist = Boolean(artist.id > 0 && playingArtistId === artist.id)
-  const visibleTracks = showAll ? topTracks : topTracks.slice(0, 15)
 
   const handleMainPlay = (): void => {
     if (!topTracks.length) return
@@ -576,12 +597,21 @@ export function ArtistView() {
         />
       )}
 
-      {/* Popular Tracks Table */}
+      {/* Full Discography Tracks Table */}
       <section className="rounded-2xl bg-zinc-900/40 backdrop-blur-xl border border-white/10 p-3 sm:p-4 shadow-xl">
-        <div className="flex items-center justify-between gap-2 px-3 pb-3">
-          <h2 className="text-xl font-bold tracking-tight text-white">Популярное</h2>
+        <div className="flex items-center justify-between gap-2 px-3 pb-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-xl font-bold tracking-tight text-white">Все треки</h2>
+            {localTracksCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-[#00F5D4]/12 border border-[#00F5D4]/30 text-[11px] font-semibold text-[#00F5D4]">
+                из медиатеки: {localTracksCount}
+              </span>
+            )}
+          </div>
           {topTracks.length > 0 && (
-            <span className="text-xs text-zinc-400 tabular-nums">{topTracks.length} треков</span>
+            <span className="text-xs text-zinc-400 tabular-nums">
+              {topTracks.length} треков{hasMoreTracks ? '+' : ''}
+            </span>
           )}
         </div>
 
@@ -614,12 +644,12 @@ export function ArtistView() {
           </div>
         ) : topTracks.length === 0 ? (
           <div className="py-12 text-center text-sm text-zinc-400">
-            Популярные треки для «{artist.name}» не найдены.
+            Треки для «{artist.name}» не найдены.
           </div>
         ) : (
           <>
             <div className="flex flex-col gap-0.5">
-              {visibleTracks.map((tr, idx) => (
+              {topTracks.map((tr, idx) => (
                 <ArtistTrackRow
                   key={`${tr.id}-${idx}`}
                   track={tr}
@@ -629,14 +659,22 @@ export function ArtistView() {
               ))}
             </div>
 
-            {topTracks.length > 15 && (
-              <div className="px-3 pt-3">
+            {hasMoreTracks && (
+              <div ref={loadMoreSentinelRef} className="px-3 pt-4 pb-1 flex items-center justify-center">
                 <button
                   type="button"
-                  onClick={() => setShowAll((v) => !v)}
-                  className="text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-white active:scale-95 transition-all"
+                  disabled={activeArtistLoadingMore}
+                  onClick={() => void loadMoreArtistTracks()}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 hover:border-[#00F5D4]/40 text-xs font-bold text-white active:scale-95 transition-all disabled:opacity-60"
                 >
-                  {showAll ? 'Свернуть' : `Показать все (${topTracks.length})`}
+                  {activeArtistLoadingMore ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin text-[#00F5D4]" />
+                      Загружаем ещё треки…
+                    </>
+                  ) : (
+                    <>Загрузить ещё</>
+                  )}
                 </button>
               </div>
             )}

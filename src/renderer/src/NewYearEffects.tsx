@@ -104,7 +104,7 @@ export function SnowfallOverlay({
   const isPaused = paused || docHidden
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || isPaused) return
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d', { alpha: true })
@@ -136,14 +136,6 @@ export function SnowfallOverlay({
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncSize) : null
     ro?.observe(canvas)
     window.addEventListener('resize', syncSize)
-
-    if (isPaused) {
-      ctx.clearRect(0, 0, width, height)
-      return () => {
-        ro?.disconnect()
-        window.removeEventListener('resize', syncSize)
-      }
-    }
 
     let rafId = 0
     let lastTime = performance.now()
@@ -226,6 +218,7 @@ export interface NewYearTreeBackgroundProps {
   positioning?: 'fixed' | 'absolute'
   /** Compact framing centered on the tree (great for MiniWidget & Settings card) */
   compact?: boolean
+  background?: boolean
 }
 
 interface GarlandLight {
@@ -345,7 +338,8 @@ export function NewYearTreeBackground({
   dimOpacity,
   paused = false,
   positioning = 'fixed',
-  compact = false
+  compact = false,
+  background = false
 }: NewYearTreeBackgroundProps) {
   const uid = useId().replace(/:/g, '')
   const [docHidden, setDocHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
@@ -372,7 +366,7 @@ export function NewYearTreeBackground({
     <div
       className={`${positioning === 'absolute' ? 'absolute' : 'fixed'} inset-0 z-0 pointer-events-none overflow-hidden select-none ${
         isPaused ? 'ny-paused' : ''
-      }`}
+      } ${background ? 'z-0' : ''}`}
       aria-hidden="true"
     >
       {/* Blurred & slightly scaled animated festive night scene so blur never leaves light borders */}

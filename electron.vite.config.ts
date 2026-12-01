@@ -23,6 +23,9 @@ export default defineConfig({
       postcss: {
         plugins: [tailwind({ config: resolve('tailwind.config.cjs') }), autoprefixer()]
       }
+    },
+    server: {
+      host: '127.0.0.1'
     }
   }
 })

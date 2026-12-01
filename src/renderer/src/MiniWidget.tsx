@@ -1,282 +1,481 @@
-import { useEffect, useState } from 'react'
-import { Heart, Loader2, Maximize2, Music2, Pause, Play, SkipBack, SkipForward } from 'lucide-react'
-import type { MiniPlayerCommand, MiniPlayerState } from '../../shared/types'
+import { useEffect, useRef, useState } from 'react'
+import {
+  Heart,
+  Loader2,
+  Maximize2,
+  Music2,
+  Pause,
+  Play,
+  Repeat,
+  Repeat1,
+  SkipBack,
+  SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX
+} from 'lucide-react'
+import type { MiniPlayerCommand, MiniPlayerState, MiniProgressTick } from '../../shared/types'
 import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
 
-function fmtMini(sec: number): string {
-  if (!isFinite(sec) || sec < 0) return '0:00'
+function fmtMini(sec: number | undefined): string {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0:00'
   const s = Math.floor(sec)
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
 
-const DEFAULT_STATE: MiniPlayerState = {
+function clampUnitVolume(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0.8
+  return Math.max(0, Math.min(1, Math.round(v * 100) / 100))
+}
+
+const DEFAULT_MINI_STATE: MiniPlayerState = {
   track: null,
   playing: false,
   loading: false,
   progress: 0,
   duration: 0,
   liked: false,
-  ambient: ['rgba(29, 185, 84, 0.45)', 'rgba(0, 245, 212, 0.32)']
+  ambient: ['rgba(29,185,84,0.45)', 'rgba(0,245,212,0.32)'],
+  shuffle: false,
+  repeat: 'off',
+  volume: 0.8,
+  muted: false,
+  alwaysOnTop: true,
+  gameMode: false
 }
 
-export default function MiniWidget() {
-  const [state, setState] = useState<MiniPlayerState>(DEFAULT_STATE)
-  const [coverBroken, setCoverBroken] = useState(false)
-  const [bgBroken, setBgBroken] = useState(false)
+const DRAG = { WebkitAppRegion: 'drag' } as React.CSSProperties
+const NO_DRAG = { WebkitAppRegion: 'no-drag' } as React.CSSProperties
+
+const iconBtnBase =
+  'no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors active:scale-95 outline-none focus:outline-none cursor-pointer'
+const iconBtnIdle = 'text-zinc-300 hover:bg-white/12 hover:text-white'
+const iconBtnActive = 'text-[#1ed760] hover:bg-[#1ed760]/18'
+
+export default function MiniWidget({ initialState }: { initialState?: MiniPlayerState | null }) {
+  const [state, setState] = useState<MiniPlayerState>(() =>
+    initialState ? { ...DEFAULT_MINI_STATE, ...initialState } : DEFAULT_MINI_STATE
+  )
+  const [localVol, setLocalVol] = useState<number>(() => clampUnitVolume(initialState?.volume))
+  const [isDraggingVol, setIsDraggingVol] = useState(false)
+  const [isDraggingProg, setIsDraggingProg] = useState(false)
+  const [dragProgSec, setDragProgSec] = useState(0)
   const [docHidden, setDocHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
-  const [dragSec, setDragSec] = useState<number | null>(null)
+
+  const progRef = useRef<HTMLDivElement>(null)
+  const volRef = useRef<HTMLDivElement>(null)
+  const isDraggingVolRef = useRef(false)
+  const isDraggingProgRef = useRef(false)
+  const localVolRef = useRef(clampUnitVolume(initialState?.volume))
+  const dragProgSecRef = useRef(0)
+  const volCooldownUntilRef = useRef(0)
+  const progCooldownUntilRef = useRef(0)
 
   const send = (cmd: MiniPlayerCommand): void => {
     void window.api.miniSendCommand(cmd)
   }
 
   useEffect(() => {
-    let alive = true
-    void window.api
-      .miniGetState()
-      .then((initial) => {
-        if (alive && initial) setState(initial)
-      })
-      .catch(() => undefined)
-    const unsub = window.api.onMiniState((next) => {
-      setState(next)
-    })
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.code === 'Space') {
-        e.preventDefault()
-        send({ type: 'toggle' })
-      } else if (e.key === 'Escape') {
-        e.preventDefault()
-        send({ type: 'restore' })
-      }
-    }
     const onVis = (): void => setDocHidden(document.hidden)
-    window.addEventListener('keydown', onKey)
     document.addEventListener('visibilitychange', onVis)
-    return () => {
-      alive = false
-      unsub()
-      window.removeEventListener('keydown', onKey)
-      document.removeEventListener('visibilitychange', onVis)
-    }
+    return () => document.removeEventListener('visibilitychange', onVis)
   }, [])
 
   useEffect(() => {
-    setCoverBroken(false)
-    setDragSec(null)
-  }, [state.track?.id, state.track?.cover])
+    let mounted = true
 
-  useEffect(() => {
-    setBgBroken(false)
-  }, [state.customBg?.url])
+    if (!initialState) {
+      window.api
+        .miniGetState()
+        .then((st) => {
+          if (!mounted || !st) return
+          setState({ ...DEFAULT_MINI_STATE, ...st })
+          const v = clampUnitVolume(st.volume)
+          localVolRef.current = v
+          setLocalVol(v)
+        })
+        .catch(() => undefined)
+    }
 
-  const t = state.track
-  const safeDuration = state.duration > 0 ? state.duration : t?.duration || 1
-  const shownProgress = dragSec !== null ? dragSec : state.progress
-  const pct = safeDuration > 0 ? Math.max(0, Math.min(100, (shownProgress / safeDuration) * 100)) : 0
-  const bg = state.customBg
-  const nyTheme = Boolean(bg?.newYearTheme)
-  const customFileActive = Boolean(!nyTheme && bg?.enabled && bg.url && !bgBroken)
-  const anyBgActive = nyTheme || customFileActive
-  const pauseBg = Boolean((bg?.pauseOnHide ?? true) && docHidden)
-  const snow = state.snow
+    const unsubState = window.api.onMiniState((s: MiniPlayerState) => {
+      if (!mounted || !s) return
+      const now = Date.now()
+      setState((prev) => ({
+        ...DEFAULT_MINI_STATE,
+        ...s,
+        progress: isDraggingProgRef.current || now < progCooldownUntilRef.current ? prev.progress : s.progress
+      }))
+      if (!isDraggingVolRef.current && now >= volCooldownUntilRef.current) {
+        const v = clampUnitVolume(s.volume)
+        localVolRef.current = v
+        setLocalVol(v)
+      }
+    })
+
+    const unsubProgress = window.api.onMiniProgress((tick: MiniProgressTick) => {
+      if (!mounted || !tick) return
+      const now = Date.now()
+      setState((prev) => ({
+        ...prev,
+        progress: isDraggingProgRef.current || now < progCooldownUntilRef.current ? prev.progress : tick.progress,
+        duration: Number.isFinite(tick.duration) && tick.duration > 0 ? tick.duration : prev.duration,
+        playing: tick.playing,
+        ...(tick.loading !== undefined ? { loading: tick.loading } : {})
+      }))
+    })
+
+    return () => {
+      mounted = false
+      unsubState()
+      unsubProgress()
+    }
+  }, [initialState])
+
+  const dur = state.duration > 0 ? state.duration : state.track?.duration || 0
+  const curProg = isDraggingProg ? dragProgSec : state.progress
+  const progPct = dur > 0 ? Math.max(0, Math.min(100, (curProg / dur) * 100)) : 0
+  const dispVol = state.muted && !isDraggingVol ? 0 : localVol
+  const dispVolPct = Math.round(dispVol * 100)
+  const isSuspended = docHidden || Boolean(state.gameMode)
+
+  const computeProgSec = (clientX: number): number => {
+    const el = progRef.current
+    if (!el || dur <= 0) return 0
+    const rect = el.getBoundingClientRect()
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)))
+    return frac * dur
+  }
+
+  const onProgressPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0 || dur <= 0) return
+    e.stopPropagation()
+    isDraggingProgRef.current = true
+    setIsDraggingProg(true)
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const sec = computeProgSec(e.clientX)
+    dragProgSecRef.current = sec
+    setDragProgSec(sec)
+  }
+
+  const onProgressPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!isDraggingProgRef.current) return
+    const sec = computeProgSec(e.clientX)
+    dragProgSecRef.current = sec
+    setDragProgSec(sec)
+  }
+
+  const onProgressPointerUp = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!isDraggingProgRef.current) return
+    isDraggingProgRef.current = false
+    setIsDraggingProg(false)
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    const sec = dragProgSecRef.current
+    progCooldownUntilRef.current = Date.now() + 300
+    setState((prev) => ({ ...prev, progress: sec }))
+    send({ type: 'seek', sec })
+  }
+
+  const computeVolUnit = (clientX: number): number => {
+    const el = volRef.current
+    if (!el) return localVolRef.current
+    const rect = el.getBoundingClientRect()
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)))
+    return Math.round(frac * 100) / 100
+  }
+
+  const commitVolume = (nextVol: number): void => {
+    const clamped = clampUnitVolume(nextVol)
+    localVolRef.current = clamped
+    setLocalVol(clamped)
+    volCooldownUntilRef.current = Date.now() + 300
+    setState((prev) => ({ ...prev, volume: clamped, muted: clamped === 0 }))
+    send({ type: 'setVolume', volume: clamped })
+  }
+
+  const onVolumePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    isDraggingVolRef.current = true
+    setIsDraggingVol(true)
+    e.currentTarget.setPointerCapture(e.pointerId)
+    commitVolume(computeVolUnit(e.clientX))
+  }
+
+  const onVolumePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!isDraggingVolRef.current) return
+    commitVolume(computeVolUnit(e.clientX))
+  }
+
+  const onVolumePointerUp = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!isDraggingVolRef.current) return
+    isDraggingVolRef.current = false
+    setIsDraggingVol(false)
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    commitVolume(localVolRef.current)
+  }
+
+  const onVolumeWheel = (e: React.WheelEvent): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const delta = e.deltaY > 0 ? -0.05 : 0.05
+    commitVolume(localVolRef.current + delta)
+  }
+
+  const repeatOn = Boolean(state.repeat && state.repeat !== 'off')
 
   return (
-    <div className="w-full h-full p-1 bg-transparent select-none overflow-hidden">
-      <div
-        className={`drag-region relative w-full h-full rounded-2xl border border-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.7)] px-2.5 pt-2 pb-1.5 flex flex-col justify-between overflow-hidden text-white ${
-          anyBgActive ? 'bg-[#09090b]' : 'bg-zinc-950/88 backdrop-blur-2xl'
-        }`}
-      >
-        {/* Synced New Year Tree preset or Custom GIF / Image background for Floating Mini-Player */}
-        {nyTheme && bg ? (
-          <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden" aria-hidden="true">
-            <NewYearTreeBackground
-              positioning="absolute"
-              compact
-              blurPx={bg.blur}
-              dimOpacity={bg.dim / 100}
-              paused={pauseBg}
-            />
-            <div
-              className="absolute inset-0"
-              style={{
-                background: `rgba(12, 12, 16, ${Math.min(0.85, (bg.glassOpacity / 100) * 0.6)})`
-              }}
-            />
-          </div>
-        ) : customFileActive && bg ? (
-          <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden" aria-hidden="true">
-            {!pauseBg && (
-              <img
-                src={bg.url}
-                alt=""
-                onError={() => setBgBroken(true)}
-                className="w-full h-full object-cover"
-                style={{
-                  filter: `blur(${bg.blur}px)`,
-                  transform: 'scale(1.12)'
-                }}
-              />
-            )}
-            <div
-              className="absolute inset-0"
-              style={{ background: `rgba(8, 8, 12, ${bg.dim / 100})` }}
-            />
-            <div
-              className="absolute inset-0"
-              style={{
-                background: `rgba(12, 12, 16, ${Math.min(0.85, (bg.glassOpacity / 100) * 0.65)})`
-              }}
-            />
-          </div>
+    <div
+      style={DRAG}
+      className={`w-screen h-screen rounded-2xl overflow-hidden select-none relative bg-zinc-950 text-white ${
+        isSuspended ? 'ny-paused' : ''
+      }`}
+    >
+      {/* Background layer (z-0, non-interactive) */}
+      <div className="absolute inset-0 z-0 pointer-events-none overflow-hidden">
+        {!isSuspended && state.customBg?.newYearTheme ? (
+          <NewYearTreeBackground positioning="absolute" compact paused={isSuspended} blurPx={8} dimOpacity={0.35} />
+        ) : !isSuspended && state.customBg?.enabled && state.customBg.url ? (
+          <img
+            src={state.customBg.url}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover scale-110"
+            style={{
+              filter: `blur(${Math.min(18, Math.round((state.customBg.blur ?? 8) * 0.5))}px)`,
+              opacity: Math.max(0.25, 1 - (state.customBg.dim ?? 45) / 100)
+            }}
+          />
+        ) : !isSuspended && state.track?.cover ? (
+          <img
+            src={state.track.cover}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl opacity-40"
+          />
         ) : null}
 
-        {/* Ambient glow synced with current cover */}
-        <div
-          className={`pointer-events-none absolute -top-12 -left-10 w-36 h-36 rounded-full blur-2xl transition-all duration-700 ${
-            nyTheme ? 'opacity-15' : customFileActive ? 'opacity-25' : 'opacity-55'
-          }`}
-          style={{ background: state.ambient[0] }}
-        />
-        <div
-          className={`pointer-events-none absolute -bottom-12 -right-8 w-32 h-32 rounded-full blur-2xl transition-all duration-700 ${
-            nyTheme ? 'opacity-10' : customFileActive ? 'opacity-20' : 'opacity-40'
-          }`}
-          style={{ background: state.ambient[1] }}
-        />
-
-        {/* Synced Snowfall overlay inside Floating Mini-Player */}
-        {snow?.enabled && (
+        {!isSuspended && state.snow?.enabled && (
           <SnowfallOverlay
-            enabled={snow.enabled}
-            intensity={snow.intensity}
-            speed={snow.speed}
-            scale={snow.scale}
-            paused={docHidden}
+            enabled={Boolean(state.snow.enabled && !isSuspended)}
+            intensity={state.snow.intensity}
+            speed={state.snow.speed}
+            scale={state.snow.scale}
+            paused={isSuspended}
             positioning="absolute"
-            densityMultiplier={0.35}
+            densityMultiplier={0.32}
           />
         )}
 
-        {/* Top row: cover + meta + controls + restore button */}
-        <div className="relative z-10 flex items-center gap-2.5 min-w-0">
-          <div className="w-14 h-14 rounded-xl overflow-hidden shrink-0 border border-white/10 shadow-lg bg-zinc-800/80 flex items-center justify-center">
-            {t?.cover && !coverBroken ? (
+        <div
+          className={`absolute inset-0 ${
+            isSuspended ? 'bg-zinc-950/95' : 'bg-zinc-950/65 backdrop-blur-xl'
+          }`}
+        />
+      </div>
+
+      {/* Main compact horizontal card layout (z-10) */}
+      <div className="relative z-10 flex flex-col justify-between w-full h-full px-3 pt-2.5 pb-2">
+        {/* Top row: Left cover (60x60) | Center title/artist + playback controls | Right expand + volume/like */}
+        <div className="flex items-center gap-2.5 min-w-0">
+          {/* Left: Square rounded cover ~60x60 */}
+          <div className="w-[60px] h-[60px] rounded-xl overflow-hidden bg-white/10 shrink-0 shadow-lg flex items-center justify-center">
+            {state.track?.cover ? (
               <img
-                src={t.cover}
-                onError={() => setCoverBroken(true)}
-                className="w-full h-full object-cover"
+                src={state.track.cover}
                 alt=""
+                draggable={false}
+                className="w-full h-full object-cover"
               />
             ) : (
-              <Music2 size={20} className="text-zinc-500" />
+              <Music2 size={24} strokeWidth={2} className="text-zinc-400" />
             )}
           </div>
 
-          <div className="flex-1 min-w-0 flex flex-col justify-between h-14">
-            <div className="flex items-start justify-between gap-1">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-bold text-white truncate leading-tight" title={t?.title ?? 'Wave Player'}>
-                  {t?.title ?? 'Wave'}
-                </div>
-                <div className="text-[11px] text-zinc-400 truncate leading-tight mt-0.5" title={t?.artist ?? ''}>
-                  {t?.artist ?? 'Нет активного трека'}
-                </div>
+          {/* Center: Title + Artist on top, Prev / Play-Pause / Next / Repeat on bottom */}
+          <div className="flex-1 min-w-0 h-[60px] flex flex-col justify-between py-0.5">
+            <div className="min-w-0 pr-1">
+              <div className="text-[13px] font-bold text-white leading-tight truncate">
+                {state.track?.title || 'Ничего не играет'}
               </div>
-              <button
-                type="button"
-                onClick={() => send({ type: 'restore' })}
-                className="no-drag text-zinc-400 hover:text-white p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0 -mt-0.5 -mr-0.5"
-                title="Вернуться в главное окно (Esc)"
-              >
-                <Maximize2 size={13} />
-              </button>
+              <div className="text-[11px] text-zinc-400 leading-tight truncate mt-0.5">
+                {state.track?.artist || 'Wave'}
+              </div>
             </div>
 
-            <div className="no-drag flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!t}
-                  onClick={() => send({ type: 'prev' })}
-                  className="text-zinc-300 hover:text-white disabled:opacity-35 p-0.5 active:scale-95 transition-all"
-                  title="Предыдущий трек"
-                >
-                  <SkipBack size={15} />
-                </button>
-                <button
-                  type="button"
-                  disabled={!t}
-                  onClick={() => send({ type: 'toggle' })}
-                  className="w-7 h-7 rounded-full bg-white text-black disabled:opacity-40 flex items-center justify-center hover:scale-105 active:scale-95 transition-transform shadow-[0_0_14px_rgba(255,255,255,0.3)]"
-                  title={state.playing ? 'Пауза (Space)' : 'Воспроизвести (Space)'}
-                >
-                  {state.loading ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : state.playing ? (
-                    <Pause size={14} />
-                  ) : (
-                    <Play size={14} className="ml-0.5 fill-black" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={!t}
-                  onClick={() => send({ type: 'next' })}
-                  className="text-zinc-300 hover:text-white disabled:opacity-35 p-0.5 active:scale-95 transition-all"
-                  title="Следующий трек"
-                >
-                  <SkipForward size={15} />
-                </button>
+            <div className="flex items-center gap-1 no-drag" style={NO_DRAG}>
+              <button
+                type="button"
+                onClick={() => send({ type: 'prev' })}
+                style={NO_DRAG}
+                title="Предыдущий трек"
+                aria-label="Предыдущий трек"
+                className={`${iconBtnBase} ${iconBtnIdle}`}
+              >
+                <SkipBack size={15} strokeWidth={2} className="fill-current" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => send({ type: 'toggle' })}
+                style={NO_DRAG}
+                title={state.playing ? 'Пауза' : 'Воспроизвести'}
+                aria-label={state.playing ? 'Пауза' : 'Воспроизвести'}
+                className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white text-black hover:scale-105 active:scale-95 transition-transform shadow-md outline-none focus:outline-none cursor-pointer"
+              >
+                {state.loading ? (
+                  <Loader2 size={14} strokeWidth={2.2} className="animate-spin text-black" />
+                ) : state.playing ? (
+                  <Pause size={13} strokeWidth={2} className="fill-black text-black" />
+                ) : (
+                  <Play size={13} strokeWidth={2} className="fill-black text-black ml-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => send({ type: 'next' })}
+                style={NO_DRAG}
+                title="Следующий трек"
+                aria-label="Следующий трек"
+                className={`${iconBtnBase} ${iconBtnIdle}`}
+              >
+                <SkipForward size={15} strokeWidth={2} className="fill-current" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => send({ type: 'cycleRepeat' })}
+                style={NO_DRAG}
+                title={
+                  state.repeat === 'one'
+                    ? 'Повтор одного трека'
+                    : state.repeat === 'all'
+                      ? 'Повтор плейлиста'
+                      : 'Повтор выключен'
+                }
+                aria-label="Повтор"
+                className={`${iconBtnBase} ${repeatOn ? iconBtnActive : iconBtnIdle}`}
+              >
+                {state.repeat === 'one' ? (
+                  <Repeat1 size={14} strokeWidth={2.2} />
+                ) : (
+                  <Repeat size={14} strokeWidth={2} />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Maximize2 top-right, Volume + Like bottom-right */}
+          <div className="h-[60px] shrink-0 flex flex-col items-end justify-between py-0.5 no-drag" style={NO_DRAG}>
+            <button
+              type="button"
+              onClick={() => send({ type: 'restoreWindow' })}
+              style={NO_DRAG}
+              title="Развернуть в основное окно"
+              aria-label="Развернуть в основное окно"
+              className={`${iconBtnBase} ${iconBtnIdle} -mt-0.5 -mr-0.5`}
+            >
+              <Maximize2 size={14} strokeWidth={2} />
+            </button>
+
+            <div className="flex items-center gap-1 no-drag" style={NO_DRAG} onWheel={onVolumeWheel}>
+              <button
+                type="button"
+                onClick={() => send({ type: 'toggleMute' })}
+                style={NO_DRAG}
+                title={dispVol === 0 ? 'Включить звук' : `Громкость ${dispVolPct}% (клик — без звука)`}
+                aria-label={dispVol === 0 ? 'Включить звук' : 'Выключить звук'}
+                className={`${iconBtnBase} ${iconBtnIdle}`}
+              >
+                {dispVol === 0 ? (
+                  <VolumeX size={14} strokeWidth={2} />
+                ) : dispVol < 0.5 ? (
+                  <Volume1 size={14} strokeWidth={2} />
+                ) : (
+                  <Volume2 size={14} strokeWidth={2} />
+                )}
+              </button>
+
+              <div
+                ref={volRef}
+                role="slider"
+                aria-label="Громкость"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={dispVolPct}
+                style={NO_DRAG}
+                onPointerDown={onVolumePointerDown}
+                onPointerMove={onVolumePointerMove}
+                onPointerUp={onVolumePointerUp}
+                onPointerCancel={onVolumePointerUp}
+                className="no-drag w-[46px] h-5 flex items-center cursor-pointer group/vol px-[4px] touch-none"
+              >
+                <div className="w-full h-1 bg-white/20 rounded-full relative">
+                  <div
+                    className="absolute inset-y-0 left-0 bg-[#1ed760] rounded-full"
+                    style={{ width: `${dispVolPct}%` }}
+                  />
+                  <div
+                    className={`w-2 h-2 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.75)] absolute top-1/2 -translate-y-1/2 -translate-x-1/2 pointer-events-none transition-opacity ${
+                      isDraggingVol ? 'opacity-100 scale-110' : 'opacity-0 group-hover/vol:opacity-100'
+                    }`}
+                    style={{ left: `${dispVolPct}%` }}
+                  />
+                </div>
               </div>
 
               <button
                 type="button"
-                disabled={!t}
                 onClick={() => send({ type: 'toggleLike' })}
-                className="text-zinc-400 hover:text-white disabled:opacity-30 p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all"
-                title={state.liked ? 'Убрать из избранного' : 'В избранное'}
+                style={NO_DRAG}
+                title={state.liked ? 'Убрать из любимых' : 'В любимые'}
+                aria-label={state.liked ? 'Убрать из любимых' : 'В любимые'}
+                className={`${iconBtnBase} ${state.liked ? iconBtnActive : iconBtnIdle}`}
               >
-                <Heart size={15} className={state.liked ? 'fill-accent text-accent' : ''} />
+                <Heart size={14} strokeWidth={2} className={state.liked ? 'fill-[#1ed760] text-[#1ed760]' : ''} />
               </button>
             </div>
           </div>
         </div>
 
-        {/* Bottom row: thin interactive progress bar */}
-        <div className="no-drag relative z-10 flex items-center gap-2 pt-1">
-          <span className="text-[9.5px] text-zinc-400 tabular-nums leading-none w-7 shrink-0">
-            {fmtMini(shownProgress)}
+        {/* Bottom full-width progress bar row */}
+        <div className="flex items-center gap-2 select-none no-drag pt-1" style={NO_DRAG}>
+          <span className="text-[10px] text-zinc-400 font-mono tabular-nums w-8 text-right shrink-0">
+            {fmtMini(curProg)}
           </span>
-          <div className="group slider-group relative flex-1 h-4 flex items-center">
-            <div className="w-full h-[4px] rounded-full bg-white/20 overflow-hidden pointer-events-none">
+          <div
+            ref={progRef}
+            role="slider"
+            aria-label="Позиция трека"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(dur)}
+            aria-valuenow={Math.round(curProg)}
+            style={NO_DRAG}
+            onPointerDown={onProgressPointerDown}
+            onPointerMove={onProgressPointerMove}
+            onPointerUp={onProgressPointerUp}
+            onPointerCancel={onProgressPointerUp}
+            className="no-drag flex-1 h-4 flex items-center cursor-pointer group/prog px-[5px] touch-none"
+          >
+            <div className="w-full h-1 bg-white/20 rounded-full relative">
               <div
-                className="h-full rounded-full bg-[#1db954]"
-                style={{ width: `${pct}%` }}
+                className="absolute inset-y-0 left-0 bg-[#1ed760] rounded-full"
+                style={{ width: `${progPct}%` }}
+              />
+              <div
+                className={`w-2.5 h-2.5 rounded-full bg-white shadow-[0_1px_4px_rgba(0,0,0,0.75)] absolute top-1/2 -translate-y-1/2 -translate-x-1/2 pointer-events-none transition-[opacity,transform] ${
+                  isDraggingProg
+                    ? 'opacity-100 scale-110'
+                    : 'opacity-0 scale-90 group-hover/prog:opacity-100 group-hover/prog:scale-100'
+                }`}
+                style={{ left: `${progPct}%` }}
               />
             </div>
-            <input
-              type="range"
-              disabled={!t}
-              min={0}
-              max={safeDuration}
-              step={0.25}
-              value={Math.min(shownProgress, safeDuration)}
-              onPointerDown={(e) => setDragSec(Number((e.target as HTMLInputElement).value))}
-              onChange={(e) => {
-                const v = Number(e.target.value)
-                setDragSec(v)
-                send({ type: 'seek', sec: v })
-              }}
-              onPointerUp={() => setDragSec(null)}
-              onPointerCancel={() => setDragSec(null)}
-              className="wave-slider mini-slider absolute inset-0 w-full h-full m-0"
-              aria-label="Перемотка трека"
-            />
           </div>
-          <span className="text-[9.5px] text-zinc-400 tabular-nums leading-none w-7 text-right shrink-0">
-            {fmtMini(state.duration)}
+          <span className="text-[10px] text-zinc-400 font-mono tabular-nums w-8 text-left shrink-0">
+            {fmtMini(dur)}
           </span>
         </div>
       </div>

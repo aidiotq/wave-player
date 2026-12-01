@@ -16,6 +16,7 @@ export interface Track {
   explicit?: boolean
   liked?: boolean
   cached?: boolean
+  addedAt?: number
 }
 
 export interface LibraryStats {
@@ -33,6 +34,27 @@ export interface PlaylistInfo {
   count: number
 }
 
+export interface DaylistState {
+  /** Unique cycle ID - changes when Daylist regenerates */
+  cycleId: string
+  /** Time of day when this cycle was generated */
+  timeOfDay: 'morning' | 'afternoon' | 'evening' | 'night'
+  /** Timestamp when this cycle was generated */
+  generatedAt: number
+  /** Next auto-generate timestamp (generatedAt + 8 hours) */
+  nextUpdateAt: number
+  /** Display title (e.g. "🌅 Утро" or "☀️ Дневной фокус") */
+  title: string
+  /** Display subtitle (e.g. "Энергичные треки для пробуждения") */
+  subtitle: string
+  /** SVG data URL gradient cover */
+  cover: string
+  /** Current tracks in this cycle */
+  tracks: Track[]
+  /** If user saved this cycle, ID of saved playlist copy (doesn't block regeneration) */
+  savedCycleId?: string | null
+}
+
 export interface LocalPlaylist {
   id: number
   title: string
@@ -41,6 +63,12 @@ export interface LocalPlaylist {
   sourceUrl: string
   count: number
   createdAt: number
+  isDaylist?: boolean
+  daylistMeta?: {
+    timeOfDay: 'morning' | 'afternoon' | 'evening' | 'night'
+    lastUpdated: number
+    nextUpdateAt: number
+  }
 }
 
 export interface UpdatePlaylistPayload {
@@ -91,10 +119,21 @@ export interface FollowedArtist {
   addedAt: number
 }
 
+export interface ArtistTracksPage {
+  tracks: Track[]
+  hasMore: boolean
+  nextOffset: number
+  total: number
+}
+
 export interface ArtistPageData {
   artist: ArtistSummary
   topTracks: Track[]
   relatedArtists: ArtistSummary[]
+  hasMore?: boolean
+  nextOffset?: number
+  totalTracks?: number
+  localTracksCount?: number
 }
 
 export interface ImportProgress {
@@ -189,6 +228,13 @@ export interface CustomBgFileResult {
   settings: AppSettings
 }
 
+export interface MiniProgressTick {
+  progress: number
+  duration: number
+  playing: boolean
+  loading?: boolean
+}
+
 export interface MiniPlayerState {
   track: {
     id: string
@@ -206,6 +252,12 @@ export interface MiniPlayerState {
   ambient: [string, string]
   customBg?: CustomBgMiniState
   snow?: SnowMiniState
+  shuffle?: boolean
+  repeat?: 'off' | 'all' | 'one'
+  volume?: number
+  muted?: boolean
+  alwaysOnTop?: boolean
+  gameMode?: boolean
 }
 
 export type MiniPlayerCommand =
@@ -215,6 +267,12 @@ export type MiniPlayerCommand =
   | { type: 'toggleLike' }
   | { type: 'seek'; sec: number }
   | { type: 'restore' }
+  | { type: 'restoreWindow' }
+  | { type: 'toggleShuffle' }
+  | { type: 'cycleRepeat' }
+  | { type: 'setVolume'; volume: number }
+  | { type: 'toggleMute' }
+  | { type: 'togglePin' }
 
 export interface FallbackEvent {
   trackId: string
@@ -338,6 +396,10 @@ export interface DjTtsResponse {
 export interface DjChatHistoryTurn {
   role: 'user' | 'dj'
   text: string
+  /** Preserved mode from previous DJ response so the LLM sees consistent JSON in conversation history. */
+  mode?: DjChatMode
+  /** Number of tracks returned in the previous DJ response (used to reconstruct assistant JSON in history). */
+  trackCount?: number
 }
 
 export interface DjGeneratedAlbum {
@@ -393,6 +455,14 @@ export interface DjChatRequest {
   intent?: 'wave' | 'album'
   currentTrack?: Pick<Track, 'id' | 'artist' | 'title' | 'genre' | 'bpm'> | null
   queueTracks?: { id?: string; artist: string; title: string }[]
+  /** Strict rules of the active AI DJ session (quick chips / background refill), injected into the system prompt. */
+  sessionRules?: string
+  /** "Similar to current track" request: the local similar-track engine may be used as a fallback. */
+  similarToCurrent?: boolean
+  /** Background wave refill: skip TTS synthesis for this reply. */
+  silent?: boolean
+  /** Upper bound of returned tracks (3–7, default 7). */
+  maxTracks?: number
 }
 
 export interface DjChatResponse {
@@ -539,6 +609,10 @@ export interface AppSettings {
   snowScale: number
   discoveryMode: DiscoveryMode
   waveTimeAdapt: boolean
+  /** Performance mode: disable heavy effects even in focused window */
+  gameModeEnabled: boolean
+  /** Auto-suspend graphics when window is hidden or minimized */
+  suspendGraphicsInBackground: boolean
 }
 
 export interface LyricLine {
@@ -737,10 +811,13 @@ export interface Api {
   importFile(): Promise<ImportResult | null>
   localPlaylists(): Promise<LocalPlaylist[]>
   localPlaylistTracks(id: number): Promise<Track[]>
+  saveRecommendedPlaylist(id: number): Promise<LocalPlaylist>
   createLocalPlaylist(title: string, tracks: Track[], description?: string): Promise<LocalPlaylist>
+  daylistUpsert(title: string, tracks: Track[], description?: string, daylistMeta?: { timeOfDay: string; lastUpdated: number; nextUpdateAt: number }): Promise<LocalPlaylist>
   updatePlaylist(id: number, payload: UpdatePlaylistPayload): Promise<LocalPlaylist>
   deletePlaylist(id: number): Promise<void>
   deleteLocalPlaylist(id: number): Promise<void>
+  addTrackToPlaylist(playlistId: number, track: Track): Promise<RemoveTrackFromPlaylistResult & { added: boolean }>
   removeTrackFromPlaylist(playlistId: number, trackId: string): Promise<RemoveTrackFromPlaylistResult>
   pickPlaylistCover(): Promise<PickPlaylistCoverResult | null>
   generateTrackRadio(seedTrack: Track, opts?: { refresh?: boolean }): Promise<TrackRadioStation>
@@ -748,7 +825,20 @@ export interface Api {
   listRecentRadios(limit?: number): Promise<TrackRadioStation[]>
   updateRecentRadio(station: TrackRadioStation): Promise<TrackRadioStation[]>
   saveRadioAsPlaylist(title: string, tracks: Track[]): Promise<LocalPlaylist>
-  getArtistPage(ref: { artistId?: number; artistName?: string }): Promise<ArtistPageData | null>
+  getArtistPage(ref: {
+    artistId?: number
+    artistName?: string
+    requestId?: string
+    pageSize?: number
+  }): Promise<ArtistPageData | null>
+  getArtistTracksPage(ref: {
+    artistId?: number
+    artistName?: string
+    offset: number
+    limit?: number
+    requestId?: string
+  }): Promise<ArtistTracksPage>
+  cancelArtistRequest(requestId?: string): Promise<void>
   listFollowedArtists(): Promise<FollowedArtist[]>
   followArtist(artist: ArtistSummary | { id?: string | number; name: string; picture?: string; pictureUrl?: string; fans?: number }): Promise<FollowedArtist[]>
   unfollowArtist(artistId: string | number): Promise<FollowedArtist[]>
@@ -760,15 +850,17 @@ export interface Api {
   deleteBookmark(id: number): Promise<void>
   mergeCloudBookmarks(items: CloudBookmarkInput[]): Promise<void>
   setCompact(enabled: boolean): Promise<void>
-  openMiniPlayer(): Promise<void>
+  openMiniPlayer(initialState?: MiniPlayerState): Promise<void>
   closeMiniPlayer(restoreMain?: boolean): Promise<void>
   miniGetState(): Promise<MiniPlayerState | null>
   miniSendState(state: MiniPlayerState): void
+  miniSendProgress(tick: MiniProgressTick): void
   miniSendCommand(cmd: MiniPlayerCommand): Promise<void>
   winMinimize(): Promise<void>
   winToggleMaximize(): Promise<void>
   winClose(): Promise<void>
   winIsMaximized(): Promise<boolean>
+  winIsHidden(): Promise<boolean>
   openExternal(url: string): Promise<void>
   setWaveAuthToken(token: string | null): Promise<void>
   spotifyStatus(): Promise<SpotifyStatus>
@@ -825,6 +917,7 @@ export interface Api {
   onUpdateError(cb: (ev: UpdateErrorEvent) => void): () => void
   onDiscordStatus(cb: (s: DiscordRpcStatus) => void): () => void
   onMiniState(cb: (s: MiniPlayerState) => void): () => void
+  onMiniProgress(cb: (tick: MiniProgressTick) => void): () => void
   onMiniCommand(cb: (cmd: MiniPlayerCommand) => void): () => void
   onMiniOpen(cb: (open: boolean) => void): () => void
 }

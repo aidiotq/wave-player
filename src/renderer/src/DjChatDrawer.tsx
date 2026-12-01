@@ -95,6 +95,7 @@ export function DjChatDrawer() {
     djDailyLimit,
     skipDjSpeech,
     sendDjChatMessage,
+    sendDjChatQuickChip,
     openDjAlbum,
     playDjAlbum,
     saveDjAlbumToLibrary,
@@ -634,7 +635,7 @@ export function DjChatDrawer() {
                   key={chip}
                   type="button"
                   disabled={djChatBusy}
-                  onClick={() => void sendDjChatMessage(chip, chatIntent)}
+                  onClick={() => void sendDjChatQuickChip(chip, chatIntent)}
                   className="px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-[#00F5D4]/15 hover:text-[#00F5D4] border border-white/10 hover:border-[#00F5D4]/35 text-[11px] font-medium text-zinc-300 disabled:opacity-40 active:scale-95 transition-all"
                 >
                   {chip}

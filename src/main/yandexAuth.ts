@@ -70,8 +70,11 @@ export function getYandexToken(): string | null {
 }
 
 export function invalidateYandexUrl(id: string): void {
+  const cleanRef = String(id || '').replace(/^ym:/i, '')
   for (const key of streamCache.keys()) {
-    if (key.startsWith(`ym:${id}:`)) streamCache.delete(key)
+    if (key.startsWith(`ym:${cleanRef}:`) || key.startsWith(`ym:${id}:`)) {
+      streamCache.delete(key)
+    }
   }
 }
 
@@ -546,10 +549,18 @@ export async function fetchYandexTrackRadio(seedTrack: Track, limit = 14): Promi
   return out.length ? hydrateTracks(out.slice(0, limit)) : []
 }
 
-export async function resolveYandexStreamUrl(trackId: string, quality: AudioQuality = '320'): Promise<string> {
+export async function resolveYandexStreamUrl(
+  trackId: string,
+  quality: AudioQuality = '320',
+  forceFresh = false
+): Promise<string> {
   const cacheKey = `ym:${trackId}:${quality}`
-  const hit = streamCache.get(cacheKey)
-  if (hit && hit.exp > Date.now()) return hit.url
+  if (!forceFresh) {
+    const hit = streamCache.get(cacheKey)
+    if (hit && hit.exp > Date.now()) return hit.url
+  } else {
+    streamCache.delete(cacheKey)
+  }
   if (!auth) throw new Error('Войдите в Яндекс Музыку для воспроизведения этого трека')
 
   const infos = (await ymJson(`/tracks/${encodeURIComponent(trackId)}/download-info`, auth.accessToken)) as any[]
@@ -647,9 +658,10 @@ export async function downloadYandexToCache(t: Track, quality: AudioQuality = '3
 export async function fetchYandexStreamResponse(
   trackId: string,
   rangeHeader: string,
-  quality: AudioQuality = '320'
+  quality: AudioQuality = '320',
+  forceFresh = false
 ): Promise<Response> {
-  const url = await resolveYandexStreamUrl(trackId, quality)
+  const url = await resolveYandexStreamUrl(trackId, quality, forceFresh)
   return ymSession().fetch(url, { headers: { Range: rangeHeader } })
 }
 

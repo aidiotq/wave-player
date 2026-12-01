@@ -26,6 +26,8 @@ class AdaptivePrefetchManager {
   private pinnedIds = new Set<string>()
   private measuredMbps: number | null = null
   private listener: ((info: PrefetchInfo) => void) | null = null
+  private generation = 0
+  private warmedUrlIds = new Set<string>()
 
   constructor() {
     const conn = this.getConn()
@@ -83,7 +85,11 @@ class AdaptivePrefetchManager {
   }
 
   /** Returns an in-memory Blob URL if buffered, otherwise the standard wave:// stream URL. */
-  public getPlayableUrl(track: Track): string {
+  public getPlayableUrl(track: Track, forceFresh = false): string {
+    if (forceFresh) {
+      this.invalidateTrack(track.id)
+      return streamUrl(track, true)
+    }
     return this.ready.get(track.id)?.blobUrl ?? streamUrl(track)
   }
 
@@ -91,7 +97,33 @@ class AdaptivePrefetchManager {
     return this.ready.has(id)
   }
 
-  /** Guarantees a specific upcoming track starts preloading immediately (e.g. >=15s before crossfade). */
+  /** Evicts any cached Blob/in-flight download for a track (e.g. before forceFresh retry). */
+  public invalidateTrack(id: string): void {
+    const ctrl = this.inFlight.get(id)
+    if (ctrl) {
+      ctrl.abort()
+      this.inFlight.delete(id)
+    }
+    const entry = this.ready.get(id)
+    if (entry) {
+      URL.revokeObjectURL(entry.blobUrl)
+      this.ready.delete(id)
+    }
+    this.warmedUrlIds.delete(id)
+    this.pendingOrder = this.pendingOrder.filter((t) => t.id !== id)
+    this.emit()
+  }
+
+  /** Cancels any stale in-flight prefetch operations when queue changes or user skips manually. */
+  public cancelStale(): void {
+    this.generation++
+    for (const ctrl of this.inFlight.values()) ctrl.abort()
+    this.inFlight.clear()
+    this.pendingOrder = []
+    this.emit()
+  }
+
+  /** Guarantees a specific upcoming track starts preloading immediately (~15s before current ends). */
   public ensureTrackReady(track: Track | undefined): void {
     if (!track || track.source === 'local') return
     if (this.ready.has(track.id) || this.inFlight.has(track.id)) return
@@ -103,6 +135,11 @@ class AdaptivePrefetchManager {
 
   /** Updates the active prefetch window and immediately frees RAM for played/dropped tracks. */
   public sync(queue: Track[], currentIndex: number, pinned: Iterable<string>): void {
+    const prevNextId = this.lastQueue[this.lastIndex + 1]?.id
+    const nextNextId = queue[currentIndex + 1]?.id
+    if (prevNextId !== nextNextId) {
+      this.generation++
+    }
     this.lastQueue = queue
     this.lastIndex = currentIndex
     this.pinnedIds = new Set(pinned)
@@ -133,6 +170,9 @@ class AdaptivePrefetchManager {
         URL.revokeObjectURL(entry.blobUrl)
         this.ready.delete(id)
       }
+    }
+    for (const id of [...this.warmedUrlIds]) {
+      if (!keep.has(id)) this.warmedUrlIds.delete(id)
     }
 
     this.pendingOrder = upcoming.filter((t) => !this.ready.has(t.id) && !this.inFlight.has(t.id))
@@ -172,14 +212,18 @@ class AdaptivePrefetchManager {
   }
 
   private async prefetchTrack(track: Track): Promise<void> {
+    const genAtStart = this.generation
     const ctrl = new AbortController()
     this.inFlight.set(track.id, ctrl)
     this.emit()
 
+    const isStale = (): boolean => ctrl.signal.aborted || genAtStart !== this.generation
+
     try {
-      // Stage 1: warm up & cache direct stream URL in main process (yt-dlp / Yandex MD5 / local)
+      // Stage 1: warm up & cache direct stream URL in main process (Yandex / SoundCloud / yt-dlp)
       const ok = await window.api.prefetch(track)
-      if (!ok || ctrl.signal.aborted) return
+      if (!ok || isStale()) return
+      this.warmedUrlIds.add(track.id)
 
       // Local & offline-cached files play directly from disk at 0ms — no RAM Blob duplication or network calls needed
       if (track.source === 'local' || track.cached) return
@@ -187,7 +231,7 @@ class AdaptivePrefetchManager {
       // Stage 2: buffer audio stream into Blob RAM cache & measure real first-chunk speed
       const startedAt = performance.now()
       const res = await fetch(streamUrl(track), { signal: ctrl.signal })
-      if (!res.ok || !res.body) return
+      if (!res.ok || !res.body || isStale()) return
 
       const contentType = res.headers.get('content-type') || 'audio/mpeg'
       const reader = res.body.getReader()
@@ -198,7 +242,7 @@ class AdaptivePrefetchManager {
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
-        if (ctrl.signal.aborted) {
+        if (isStale()) {
           await reader.cancel().catch(() => undefined)
           return
         }
@@ -220,16 +264,17 @@ class AdaptivePrefetchManager {
         this.recordThroughput(totalBytes, performance.now() - startedAt)
       }
 
-      if (ctrl.signal.aborted || totalBytes === 0) return
+      if (isStale() || totalBytes === 0) return
       const blob = new Blob(chunks as BlobPart[], { type: contentType })
       const blobUrl = URL.createObjectURL(blob)
 
       // Double-check the track is still needed before committing to RAM cache
       const stillNeeded =
-        this.pinnedIds.has(track.id) ||
-        this.lastQueue
-          .slice(Math.max(0, this.lastIndex + 1), Math.max(0, this.lastIndex + 1 + this.getDepth()))
-          .some((t) => t.id === track.id)
+        !isStale() &&
+        (this.pinnedIds.has(track.id) ||
+          this.lastQueue
+            .slice(Math.max(0, this.lastIndex + 1), Math.max(0, this.lastIndex + 1 + this.getDepth()))
+            .some((t) => t.id === track.id))
 
       if (!stillNeeded) {
         URL.revokeObjectURL(blobUrl)

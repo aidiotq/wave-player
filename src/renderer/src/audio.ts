@@ -878,8 +878,9 @@ export function getAnalyser(): AnalyserNode | null {
   return analyser
 }
 
-export function streamUrl(t: Track): string {
-  return `wave://stream/${encodeURIComponent(t.id)}`
+export function streamUrl(t: Track, forceFresh = false): string {
+  const base = `wave://stream/${encodeURIComponent(t.id)}`
+  return forceFresh ? `${base}?fresh=1&t=${Date.now()}` : base
 }
 
 export function fmt(s: number): string {

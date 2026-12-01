@@ -9,8 +9,9 @@
  */
 
 import type { Track, AudioQuality } from '../shared/types'
-import { resolveYandexStreamUrl, getYandexToken } from './yandexAuth'
-import { resolveSoundCloudStream, getSoundCloudToken } from './soundcloudAuth'
+import { resolveYandexStreamUrl, getYandexToken, searchYandexTracks } from './yandexAuth'
+import { resolveSoundCloudStream, getSoundCloudToken, searchSoundCloudTracks } from './soundcloudAuth'
+import { matchTracks } from './trackResolver'
 import * as yt from './ytdlp'
 
 interface PreFetchEntry {
@@ -22,80 +23,112 @@ interface PreFetchEntry {
 }
 
 const preFetchCache = new Map<string, PreFetchEntry>()
-const PRE_FETCH_TTL_MS = 60 * 60 * 1000 // 1 hour
+const inFlightPrefetches = new Map<string, Promise<boolean>>()
+const PRE_FETCH_TTL_MS = 14 * 60 * 1000 // 14 min (aligned with SoundCloud/yt-dlp signed stream TTL)
 
 /**
- * Attempt to pre-resolve next track stream URL (~20 sec before current ends)
- * Returns true if resolution started or was cached
+ * Pre-resolve next track stream URL (~15 sec before current ends)
+ * Deduplicates in-flight resolves and respects provider fallback chain: Yandex -> SoundCloud -> yt-dlp
  */
-export async function prefetchNextTrackUrl(track: Track): Promise<boolean> {
+export async function prefetchNextTrackUrl(
+  track: Track,
+  quality: AudioQuality = '320',
+  forceFresh = false
+): Promise<boolean> {
   if (!track?.id) return false
   if (track.source === 'local') return true
 
-  const cached = preFetchCache.get(track.id)
-  if (cached && cached.expireAt > Date.now()) {
-    return !!cached.resolvedUrl
+  if (!forceFresh) {
+    const cached = preFetchCache.get(track.id)
+    if (cached && cached.expireAt > Date.now() && cached.resolvedUrl) {
+      return true
+    }
+    const existing = inFlightPrefetches.get(track.id)
+    if (existing) return existing
+  } else {
+    preFetchCache.delete(track.id)
   }
 
-  const entry: PreFetchEntry = {
-    trackId: track.id,
-    resolvingAt: Date.now(),
-    expireAt: Date.now() + PRE_FETCH_TTL_MS,
-    source: 'youtube'
-  }
+  const job = (async (): Promise<boolean> => {
+    const entry: PreFetchEntry = {
+      trackId: track.id,
+      resolvingAt: Date.now(),
+      expireAt: Date.now() + PRE_FETCH_TTL_MS,
+      source: 'youtube'
+    }
 
-  try {
-    // Try Yandex first if available
-    if (track.source === 'yandex' && getYandexToken()) {
-      try {
-        const quality: AudioQuality = '320'
-        const url = await resolveYandexStreamUrl(track.ref, quality).catch(() => null)
+    try {
+      // 1. Primary Yandex Music
+      if (track.source === 'yandex' && getYandexToken()) {
+        const url = await resolveYandexStreamUrl(track.ref, quality, forceFresh).catch(() => null)
         if (url) {
           entry.resolvedUrl = url
           entry.source = 'yandex'
           preFetchCache.set(track.id, entry)
           return true
         }
-      } catch {
-        /* fallback below */
       }
-    }
 
-    // Try SoundCloud if available
-    if (track.source === 'soundcloud' && getSoundCloudToken()) {
-      try {
-        const result = await resolveSoundCloudStream(track.ref).catch(() => null)
+      // 2. Primary SoundCloud
+      if (track.source === 'soundcloud') {
+        const result = await resolveSoundCloudStream(track.ref, forceFresh).catch(() => null)
         if (result?.url) {
           entry.resolvedUrl = result.url
           entry.source = 'soundcloud'
           preFetchCache.set(track.id, entry)
           return true
         }
-      } catch {
-        /* fallback below */
       }
-    }
 
-    // Fallback to yt-dlp (non-blocking, may resolve in background)
-    try {
-      const url = await yt.resolveStreamUrl(track)
+      // 3. Spotify: warm up best matched Yandex or SoundCloud candidate
+      if (track.source === 'spotify') {
+        if (getYandexToken()) {
+          const ymList = await searchYandexTracks(track.artist, track.title, 5).catch(() => [])
+          const bestYm = matchTracks(ymList, track, false)[0]
+          if (bestYm) {
+            const url = await resolveYandexStreamUrl(bestYm.ref, quality, forceFresh).catch(() => null)
+            if (url) {
+              entry.resolvedUrl = url
+              entry.source = 'yandex'
+              preFetchCache.set(track.id, entry)
+              return true
+            }
+          }
+        }
+        if (getSoundCloudToken()) {
+          const scList = await searchSoundCloudTracks(track.artist, track.title, 5).catch(() => [])
+          const bestSc = matchTracks(scList, track, false)[0]
+          if (bestSc) {
+            const result = await resolveSoundCloudStream(bestSc.ref, forceFresh).catch(() => null)
+            if (result?.url) {
+              entry.resolvedUrl = result.url
+              entry.source = 'soundcloud'
+              preFetchCache.set(track.id, entry)
+              return true
+            }
+          }
+        }
+      }
+
+      // 4. Fallback to yt-dlp
+      const url = await yt.resolveStreamUrl(track, { forceFresh }).catch(() => null)
       if (url) {
         entry.resolvedUrl = url
         entry.source = 'youtube'
         preFetchCache.set(track.id, entry)
         return true
       }
-    } catch {
-      /* will retry on playback */
-    }
 
-    // Cache even failed attempt to avoid re-trying immediately
-    preFetchCache.set(track.id, entry)
-    return false
-  } catch {
-    preFetchCache.set(track.id, entry)
-    return false
-  }
+      return false
+    } catch {
+      return false
+    } finally {
+      inFlightPrefetches.delete(track.id)
+    }
+  })()
+
+  inFlightPrefetches.set(track.id, job)
+  return job
 }
 
 /**

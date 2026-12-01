@@ -63,6 +63,7 @@ import {
   addTrackBookmark,
   addTrackToLocalPlaylist,
   addWaveBlacklist,
+  clearWaveTasteProfile,
   closeDb,
   db,
   deleteLocalPlaylist,
@@ -83,6 +84,7 @@ import {
   listWaveBlacklist,
   mergeCloudBookmarks,
   recordDjPlayedTrack,
+  recordWaveRecentTrack,
   removeTrackFromLocalPlaylist,
   removeWaveBlacklist,
   saveLocalPlaylist,
@@ -98,11 +100,12 @@ import {
 import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { scanFolder, coversDir } from './scanner'
-import { applyEvent, moodMix, waveNext } from './recommend'
+import { applyBlacklistPenalty, applyEvent, moodMix, waveNext } from './recommend'
 import { generateArtistRadio, generateTrackRadio } from './trackRadio'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
 import { fetchLyrics, searchByLyrics } from './lyrics'
-import { normalizeTrackTitle, scoreTrackQuality, scoreDurationMatch } from './trackResolver'
+import { matchTracks } from './trackResolver'
+import { invalidatePrefetch, prefetchNextTrackUrl } from './prefetchEngine'
 import {
   generateDjAlbum,
   generateDjSpeech,
@@ -138,15 +141,12 @@ import {
   fetchSoundCloudWaveTracks,
   getSoundCloudStatus,
   getSoundCloudToken,
-  getStoredSoundCloudCredentials,
   initSoundCloudAuth,
   invalidateSoundCloudUrl,
   listSoundCloudPlaylists,
   loginSoundCloud,
-  loginSoundCloudWithToken,
   logoutSoundCloud,
   onSoundCloudStatusChange,
-  resolveSoundCloudStream,
   restoreSoundCloudCredentials,
   searchSoundCloudTrack,
   searchSoundCloudTracks,
@@ -209,7 +209,6 @@ import {
   loginYandex,
   logoutYandex,
   onYandexStatusChange,
-  resolveYandexStreamUrl,
   restoreYandexCredentials,
   searchYandexTrack,
   searchYandexTracks,
@@ -863,46 +862,42 @@ function registerSecurityHeaders(): void {
     })
   })
 }
-/**
- * Strict matching verification for fallback search results.
- * Returns true only if artist + title match well, duration ≈ expected, and no unwanted variants.
- */
-function isStrictTrackMatch(
-  candidate: { artist?: string; title?: string; duration?: number },
-  expectedArtist: string,
-  expectedTitle: string,
-  expectedDuration?: number
-): boolean {
-  if (!candidate.artist || !candidate.title) return false
-
-  const normExpectedArtist = normalizeTrackTitle(expectedArtist)
-  const normExpectedTitle = normalizeTrackTitle(expectedTitle)
-  const normCandidateArtist = normalizeTrackTitle(candidate.artist)
-  const normCandidateTitle = normalizeTrackTitle(candidate.title)
-
-  // Require artist AND title to match (allow some flexibility but core must match)
-  const artistMatch = normCandidateArtist === normExpectedArtist || normCandidateArtist.includes(normExpectedArtist) || normExpectedArtist.includes(normCandidateArtist)
-  const titleMatch = normCandidateTitle === normExpectedTitle || normCandidateTitle.includes(normExpectedTitle) || normExpectedTitle.includes(normCandidateTitle)
-  if (!artistMatch || !titleMatch) return false
-
-  // Duration check: ±20 sec
-  if (expectedDuration && candidate.duration) {
-    const diff = Math.abs(candidate.duration - expectedDuration)
-    if (diff > 20) return false
-  }
-
-  // Reject unwanted variants (unless original had them)
-  const undesired = ['slowed', 'reverb', 'nightcore', '8d', 'karaoke', 'live', 'remix']
-  const originalHasTag = undesired.some((tag) => normalizeTrackTitle(expectedTitle).includes(tag))
-  if (!originalHasTag) {
-    const candidateHasTag = undesired.some((tag) => candidate.title!.toLowerCase().includes(tag))
-    if (candidateHasTag && scoreTrackQuality(candidate.title!) < -0.15) return false
-  }
-
-  return true
+function isStreamStatusRetriable(status: number): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410 || status >= 500
 }
 
-
+/**
+ * Executes a stream provider fetch; if the cached URL fails (403/404/media/network error)
+ * and `initialForceFresh` was false, invalidates cache and performs exactly 1 fresh retry (`forceFresh: true`).
+ */
+async function tryProviderStream(
+  initialForceFresh: boolean,
+  runFetch: (forceFresh: boolean) => Promise<Response>,
+  onInvalidate: () => void
+): Promise<Response | null> {
+  try {
+    const first = await runFetch(initialForceFresh)
+    if (first.ok || first.status === 206) return first
+    onInvalidate()
+    if (!initialForceFresh && isStreamStatusRetriable(first.status)) {
+      const fresh = await runFetch(true)
+      if (fresh.ok || fresh.status === 206) return fresh
+      onInvalidate()
+    }
+  } catch {
+    onInvalidate()
+    if (!initialForceFresh) {
+      try {
+        const fresh = await runFetch(true)
+        if (fresh.ok || fresh.status === 206) return fresh
+        onInvalidate()
+      } catch {
+        onInvalidate()
+      }
+    }
+  }
+  return null
+}
 
 function registerProtocol(): void {
   protocol.handle('wave', async (req) => {
@@ -948,6 +943,12 @@ function registerProtocol(): void {
         return serveFile(safeCover, req)
       }
       const id = decodeURIComponent(u.pathname.slice(1))
+      const forceFresh = u.searchParams.get('fresh') === '1'
+      if (forceFresh) {
+        invalidatePrefetch(id)
+        yt.invalidateUrl(id)
+      }
+
       // Instant offline playback priority: check offline_tracks on disk BEFORE any network call!
       const offlineHit = findOfflineTrack(id)
       if (
@@ -977,76 +978,135 @@ function registerProtocol(): void {
       const rangeHdr = req.headers.get('range') ?? 'bytes=0-'
       const quality = getSettings().yandexQuality
 
-      // 1. Primary Yandex Music stream with smart Anti-block fallback
-      if (t.source === 'yandex' && getYandexToken()) {
+      const tryYandexMatchedFallback = async (fromSource: 'spotify' | 'soundcloud' | 'yandex'): Promise<Response | null> => {
+        if (!getYandexToken()) return null
         try {
-          const r = await fetchYandexStreamResponse(t.ref, rangeHdr, quality)
-          if (r.ok || r.status === 206) return withCors(r)
-          invalidateYandexUrl(id)
+          const candidates = await searchYandexTracks(t.artist, t.title, 5)
+          const matched = matchTracks(candidates, t, false)
+          for (const alt of matched.slice(0, 2)) {
+            const resp = await tryProviderStream(
+              forceFresh,
+              (fresh) => fetchYandexStreamResponse(alt.ref, rangeHdr, quality, fresh),
+              () => {
+                invalidateYandexUrl(alt.ref)
+                invalidatePrefetch(id)
+              }
+            )
+            if (resp) {
+              if (fromSource !== 'yandex') {
+                win?.webContents.send('track:fallback', { trackId: t.id, from: fromSource, via: 'yandex' })
+              }
+              return withCors(resp)
+            }
+          }
         } catch {
-          invalidateYandexUrl(id)
+          /* move to next provider */
         }
-        // Track unavailable or region-blocked in Yandex -> fallback to yt-dlp and notify UI
+        return null
+      }
+
+      const trySoundCloudMatchedFallback = async (fromSource: 'spotify' | 'yandex' | 'soundcloud'): Promise<Response | null> => {
+        if (!getSoundCloudToken()) return null
+        try {
+          const candidates = await searchSoundCloudTracks(t.artist, t.title, 5)
+          const matched = matchTracks(candidates, t, false)
+          for (const scAlt of matched.slice(0, 2)) {
+            const resp = await tryProviderStream(
+              forceFresh,
+              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh),
+              () => {
+                invalidateSoundCloudUrl(scAlt.ref)
+                invalidatePrefetch(id)
+              }
+            )
+            if (resp) {
+              if (fromSource !== 'soundcloud') {
+                win?.webContents.send('track:fallback', { trackId: t.id, from: fromSource, via: 'soundcloud' })
+              }
+              return withCors(resp)
+            }
+          }
+        } catch {
+          /* move to next provider */
+        }
+        return null
+      }
+
+      // 1. Primary Yandex Music stream (with 1x forceFresh retry -> SoundCloud -> yt-dlp)
+      if (t.source === 'yandex' && getYandexToken()) {
+        const ymRes = await tryProviderStream(
+          forceFresh,
+          (fresh) => fetchYandexStreamResponse(t.ref, rangeHdr, quality, fresh),
+          () => {
+            invalidateYandexUrl(t.ref)
+            invalidatePrefetch(id)
+          }
+        )
+        if (ymRes) return withCors(ymRes)
+
+        const scFallback = await trySoundCloudMatchedFallback('yandex')
+        if (scFallback) return scFallback
+
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
       }
 
-      // 1b. Primary SoundCloud stream (progressive MP3 / HLS MPEG — works both with OAuth & public client_id) with fallback to yt-dlp
+      // 1b. Primary SoundCloud stream (with 1x forceFresh retry -> Yandex -> yt-dlp)
       if (t.source === 'soundcloud') {
-        try {
-          const r = await fetchSoundCloudStreamResponse(t.ref, rangeHdr)
-          if (r.ok || r.status === 206) return withCors(r)
-          invalidateSoundCloudUrl(t.ref)
-        } catch {
-          invalidateSoundCloudUrl(t.ref)
-        }
+        const scRes = await tryProviderStream(
+          forceFresh,
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh),
+          () => {
+            invalidateSoundCloudUrl(t.ref)
+            invalidatePrefetch(id)
+          }
+        )
+        if (scRes) return withCors(scRes)
+
+        const ymFallback = await tryYandexMatchedFallback('soundcloud')
+        if (ymFallback) return ymFallback
+
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
       }
 
-      // 2. Spotify track: try connected Yandex Music (320 kbps) or SoundCloud first, then yt-dlp
+      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud (top 5 ranked) -> yt-dlp
       if (t.source === 'spotify') {
-        if (getYandexToken()) {
-          try {
-            const altList = await searchYandexTracks(t.artist, t.title, 1)
-             const alt = altList.find((c) => isStrictTrackMatch(c, t.artist, t.title, t.duration))
-             if (alt) {
-              const r = await fetchYandexStreamResponse(alt.id, rangeHdr, quality)
-              if (r.ok || r.status === 206) {
-                win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'yandex' })
-                return withCors(r)
-              }
-            }
-          } catch {
-            /* proceed to next service */
-          }
-        }
-        if (getSoundCloudToken()) {
-          try {
-            const scAltList = await searchSoundCloudTracks(t.artist, t.title, 1)
-             const scAlt = scAltList.find((c) => isStrictTrackMatch(c, t.artist, t.title, t.duration))
-             if (scAlt) {
-              const r = await fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr)
-              if (r.ok || r.status === 206) {
-                win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'soundcloud' })
-                return withCors(r)
-              }
-            }
-          } catch {
-            /* proceed to yt-dlp */
-          }
-        }
+        const ymFallback = await tryYandexMatchedFallback('spotify')
+        if (ymFallback) return ymFallback
+
+        const scFallback = await trySoundCloudMatchedFallback('spotify')
+        if (scFallback) return scFallback
+
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'ytdlp' })
       }
 
-      const url = await yt.resolveStreamUrl(t)
-      const r = await net.fetch(url, { headers: { Range: rangeHdr } })
-      if (!r.ok && r.status !== 206) {
-        yt.invalidateUrl(id)
-        return new Response('upstream error', { status: 502 })
+      // 3. yt-dlp stream (with 1x automatic forceFresh retry on 403/404/network error)
+      const ytRes = await tryProviderStream(
+        forceFresh,
+        async (fresh) => {
+          const url = await yt.resolveStreamUrl(t, { forceFresh: fresh })
+          return net.fetch(url, { headers: { Range: rangeHdr } })
+        },
+        () => {
+          yt.invalidateUrl(t.id)
+          invalidatePrefetch(id)
+        }
+      )
+      if (ytRes) return withCors(ytRes)
+
+      // 4. Final fallback for Deezer tracks if yt-dlp fails: try connected Yandex / SoundCloud
+      if (t.source === 'deezer') {
+        const ymFallback = await tryYandexMatchedFallback('yandex')
+        if (ymFallback) return ymFallback
+        const scFallback = await trySoundCloudMatchedFallback('soundcloud')
+        if (scFallback) return scFallback
       }
-      return withCors(r)
+
+      return new Response('upstream error', { status: 502 })
     } catch {
       try {
-        yt.invalidateUrl(decodeURIComponent(u.pathname.slice(1)))
+        const errId = decodeURIComponent(u.pathname.slice(1))
+        yt.invalidateUrl(errId)
+        invalidatePrefetch(errId)
       } catch {
         /* ignore malformed URI */
       }
@@ -1169,6 +1229,7 @@ function registerIpc(): void {
     const t = getTrack(cleanId)
     if (t) {
       recordDjPlayedTrack(t.artist, t.title)
+      recordWaveRecentTrack(t.id, t.artist, t.title)
       if (event !== 'partial') await applyEvent(t, event)
     }
   })
@@ -1182,7 +1243,11 @@ function registerIpc(): void {
   h('listWaveBlacklist', () => listWaveBlacklist())
   h('addWaveBlacklist', (entityType: BlacklistEntityType, entityKey: string, displayName: string) => {
     const safeType: BlacklistEntityType = entityType === 'artist' ? 'artist' : 'track'
-    return addWaveBlacklist(safeType, String(entityKey ?? '').slice(0, 200), String(displayName ?? '').slice(0, 200))
+    const safeKey = String(entityKey ?? '').slice(0, 200)
+    const safeName = String(displayName ?? '').slice(0, 200)
+    const entry = addWaveBlacklist(safeType, safeKey, safeName)
+    applyBlacklistPenalty(safeType, safeKey, safeName)
+    return entry
   })
   h('removeWaveBlacklist', (id: number) => {
     const cleanId = Math.round(Number(id) || 0)
@@ -1257,42 +1322,7 @@ function registerIpc(): void {
     if (saved.source === 'local' || findOfflineTrack(saved) || (saved.cachedPath && existsSync(saved.cachedPath))) {
       return true
     }
-    const quality = getSettings().yandexQuality
-    try {
-      if (saved.source === 'yandex' && getYandexToken()) {
-        try {
-          await resolveYandexStreamUrl(saved.ref, quality)
-          return true
-        } catch {
-          await yt.resolveStreamUrl(saved)
-          return true
-        }
-      }
-      if (saved.source === 'soundcloud') {
-        try {
-          await resolveSoundCloudStream(saved.ref)
-          return true
-        } catch {
-          await yt.resolveStreamUrl(saved)
-          return true
-        }
-      }
-      if (saved.source === 'spotify' && getYandexToken()) {
-        const alt = await searchYandexTrack(saved.artist, saved.title)
-        if (alt) {
-          try {
-            await resolveYandexStreamUrl(alt.id, quality)
-            return true
-          } catch {
-            /* fallback to yt-dlp */
-          }
-        }
-      }
-      await yt.resolveStreamUrl(saved)
-      return true
-    } catch {
-      return false
-    }
+    return prefetchNextTrackUrl(saved, getSettings().yandexQuality, false)
   })
   h('getSettings', () => {
     const cur = getSettings()
@@ -1862,7 +1892,7 @@ function registerIpc(): void {
   )
   h('tasteSummary', () => getLocalTasteSummary())
   h('resetPrefs', () => {
-    db().prepare('DELETE FROM user_preferences').run()
+    clearWaveTasteProfile()
   })
   h('stats', () => {
     const totalTracks = (db().prepare('SELECT COUNT(*) c FROM tracks').get() as { c: number }).c
@@ -1913,12 +1943,6 @@ function registerIpc(): void {
     void fetchSoundCloudLikes(true).catch(() => undefined)
     return st
   })
-  h('soundcloudLoginWithToken', async (token: string) => {
-    await assertTelegramAccessUnlocked()
-    const st = await loginSoundCloudWithToken(token)
-    void fetchSoundCloudLikes(true).catch(() => undefined)
-    return st
-  })
   h('soundcloudLogout', () => logoutSoundCloud())
   h('soundcloudPlaylists', () => listSoundCloudPlaylists())
   h('soundcloudPlaylistTracks', (id: string) => fetchSoundCloudPlaylistTracks(id))
@@ -1927,7 +1951,7 @@ function registerIpc(): void {
   h('exportServiceCredentials', (provider: IntegrationProvider): CloudIntegrationRecord | null => {
     if (provider === 'spotify') return getStoredSpotifyCredentials()
     if (provider === 'yandex') return getStoredYandexCredentials()
-    if (provider === 'soundcloud') return getStoredSoundCloudCredentials()
+    // Never pass SoundCloud oauth_token / client_id in plaintext to the renderer process
     return null
   })
   h('exportAllServiceCredentials', (): CloudIntegrationRecord[] => {
@@ -1936,8 +1960,6 @@ function registerIpc(): void {
     if (sp) list.push(sp)
     const ym = getStoredYandexCredentials()
     if (ym) list.push(ym)
-    const sc = getStoredSoundCloudCredentials()
-    if (sc) list.push(sc)
     return list
   })
   h('restoreCloudIntegrations', async (records: CloudIntegrationRecord[]) => {

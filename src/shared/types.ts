@@ -879,7 +879,6 @@ export interface Api {
   yandexWave(exclude: string[]): Promise<Track[]>
   soundcloudStatus(): Promise<SoundCloudStatus>
   soundcloudLogin(): Promise<SoundCloudStatus>
-  soundcloudLoginWithToken(token: string): Promise<SoundCloudStatus>
   soundcloudLogout(): Promise<void>
   soundcloudPlaylists(): Promise<SoundCloudPlaylistItem[]>
   soundcloudPlaylistTracks(id: string): Promise<Track[]>

@@ -77,7 +77,30 @@ const resolverCache = new TrackResolverCache()
  */
 const credits = /(?:^|\s|[([{])(?:feat(?:uring)?|ft|prod(?:uced by)?)(?:\.\s*|\s+).*$/iu
 const metadata = /^(?:(?:official\s+)?(?:music\s+)?(?:video|audio|lyrics?(?:\s+video)?|visuali[sz]er|clip)|(?:\d{4}\s+)?remaster(?:ed)?\b.*|clean|explicit|radio edit|album version|single version)$/iu
-const unwantedVersions = /\b(?:slowed|sped\s+up|reverb|nightcore|8d|karaoke|cover|live)\b/gi
+
+const JUNK_VERSION_RULES: ReadonlyArray<{ key: string; re: RegExp; penalty: number }> = [
+  { key: 'cover', re: /\b(?:cover(?:\s+version)?|кавер)\b/iu, penalty: -0.85 },
+  { key: 'live', re: /\b(?:live(?:\s+(?:version|at|in|from|session|performance))?|концерт)\b/iu, penalty: -0.75 },
+  { key: 'slowed', re: /\b(?:slowed|slow\s*down|замедл\p{L}*)\b/iu, penalty: -0.9 },
+  { key: 'reverb', re: /\b(?:reverb|реверб)\b/iu, penalty: -0.85 },
+  { key: 'nightcore', re: /\b(?:nightcore|найткор)\b/iu, penalty: -0.95 },
+  { key: 'sped_up', re: /\b(?:sped[\s-]*up|speed[\s-]*up|ускор\p{L}*)\b/iu, penalty: -0.9 },
+  { key: 'remix', re: /\b(?:remix|rmx|ремикс|bootleg|mashup)\b/iu, penalty: -0.8 },
+  { key: 'tiktok', re: /\b(?:tik\s*tok|тик\s*ток)\b/iu, penalty: -0.9 },
+  { key: '8d', re: /\b(?:8d(?:\s+audio)?|16d(?:\s+audio)?)\b/iu, penalty: -0.9 },
+  { key: 'karaoke', re: /\b(?:karaoke|караоке|минус(?:овка)?)\b/iu, penalty: -0.95 },
+  { key: 'instrumental', re: /\b(?:instrumental|инструментал\p{L}*)\b/iu, penalty: -0.8 },
+  { key: 'acoustic', re: /\b(?:acoustic|unplugged|акусти\p{L}*)\b/iu, penalty: -0.75 }
+]
+
+export function detectJunkVersionTags(raw: string): Set<string> {
+  const text = String(raw || '').normalize('NFKD').replace(/\p{M}/gu, '')
+  const tags = new Set<string>()
+  for (const rule of JUNK_VERSION_RULES) {
+    if (rule.re.test(text)) tags.add(rule.key)
+  }
+  return tags
+}
 
 export function normalizeTrackTitle(raw: string): string {
   return String(raw || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
@@ -91,7 +114,12 @@ export function normalizeTrackTitle(raw: string): string {
 }
 
 export function primaryArtist(raw: string): string {
-  return normalizeTrackTitle(raw.replace(/\s+-\s+Topic$/i, '').split(/[,;×]|\s+(?:&|x|\+)\s+/i)[0])
+  return normalizeTrackTitle(
+    raw
+      .replace(/\s+-\s+Topic$/i, '')
+      .replace(/\bVEVO$/i, '')
+      .split(/[,;×]|\s+(?:&|x|\+)\s+/i)[0]
+  )
 }
 
 type MatchMetadata = { title?: string; artist?: string; duration?: number }
@@ -102,45 +130,81 @@ function tokenSimilarity(a: string, b: string): number {
   const left = new Set(a.split(' '))
   const right = new Set(b.split(' '))
   const overlap = [...left].filter((token) => right.has(token)).length
-  return 2 * overlap / (left.size + right.size)
+  return (2 * overlap) / (left.size + right.size)
 }
 
-/** Select strict matches first; only use the loose tier if there are none. */
+/**
+ * Select and rank matching track candidates:
+ * - Evaluates artist + title similarity
+ * - Strongly prioritizes duration within ±8 seconds of expected duration
+ * - Hard-penalizes / filters junk versions (cover, live, slowed, reverb, nightcore, sped up,
+ *   remix, tiktok, 8d, karaoke, instrumental, acoustic) unless present in expected title
+ */
 export function matchTracks<T extends MatchMetadata>(results: T[], expected: MatchMetadata, video = false): T[] {
   const title = normalizeTrackTitle(expected.title ?? '')
   const artist = primaryArtist(expected.artist ?? '')
   const fullArtist = normalizeTrackTitle(expected.artist ?? '')
   if (!title || !artist) return []
-  const originalVersions = new Set(normalizeTrackTitle(expected.title ?? '').match(unwantedVersions) ?? [])
+  const expectedRawTitle = expected.title ?? ''
+  const originalTags = detectJunkVersionTags(`${expectedRawTitle} ${expected.artist ?? ''}`)
+
   const strict: { item: T; score: number }[] = []
-  const loose: typeof strict = []
+  const loose: { item: T; score: number }[] = []
+
   for (const item of results) {
     const raw = item.title ?? ''
-    const versions = normalizeTrackTitle(raw).match(unwantedVersions) ?? []
-    if (versions.some((tag) => !originalVersions.has(tag))) continue
-    const knownDuration = (expected.duration ?? 0) > 0 && (item.duration ?? 0) > 0
-    const delta = knownDuration ? Math.abs(expected.duration! - item.duration!) : 0
-    if (delta > 45 || ((expected.duration ?? 0) > 60 && knownDuration && item.duration! <= 30)) continue
-    const candidateArtist = primaryArtist(item.artist ?? '')
-    const candidateFull = normalizeTrackTitle((item.artist ?? '').replace(/\s+-\s+Topic$/i, ''))
+    const rawArtist = item.artist ?? ''
+    const candidateTags = detectJunkVersionTags(`${raw} ${rawArtist}`)
+    let hasUnwantedJunk = false
+    for (const tag of candidateTags) {
+      if (!originalTags.has(tag)) {
+        hasUnwantedJunk = true
+        break
+      }
+    }
+    if (hasUnwantedJunk) continue
+
+    const expectedDur = expected.duration ?? 0
+    const itemDur = item.duration ?? 0
+    const knownDuration = expectedDur > 0 && itemDur > 0
+    const delta = knownDuration ? Math.abs(expectedDur - itemDur) : 0
+    // Reject short previews (<30s for full tracks) and wildly mismatched durations (>45s)
+    if (knownDuration && (delta > 45 || (expectedDur > 45 && itemDur <= 30))) continue
+
+    const cleanCandidateArtist = rawArtist.replace(/\s+-\s+Topic$/i, '').replace(/\bVEVO$/i, '')
+    const candidateArtist = primaryArtist(cleanCandidateArtist)
+    const candidateFull = normalizeTrackTitle(cleanCandidateArtist)
     let a = Math.max(tokenSimilarity(artist, candidateArtist), tokenSimilarity(fullArtist, candidateFull))
     let t = tokenSimilarity(title, normalizeTrackTitle(raw))
+
     if (video) {
       // A video upload can put the performer in its title rather than its channel name.
       const parts = raw.split(/\s+[-–—]\s+/u)
       if (parts.length > 1) {
         const embeddedArtist = primaryArtist(parts[0])
         const embeddedTitle = normalizeTrackTitle(parts.slice(1).join(' - '))
-        const embeddedA = Math.max(tokenSimilarity(artist, embeddedArtist), tokenSimilarity(fullArtist, normalizeTrackTitle(parts[0])))
-        if (embeddedA >= 0.67) {
+        const embeddedA = Math.max(
+          tokenSimilarity(artist, embeddedArtist),
+          tokenSimilarity(fullArtist, normalizeTrackTitle(parts[0]))
+        )
+        if (embeddedA >= 0.6) {
           a = Math.max(a, embeddedA)
           t = Math.max(t, tokenSimilarity(title, embeddedTitle))
         }
       }
     }
-    const score = a + t - (knownDuration ? delta / 150 : 0.2)
-    if (a === 1 && t === 1 && delta <= 25) strict.push({ item, score })
-    else if (a >= 0.67 && t >= 0.6 && (a === 1 || t === 1 || a + t >= 1.5)) loose.push({ item, score })
+
+    const durationScore = knownDuration ? scoreDurationMatch(itemDur, expectedDur) : -0.15
+    const topicBonus = video && /\s+-\s+Topic$/i.test(rawArtist) ? 0.18 : 0
+    const score = a * 1.1 + t * 1.2 + durationScore + topicBonus
+
+    if (a >= 0.9 && t >= 0.9 && (!knownDuration || delta <= 8)) {
+      strict.push({ item, score: score + 0.35 })
+    } else if (a === 1 && t === 1 && (!knownDuration || delta <= 20)) {
+      strict.push({ item, score })
+    } else if (a >= 0.65 && t >= 0.6 && (a === 1 || t === 1 || a + t >= 1.45)) {
+      loose.push({ item, score })
+    }
   }
   return (strict.length ? strict : loose).sort((a, b) => b.score - a.score).map(({ item }) => item)
 }
@@ -156,77 +220,68 @@ export function makeTrackKey(artist: string, title: string, duration?: number): 
 }
 
 /**
- * Quality penalty scoring: detect unwanted variants
- * Returns penalty: 0 (perfect) to -1.0 (heavily penalized)
+ * Quality penalty scoring: detect unwanted variants NOT present in expectedTitle.
+ * Returns penalty: 0 (clean original) to -1.0 (heavily penalized junk version).
  */
-export function scoreTrackQuality(title: string): number {
-  const low = (title || '').toLowerCase()
-  const penalties: Record<string, number> = {
-    slowed: -0.5,
-    'sped up': -0.4,
-    'speed up': -0.4,
-    reverb: -0.35,
-    nightcore: -0.6,
-    '8d': -0.3,
-    '8d audio': -0.4,
-    karaoke: -0.7,
-    cover: -0.2,
-    'cover version': -0.25,
-    live: -0.15,
-    'live version': -0.2,
-    remix: -0.1,
-    instrumental: -0.05
-  }
-
+export function scoreTrackQuality(title: string, expectedTitle = ''): number {
+  const expectedTags = detectJunkVersionTags(expectedTitle)
+  const text = String(title || '').normalize('NFKD').replace(/\p{M}/gu, '')
   let penalty = 0
-  for (const [word, score] of Object.entries(penalties)) {
-    if (low.includes(word.toLowerCase())) {
-      penalty = Math.min(penalty, score)
+  for (const rule of JUNK_VERSION_RULES) {
+    if (rule.re.test(text) && !expectedTags.has(rule.key)) {
+      penalty = Math.min(penalty, rule.penalty)
     }
   }
   return penalty
 }
 
 /**
- * Duration matching: prefer tracks within ±15 seconds
+ * Duration matching: strongly prioritize tracks within ±8 seconds of expected duration
  */
 export function scoreDurationMatch(
   resolvedDurationSec: number | undefined,
   expectedDurationSec: number | undefined
 ): number {
   if (!resolvedDurationSec || !expectedDurationSec) return 0
-  if (expectedDurationSec < 45) return 0
+  if (expectedDurationSec < 35) return 0
 
   if (resolvedDurationSec < 30 && expectedDurationSec > 45) {
-    return -0.75
+    return -1.0
   }
 
   const diff = Math.abs(resolvedDurationSec - expectedDurationSec)
-  if (diff <= 15) return 0.4
-  if (diff <= 30) return 0.1
-  if (diff <= 60) return -0.1
-  return -0.3
+  if (diff <= 8) return 0.6
+  if (diff <= 15) return 0.25
+  if (diff <= 30) return 0
+  if (diff <= 45) return -0.25
+  return -0.6
 }
 
 /**
- * Composite score for search result ranking
+ * Composite score for search result ranking (artist + title + ±8s duration + junk version penalty)
  */
 export function scoreSearchResult(
-  result: { title?: string; duration?: number },
+  result: { title?: string; artist?: string; duration?: number },
   expectedTitle: string,
-  expectedDuration?: number
+  expectedDuration?: number,
+  expectedArtist = ''
 ): number {
   let score = 0.5
 
   if (result.title) {
-    const qPenalty = scoreTrackQuality(result.title)
-    score += qPenalty
+    const titleSim = tokenSimilarity(normalizeTrackTitle(expectedTitle), normalizeTrackTitle(result.title))
+    score += (titleSim - 0.5) * 0.6
+    score += scoreTrackQuality(result.title, expectedTitle)
   }
 
-  const dScore = scoreDurationMatch(result.duration, expectedDuration)
-  score += dScore
+  if (expectedArtist && result.artist) {
+    const artistSim = tokenSimilarity(primaryArtist(expectedArtist), primaryArtist(result.artist))
+    score += (artistSim - 0.5) * 0.5
+  }
 
-  return Math.max(0, Math.min(1, score))
+  score += scoreDurationMatch(result.duration, expectedDuration)
+
+  return Math.max(0, Math.min(1.5, score))
 }
 
 /**

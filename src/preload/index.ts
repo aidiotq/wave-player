@@ -136,7 +136,6 @@ const api = {
   yandexWave: inv('yandexWave'),
   soundcloudStatus: inv('soundcloudStatus'),
   soundcloudLogin: inv('soundcloudLogin'),
-  soundcloudLoginWithToken: inv('soundcloudLoginWithToken'),
   soundcloudLogout: inv('soundcloudLogout'),
   soundcloudPlaylists: inv('soundcloudPlaylists'),
   soundcloudPlaylistTracks: inv('soundcloudPlaylistTracks'),

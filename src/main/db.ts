@@ -162,6 +162,28 @@ CREATE TABLE IF NOT EXISTS track_cooldown(
    tod TEXT NOT NULL CHECK(tod IN ('morning', 'day', 'evening', 'night'))
 );
 CREATE INDEX IF NOT EXISTS idx_track_cooldown_time ON track_cooldown(played_at DESC);
+CREATE TABLE IF NOT EXISTS wave_taste_profile(
+   entity_type TEXT NOT NULL CHECK(entity_type IN ('artist', 'genre', 'tag', 'track')),
+   entity_key TEXT NOT NULL,
+   display_name TEXT NOT NULL DEFAULT '',
+   score REAL NOT NULL DEFAULT 0,
+   finish_count INTEGER NOT NULL DEFAULT 0,
+   replay_count INTEGER NOT NULL DEFAULT 0,
+   like_count INTEGER NOT NULL DEFAULT 0,
+   skip_count INTEGER NOT NULL DEFAULT 0,
+   dislike_count INTEGER NOT NULL DEFAULT 0,
+   updated_at INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY(entity_type, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_wave_taste_type_score ON wave_taste_profile(entity_type, score DESC);
+CREATE TABLE IF NOT EXISTS wave_recent_window(
+   id INTEGER PRIMARY KEY AUTOINCREMENT,
+   track_id TEXT NOT NULL,
+   track_key TEXT NOT NULL DEFAULT '',
+   artist_key TEXT NOT NULL DEFAULT '',
+   played_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wave_recent_window_id ON wave_recent_window(id DESC);
 
 `
 
@@ -357,6 +379,169 @@ export function addPreferenceWeight(kind: string, key: string, delta: number, ge
          genre=CASE WHEN excluded.genre!='' THEN excluded.genre ELSE genre END`
     )
     .run(kind, clean, delta, now, cleanGenre, delta)
+}
+
+export type WaveTasteEntityType = 'artist' | 'genre' | 'tag' | 'track'
+export type WaveBehaviorAction = 'finish' | 'replay' | 'like' | 'skip' | 'dislike'
+
+export function updateWaveTasteScore(
+  entityType: WaveTasteEntityType,
+  rawKey: string,
+  displayName: string,
+  delta: number,
+  action?: WaveBehaviorAction
+): void {
+  const key = rawKey.trim().toLowerCase()
+  if (!key || !delta) return
+  const now = Date.now()
+  const label = (displayName || rawKey).trim().slice(0, 160)
+  const fInc = action === 'finish' ? 1 : 0
+  const rInc = action === 'replay' ? 1 : 0
+  const lInc = action === 'like' ? 1 : 0
+  const sInc = action === 'skip' ? 1 : 0
+  const dInc = action === 'dislike' ? 1 : 0
+  db()
+    .prepare(
+      `INSERT INTO wave_taste_profile(
+         entity_type, entity_key, display_name, score,
+         finish_count, replay_count, like_count, skip_count, dislike_count, updated_at
+       )
+       VALUES(?, ?, ?, MAX(-80, MIN(200, ?)), ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+         display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE display_name END,
+         score = MAX(-80, MIN(200, score + ?)),
+         finish_count = finish_count + ?,
+         replay_count = replay_count + ?,
+         like_count = like_count + ?,
+         skip_count = skip_count + ?,
+         dislike_count = dislike_count + ?,
+         updated_at = excluded.updated_at`
+    )
+    .run(entityType, key, label, delta, fInc, rInc, lInc, sInc, dInc, now, delta, fInc, rInc, lInc, sInc, dInc)
+}
+
+export interface WaveTasteMaps {
+  artists: Map<string, { name: string; score: number }>
+  genres: Map<string, { name: string; score: number }>
+  tags: Map<string, { name: string; score: number }>
+  tracks: Map<string, number>
+}
+
+export function getWaveTasteMaps(): WaveTasteMaps {
+  const artists = new Map<string, { name: string; score: number }>()
+  const genres = new Map<string, { name: string; score: number }>()
+  const tags = new Map<string, { name: string; score: number }>()
+  const tracks = new Map<string, number>()
+
+  // Seed with user_preferences first so existing likes/imports are immediately reflected
+  const prefRows = db()
+    .prepare("SELECT kind, key, weight FROM user_preferences WHERE kind IN ('artist', 'genre') ORDER BY weight DESC LIMIT 300")
+    .all() as { kind: string; key: string; weight: number }[]
+  for (const r of prefRows) {
+    const k = r.key.trim().toLowerCase()
+    if (!k) continue
+    const w = Number(r.weight) || 0
+    if (r.kind === 'artist') artists.set(k, { name: r.key.trim(), score: w })
+    else if (r.kind === 'genre') genres.set(k, { name: r.key.trim(), score: w })
+  }
+
+  // Merge rich behavioral wave_taste_profile entries (taking stronger behavioral signal)
+  const rows = db()
+    .prepare('SELECT entity_type, entity_key, display_name, score FROM wave_taste_profile ORDER BY updated_at DESC LIMIT 600')
+    .all() as { entity_type: WaveTasteEntityType; entity_key: string; display_name: string; score: number }[]
+
+  for (const r of rows) {
+    const k = r.entity_key.trim().toLowerCase()
+    if (!k) continue
+    const sc = Number(r.score) || 0
+    if (r.entity_type === 'artist') {
+      const prev = artists.get(k)
+      const merged = prev ? prev.score * 0.4 + sc : sc
+      artists.set(k, { name: r.display_name || prev?.name || r.entity_key, score: merged })
+    } else if (r.entity_type === 'genre') {
+      const prev = genres.get(k)
+      const merged = prev ? prev.score * 0.4 + sc : sc
+      genres.set(k, { name: r.display_name || prev?.name || r.entity_key, score: merged })
+    } else if (r.entity_type === 'tag') {
+      tags.set(k, { name: r.display_name || r.entity_key, score: sc })
+    } else if (r.entity_type === 'track') {
+      tracks.set(k, sc)
+    }
+  }
+
+  return { artists, genres, tags, tracks }
+}
+
+export function recordWaveRecentTrack(trackId: string, artist: string, title: string): void {
+  const cleanId = (trackId || '').trim()
+  if (!cleanId) return
+  const trackKey = normalizeDjTrackKey(artist, title)
+  const artistKey = normalizeDjPrimaryArtist(artist)
+  const now = Date.now()
+  db().transaction(() => {
+    db()
+      .prepare('INSERT INTO wave_recent_window(track_id, track_key, artist_key, played_at) VALUES(?, ?, ?, ?)')
+      .run(cleanId, trackKey, artistKey, now)
+    // Keep rolling window compact (last 100 plays; anti-repeat reads the last 45)
+    db()
+      .prepare('DELETE FROM wave_recent_window WHERE id NOT IN (SELECT id FROM wave_recent_window ORDER BY id DESC LIMIT 100)')
+      .run()
+  })()
+}
+
+export function getWaveRecentWindow(limit = 45): {
+  ids: Set<string>
+  keys: Set<string>
+  recentArtists: string[]
+} {
+  const safeLimit = Math.max(10, Math.min(100, Math.round(limit)))
+  const ids = new Set<string>()
+  const keys = new Set<string>()
+  const orderedArtists: string[] = []
+
+  const recentRows = db()
+    .prepare('SELECT track_id, track_key, artist_key FROM wave_recent_window ORDER BY id DESC LIMIT ?')
+    .all(safeLimit) as { track_id: string; track_key: string; artist_key: string }[]
+
+  for (const r of recentRows) {
+    if (r.track_id) ids.add(r.track_id)
+    if (r.track_key) keys.add(r.track_key)
+    if (r.artist_key) orderedArtists.push(r.artist_key)
+  }
+
+  // Backfill from play_history if wave_recent_window has fewer than `safeLimit` entries (e.g. right after migration)
+  if (ids.size < safeLimit) {
+    const histRows = db()
+      .prepare(
+        `SELECT h.track_id, t.artist, t.title
+         FROM play_history h
+         LEFT JOIN tracks t ON t.id = h.track_id
+         ORDER BY h.played_at DESC, h.id DESC
+         LIMIT ?`
+      )
+      .all(safeLimit * 2) as { track_id: string; artist?: string; title?: string }[]
+    for (const h of histRows) {
+      if (ids.size >= safeLimit) break
+      if (h.track_id && !ids.has(h.track_id)) {
+        ids.add(h.track_id)
+        if (h.artist || h.title) {
+          const tk = normalizeDjTrackKey(h.artist || '', h.title || '')
+          if (tk) keys.add(tk)
+        }
+      }
+    }
+  }
+
+  // Reverse so recentArtists ends with the most recently played artist
+  return { ids, keys, recentArtists: orderedArtists.slice(0, 10).reverse() }
+}
+
+export function clearWaveTasteProfile(): void {
+  db().transaction(() => {
+    db().prepare('DELETE FROM user_preferences').run()
+    db().prepare('DELETE FROM wave_taste_profile').run()
+    db().prepare('DELETE FROM wave_recent_window').run()
+  })()
 }
 
 export function normalizeBlacklistKey(entityType: BlacklistEntityType, raw: string): string {

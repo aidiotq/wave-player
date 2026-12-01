@@ -14,8 +14,6 @@ import {
   Compass,
   Download,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileSpreadsheet,
   Flame,
   FolderOpen,
@@ -3483,7 +3481,6 @@ export function SettingsView() {
     soundcloud,
     soundcloudBusy,
     loginSoundCloud,
-    loginSoundCloudWithToken,
     logoutSoundCloud,
     social,
     setAuthModalOpen,
@@ -3510,10 +3507,6 @@ export function SettingsView() {
   const [providerModelsLoading, setProviderModelsLoading] = useState(false)
   const [providerModelsError, setProviderModelsError] = useState('')
   const [confirmCacheClear, setConfirmCacheClear] = useState(false)
-  const [scTokenOpen, setScTokenOpen] = useState(false)
-  const [scTokenInput, setScTokenInput] = useState('')
-  const [scTokenShow, setScTokenShow] = useState(false)
-  const [scTokenError, setScTokenError] = useState('')
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([])
   const [audioDevicesLoading, setAudioDevicesLoading] = useState(false)
   const [bgBusy, setBgBusy] = useState(false)
@@ -5194,153 +5187,7 @@ export function SettingsView() {
               </button>
             )}
           </div>
-          {!soundcloud.connected && servicesUnlocked && (
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/5 flex-wrap">
-              <span className="text-[11px] text-zinc-500">
-                Если антибот SoundCloud блокирует встроенное окно входа:
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setScTokenError('')
-                  setScTokenOpen(true)
-                }}
-                className="text-xs font-semibold text-[#FF7733] hover:text-[#FF9955] hover:underline flex items-center gap-1.5 transition-colors"
-              >
-                <KeyRound size={12} /> Не пускает? Войти через токен из браузера
-              </button>
-            </div>
-          )}
         </div>
-
-        {scTokenOpen &&
-          createPortal(
-            <div
-              onClick={() => !soundcloudBusy && setScTokenOpen(false)}
-              className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-            >
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="w-full max-w-lg rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-[#FF5500]/35 p-5 shadow-2xl flex flex-col gap-4"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <span className="w-9 h-9 rounded-xl bg-[#FF5500]/20 text-[#FF7733] border border-[#FF5500]/35 flex items-center justify-center shrink-0">
-                      <KeyRound size={18} />
-                    </span>
-                    <div>
-                      <h3 className="text-base font-bold text-white">Вход в SoundCloud через токен из браузера</h3>
-                      <div className="text-[11px] text-zinc-400">
-                        Запасной способ, если антибот SoundCloud блокирует окно входа
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setScTokenOpen(false)}
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
-                    title="Закрыть"
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
-
-                <ol className="text-xs text-zinc-300 space-y-2 bg-black/40 border border-white/10 rounded-xl p-3.5 list-decimal list-inside leading-relaxed">
-                  <li>
-                    Откройте{' '}
-                    <button
-                      type="button"
-                      onClick={() => void window.api.openExternal('https://soundcloud.com')}
-                      className="text-[#FF7733] hover:underline font-semibold inline-flex items-center gap-1"
-                    >
-                      soundcloud.com <ExternalLink size={11} />
-                    </button>{' '}
-                    в обычном браузере (Chrome / Edge / Firefox) и войдите в свой аккаунт.
-                  </li>
-                  <li>
-                    Нажмите <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-white font-mono text-[10.5px]">F12</kbd> → вкладка{' '}
-                    <span className="text-white font-semibold">Application</span> (Приложение) →{' '}
-                    <span className="text-white font-semibold">Cookies</span> →{' '}
-                    <code className="text-[#00F5D4]">https://soundcloud.com</code>.
-                  </li>
-                  <li>
-                    Найдите куку <code className="text-[#FF7733] font-bold">oauth_token</code> и скопируйте её значение (Value).
-                  </li>
-                  <li>
-                    Вставьте токен ниже — Wave Player проверит его через API SoundCloud, автоматически подтянет{' '}
-                    <code className="text-zinc-200">client_id</code> и сохранит привязку локально и в Wave Cloud.
-                  </li>
-                </ol>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    if (!scTokenInput.trim() || soundcloudBusy) return
-                    setScTokenError('')
-                    void loginSoundCloudWithToken(scTokenInput)
-                      .then(() => {
-                        setScTokenInput('')
-                        setScTokenOpen(false)
-                      })
-                      .catch((err) => {
-                        setScTokenError(err instanceof Error ? err.message : 'Не удалось проверить токен')
-                      })
-                  }}
-                  className="flex flex-col gap-3"
-                >
-                  <div>
-                    <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
-                      Значение куки <code className="text-[#FF7733]">oauth_token</code>
-                    </label>
-                    <div className="relative">
-                      <input
-                        autoFocus
-                        type={scTokenShow ? 'text' : 'password'}
-                        value={scTokenInput}
-                        onChange={(e) => setScTokenInput(e.target.value)}
-                        placeholder="Например: 2-298421-123456789-AbCdEfGhIjKlMn"
-                        className="w-full bg-black/50 border border-white/15 focus:border-[#FF5500]/70 rounded-xl pl-3.5 pr-10 py-2.5 text-xs font-mono text-white placeholder:text-zinc-500 outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setScTokenShow((v) => !v)}
-                        className="absolute right-2.5 top-2 p-1 text-zinc-400 hover:text-white"
-                        title={scTokenShow ? 'Скрыть токен' : 'Показать токен'}
-                      >
-                        {scTokenShow ? <EyeOff size={14} /> : <Eye size={14} />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {scTokenError && (
-                    <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
-                      {scTokenError}
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-end gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={soundcloudBusy}
-                      onClick={() => setScTokenOpen(false)}
-                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-200 active:scale-95 transition-all"
-                    >
-                      Отмена
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={soundcloudBusy || !scTokenInput.trim()}
-                      className="px-5 py-2 rounded-xl bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-45 text-white font-bold text-xs flex items-center gap-1.5 active:scale-95 transition-all shadow-md"
-                    >
-                      {soundcloudBusy ? <Loader2 size={14} className="animate-spin" /> : <LogIn size={14} />}
-                      {soundcloudBusy ? 'Проверяю токен…' : 'Подключить SoundCloud'}
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>,
-            document.body
-          )}
       </section>
 
       <section className="bg-zinc-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-5 flex flex-col gap-3 shadow-lg">

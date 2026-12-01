@@ -19,6 +19,7 @@ import type {
   JamPrivacy,
   LocalPlaylist,
   MiniPlayerState,
+  MomentPlaybackMode,
   MoodKind,
   OfflineCacheStats,
   OfflineDownloadProgress,
@@ -30,6 +31,7 @@ import type {
   SpotifyStatus,
   Track,
   TrackBookmark,
+  TrackMoment,
   TrackRadioStation,
   TransferProgress,
   UpdatePlaylistPayload,
@@ -43,6 +45,7 @@ import type {
 } from '../../shared/types'
 import {
   DEFAULT_AUDIO_EFFECTS,
+  cancelMicroFade,
   crossfadeTo,
   decks,
   ensureAudioCtx,
@@ -50,6 +53,7 @@ import {
   isActiveAudio,
   playDjVoice,
   playImmediate,
+  seekWithMicroFade,
   setAudioEffects,
   setAudioOutputDevice,
   setAutoGainConfig,
@@ -61,7 +65,21 @@ import {
 } from './audio'
 import { jamManager, jamTrackKey, trackToJamMeta, type JamState, type JamSyncPayload } from './jam'
 import { prefetchManager, type PrefetchInfo } from './prefetch'
+import { evaluateMomentPlayback, formatTimecode, sortMoments } from './utils/trackMoments'
 import { buildDaylistState, getCurrentTimeOfDay, shouldUpdateDaylist, timeUntilNextUpdate, formatTimeUntilUpdate, type DaylistConfig, DAYLIST_UPDATE_INTERVAL_MS } from './daylist'
+import { routeLocalCommand } from '../../shared/agent/localRouter'
+import { pickInterTrackQuip, TALKATIVENESS_INTERVALS } from '../../shared/agent/personas'
+import {
+  DEFAULT_AGENT_HOTKEY,
+  type AgentChatMessage,
+  type AgentEmotion,
+  type AgentHotkeyStatus,
+  type AgentPlayerContext,
+  type AgentSttStatus
+} from '../../shared/agent/types'
+import { executeAgentActions } from './agent/actionExecutor'
+import { emitAgentReply, setAgentLifecycleState } from './agent/agentBus'
+import { bindVoiceCaptureEvents, startVoiceCapture, stopVoiceCapture, isVoiceListening } from './agent/voiceCapture'
 
 import {
   computeTasteCompatibility,
@@ -178,6 +196,11 @@ interface State {
   djChatFocusSeq: number
   djChatMessages: DjChatMessage[]
   djChatBusy: boolean
+  agentMessages: AgentChatMessage[]
+  agentBusy: boolean
+  agentSttStatus: AgentSttStatus | null
+  agentHotkeyStatus: AgentHotkeyStatus | null
+  agentInterTrackBanner: { text: string; emotion: AgentEmotion } | null
   djSpeaking: boolean
   djVoicePreviewBusy: boolean
   djCaption: string
@@ -227,6 +250,8 @@ interface State {
   jamOpen: boolean
   audioEffects: AudioEffectsState
   bookmarks: TrackBookmark[]
+  moments: TrackMoment[]
+  momentMode: MomentPlaybackMode
   abLoop: AbLoopState | null
   eq: number[]
   eqEnabled: boolean
@@ -248,6 +273,11 @@ interface State {
   resetAudioEffects(): void
   addBookmark(timestampSec: number, label: string): Promise<TrackBookmark | null>
   deleteBookmark(id: number): Promise<void>
+  addMoment(startSec: number, endSec: number, label?: string): Promise<boolean>
+  deleteMoment(id: number): Promise<void>
+  setMomentMode(mode: MomentPlaybackMode): void
+  setMomentAbLoop(moment: TrackMoment): void
+  seekToMoment(moment: TrackMoment): void
   setAbLoop(a: TrackBookmark, b: TrackBookmark): void
   clearAbLoop(): void
   toggleJamPanel(): void
@@ -266,6 +296,7 @@ interface State {
   setAmbient(colors: [string, string]): void
   setWindowHidden(hidden: boolean): void
   openMiniPlayer(): Promise<void>
+  closeMiniPlayer(): Promise<void>
   transferPlaylistTo(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<void>
   loginSpotify(): Promise<void>
   logoutSpotify(): Promise<void>
@@ -335,6 +366,14 @@ interface State {
   /** Handles quick-chip buttons: injects strict genre/tempo rules, clears stale DJ tail, sets activeDjSession. */
   sendDjChatQuickChip(chip: string, intent?: 'wave' | 'album'): Promise<void>
   clearDjChat(): void
+  sendAgentMessage(text: string, intent?: 'auto' | 'album'): Promise<void>
+  clearAgentChat(): void
+  toggleAgentVoice(): Promise<void>
+  refreshAgentSttStatus(): Promise<void>
+  unloadAgentStt(): Promise<void>
+  setAgentHotkey(accelerator: string): Promise<AgentHotkeyStatus>
+  applyAgentWaveTracks(tracks: Track[], mode: 'replace_next' | 'append'): void
+  dismissAgentInterTrackBanner(): void
   playDjTrackNow(track: Track): void
   saveDjApiKey(apiKey: string): Promise<void>
   testDjApiKey(req?: DjKeyTestRequest): Promise<DjKeyTestResult>
@@ -355,7 +394,8 @@ interface State {
   unfollowArtistById(artistId: string | number, name?: string): Promise<void>
   playFollowedArtist(artist: FollowedArtist): Promise<void>
   openArtistRadio(artist: ArtistSummary): Promise<void>
-  setSleepTimer(preset: 'off' | 15 | 30 | 45 | 60 | 'trackEnd'): void
+  setSleepTimer(preset: 'off' | 'trackEnd' | number): void
+  setRepeatMode(mode: Repeat): void
   setOutputDevice(sinkId: string, label?: string): Promise<void>
   selectCustomBg(): Promise<void>
   clearCustomBg(): Promise<void>
@@ -372,6 +412,7 @@ interface State {
   cycleRepeat(): void
   toggleShuffle(): void
   toggleLyrics(): void
+  setLyricsOpen(open: boolean): void
   toggleCompact(): Promise<void>
   toggleLike(t: Track): Promise<void>
   likeAll(tracks: Track[]): Promise<void>
@@ -436,6 +477,8 @@ let artistLoadSeq = 0
 let artistPageAbort: AbortController | null = null
 let artistMoreAbort: AbortController | null = null
 let djTracksCounter = 0
+let agentInterTrackCounter = 0
+let agentInterTrackTimer: ReturnType<typeof setTimeout> | undefined
 let djSpeechSeq = 0
 let pendingAfterDjSpeech: (() => void) | null = null
 let djIntroTimer: ReturnType<typeof setTimeout> | undefined
@@ -445,6 +488,10 @@ let dislikePromptTimer: ReturnType<typeof setTimeout> | undefined
 let sleepInterval: ReturnType<typeof setInterval> | undefined
 let jamSyncSeq = 0
 let bookmarkLoadSeq = 0
+let pendingMomentStart: { seq: number; sec: number } | null = null
+let momentJumpLockUntil = 0
+let momentEndingSeq = -1
+let userManuallySeekedSeq = -1
 let settingsUpdateSeq = 0
 let applyingRemoteJam = false
 let pendingGuestSeek: { trackId: string; positionSec: number; sentAt: number; playing: boolean } | null = null
@@ -518,7 +565,9 @@ export const useStore = create<State>((set, get) => {
       volume: s.volume,
       muted: s.volume === 0,
       alwaysOnTop: true,
-      gameMode: s.settings.gameModeEnabled
+      gameMode: s.settings.gameModeEnabled,
+      moments: s.moments.length > 0 ? s.moments.map((m) => ({ startSec: m.startSec, endSec: m.endSec })) : undefined,
+      momentMode: s.momentMode
     }
   }
 
@@ -662,7 +711,9 @@ export const useStore = create<State>((set, get) => {
       void get().refreshPlaylists()
       const cur = get().current
       if (cur) {
-        void window.api.listBookmarks(getTrackBookmarkKey(cur)).then((bookmarks) => set({ bookmarks })).catch(() => undefined)
+        const bKey = getTrackBookmarkKey(cur)
+        void window.api.listBookmarks(bKey).then((bookmarks) => set({ bookmarks })).catch(() => undefined)
+        void window.api.listMoments(bKey).then((moments) => set({ moments: sortMoments(moments) })).catch(() => undefined)
       }
     })
   })
@@ -954,14 +1005,21 @@ export const useStore = create<State>((set, get) => {
     recorded = false
     crossfading = false
     playSeq++
+    const thisPlaySeq = playSeq
     retriedFreshForSeq = -1
     lastPreEndPrefetchKey = ''
+    pendingMomentStart = null
+    momentJumpLockUntil = 0
+    momentEndingSeq = -1
+    userManuallySeekedSeq = -1
+    cancelMicroFade()
     clearTimeout(errorSkipTimer)
     errorSkipTimer = undefined
     const playableUrl = prefetchManager.getPlayableUrl(t)
     const isOfflineDisk =
       t.source === 'local' || get().cached.has(t.id) || get().offlineKeys.has(getOfflineTrackKey(t))
     const isInstant = prefetchManager.isBuffered(t.id) || isOfflineDisk
+    const nextMomentMode: MomentPlaybackMode = get().momentMode === 'abLoop' ? 'moments' : get().momentMode
     set({
       queue,
       index: i,
@@ -971,6 +1029,8 @@ export const useStore = create<State>((set, get) => {
       duration: t.duration,
       loading: !isInstant,
       bookmarks: [],
+      moments: [],
+      momentMode: nextMomentMode,
       abLoop: null
     })
     syncMiniPlayer(true)
@@ -980,6 +1040,33 @@ export const useStore = create<State>((set, get) => {
       .listBookmarks(bKey)
       .then((list) => {
         if (bSeq === bookmarkLoadSeq) set({ bookmarks: list })
+      })
+      .catch(() => undefined)
+    void window.api
+      .listMoments(bKey)
+      .then((rawList) => {
+        if (bSeq !== bookmarkLoadSeq) return
+        const sorted = sortMoments(rawList)
+        set({ moments: sorted })
+        syncMiniPlayer(true)
+        if (sorted.length > 0 && get().momentMode === 'moments' && userManuallySeekedSeq !== thisPlaySeq) {
+          const firstStart = sorted[0].startSec
+          if (firstStart > 0.25) {
+            const activeEl = getActiveAudio()
+            if (activeEl.readyState >= 1) {
+              if (activeEl.currentTime < firstStart - 0.15) {
+                momentJumpLockUntil = Date.now() + 320
+                seekWithMicroFade(firstStart, (sec) => {
+                  set({ progress: sec })
+                  syncDiscord(true, sec)
+                  if (get().miniOpen) syncMiniProgress(true)
+                })
+              }
+            } else {
+              pendingMomentStart = { seq: thisPlaySeq, sec: firstStart }
+            }
+          }
+        }
       })
       .catch(() => undefined)
     const onFail = (): void => set({ playing: false, loading: false })
@@ -1051,6 +1138,28 @@ export const useStore = create<State>((set, get) => {
         void triggerDjSpeech(req)
       }
     }
+
+    // Zero-CPU local text remark between tracks controlled by agentTalkativeness
+    const talkInterval = TALKATIVENESS_INTERVALS[s.settings.agentTalkativeness] ?? 0
+    if (talkInterval > 0 && prevTrack && prevTrack.id !== t.id) {
+      agentInterTrackCounter++
+      if (agentInterTrackCounter >= talkInterval) {
+        agentInterTrackCounter = 0
+        const quip = pickInterTrackQuip(s.settings.agentPersona, t, s.settings.agentUserName)
+        clearTimeout(agentInterTrackTimer)
+        set({ agentInterTrackBanner: { text: quip.replyText, emotion: quip.emotion } })
+        void emitAgentReply({
+          replyText: quip.replyText,
+          emotion: quip.emotion,
+          actions: [],
+          source: 'inter_track',
+          timestamp: Date.now()
+        })
+        agentInterTrackTimer = setTimeout(() => {
+          set({ agentInterTrackBanner: null })
+        }, 5500)
+      }
+    }
   }
 
   for (const el of decks) {
@@ -1083,12 +1192,49 @@ export const useStore = create<State>((set, get) => {
         }
       }
       if (s.miniOpen) syncMiniProgress(false)
-      // A-B Loop between two saved bookmarks
-      if (s.abLoop?.active && s.abLoop.endSec > s.abLoop.startSec + 0.25 && cur >= s.abLoop.endSec) {
-        el.currentTime = s.abLoop.startSec
-        set({ progress: s.abLoop.startSec })
-        syncDiscord(true, s.abLoop.startSec)
-        return
+      // A-B Loop between two saved bookmarks or a single moment segment
+      if (s.abLoop?.active && s.abLoop.endSec > s.abLoop.startSec + 0.25) {
+        if (cur >= s.abLoop.endSec - 0.05 && Date.now() >= momentJumpLockUntil) {
+          momentJumpLockUntil = Date.now() + 280
+          seekWithMicroFade(s.abLoop.startSec, (sec) => {
+            set({ progress: sec })
+            syncDiscord(true, sec)
+            if (get().miniOpen) syncMiniProgress(true)
+          })
+          return
+        }
+      } else if (
+        s.momentMode === 'moments' &&
+        s.moments.length > 0 &&
+        s.playing &&
+        Date.now() >= momentJumpLockUntil
+      ) {
+        const decision = evaluateMomentPlayback(cur, s.moments)
+        if (decision.action === 'jump') {
+          momentJumpLockUntil = Date.now() + 280
+          seekWithMicroFade(decision.targetSec, (sec) => {
+            set({ progress: sec })
+            syncDiscord(true, sec)
+            if (get().miniOpen) syncMiniProgress(true)
+          })
+          return
+        }
+        if (decision.action === 'end_track') {
+          if (s.repeat === 'one') {
+            momentJumpLockUntil = Date.now() + 320
+            seekWithMicroFade(s.moments[0].startSec, (sec) => {
+              set({ progress: sec })
+              syncDiscord(true, sec)
+              if (get().miniOpen) syncMiniProgress(true)
+            })
+            return
+          }
+          if (momentEndingSeq !== playSeq) {
+            momentEndingSeq = playSeq
+            void s.next(true, false)
+            return
+          }
+        }
       }
       // Sleep timer "trackEnd" mode: smooth 10s fade-out before track ends
       if (s.sleepTimer.mode === 'trackEnd' && isFinite(dur) && dur > 12) {
@@ -1096,8 +1242,18 @@ export const useStore = create<State>((set, get) => {
         if (left <= 10) setSleepFadeMultiplier(Math.max(0, left / 10))
         else setSleepFadeMultiplier(1)
       }
-      // Pre-resolve & cache next track stream URL ~15s before current track ends (event-driven, zero setInterval)
-      if (s.playing && s.current && isFinite(dur) && dur > 15 && dur - cur <= 15 && !s.abLoop?.active && s.repeat !== 'one') {
+      const momentsActive = s.momentMode === 'moments' && s.moments.length > 0 && !s.abLoop?.active
+      const effectiveEnd = momentsActive ? s.moments[s.moments.length - 1].endSec : dur
+      // Pre-resolve & cache next track stream URL ~15s before current track (or last moment) ends (event-driven, zero setInterval)
+      if (
+        s.playing &&
+        s.current &&
+        isFinite(effectiveEnd) &&
+        effectiveEnd > 15 &&
+        effectiveEnd - cur <= 15 &&
+        !s.abLoop?.active &&
+        s.repeat !== 'one'
+      ) {
         const nextCandidate = s.queue[s.index + 1] ?? (s.repeat === 'all' ? s.queue[0] : undefined)
         if (nextCandidate && nextCandidate.id !== s.current.id) {
           const preKey = `${s.current.id}->${nextCandidate.id}`
@@ -1111,6 +1267,7 @@ export const useStore = create<State>((set, get) => {
         s.crossfade > 0 &&
         !crossfading &&
         !s.abLoop?.active &&
+        !momentsActive &&
         s.playing &&
         s.repeat !== 'one' &&
         s.sleepTimer.mode !== 'trackEnd' &&
@@ -1135,7 +1292,19 @@ export const useStore = create<State>((set, get) => {
       }
     })
     el.addEventListener('loadedmetadata', () => {
-      if (!isActiveAudio(el) || !pendingGuestSeek) return
+      if (!isActiveAudio(el)) return
+      if (pendingMomentStart && pendingMomentStart.seq === playSeq && userManuallySeekedSeq !== playSeq) {
+        const target = pendingMomentStart.sec
+        pendingMomentStart = null
+        const maxDur = isFinite(el.duration) && el.duration > 1 ? el.duration - 0.1 : target
+        const clamped = Math.max(0, Math.min(target, maxDur))
+        momentJumpLockUntil = Date.now() + 320
+        el.currentTime = clamped
+        set({ progress: clamped })
+        syncDiscord(true, clamped)
+        if (get().miniOpen) syncMiniProgress(true)
+      }
+      if (!pendingGuestSeek) return
       const cur = get().current
       if (!cur || cur.id !== pendingGuestSeek.trackId) return
       const p = pendingGuestSeek
@@ -1387,6 +1556,11 @@ export const useStore = create<State>((set, get) => {
     djChatFocusSeq: 0,
     djChatMessages: [],
     djChatBusy: false,
+    agentMessages: [],
+    agentBusy: false,
+    agentSttStatus: null,
+    agentHotkeyStatus: null,
+    agentInterTrackBanner: null,
     djSpeaking: false,
     djVoicePreviewBusy: false,
     djCaption: '',
@@ -1421,6 +1595,12 @@ export const useStore = create<State>((set, get) => {
       aiDjModel: 'wave-ai',
       aiDjHasKey: false,
       aiDjKeyMasked: '',
+      agentPersona: 'cute_anime',
+      agentUserName: '',
+      agentTalkativeness: 'rare',
+      agentCustomPrompt: '',
+      agentHotkey: DEFAULT_AGENT_HOTKEY,
+      agentSttIdleUnloadMin: 4,
       discordRpcEnabled: true,
       autoGainEnabled: true,
       autoGainLevel: 'standard',
@@ -1470,6 +1650,8 @@ export const useStore = create<State>((set, get) => {
     jamOpen: false,
     audioEffects,
     bookmarks: [],
+    moments: [],
+    momentMode: 'moments',
     abLoop: null,
     eq,
     eqEnabled,
@@ -1573,6 +1755,126 @@ export const useStore = create<State>((set, get) => {
       get().notify('Закладка удалена')
     },
 
+    addMoment: async (startSec, endSec, label) => {
+      const cur = get().current
+      if (!cur) return false
+      const key = getTrackBookmarkKey(cur)
+      const el = getActiveAudio()
+      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : get().duration || cur.duration || undefined
+      const res = await window.api.addMoment(key, startSec, endSec, label, dur)
+      if (!res.ok) {
+        get().notify(res.error || 'Не удалось сохранить момент')
+        return false
+      }
+      if (get().current && getTrackBookmarkKey(get().current!) === key) {
+        set({ moments: sortMoments(res.moments) })
+        syncMiniPlayer(true)
+      }
+      const rangeText = `${formatTimecode(res.moment?.startSec ?? startSec)}–${formatTimecode(res.moment?.endSec ?? endSec)}`
+      get().notify(res.moment?.label ? `Момент сохранён: «${res.moment.label}» (${rangeText})` : `Момент сохранён (${rangeText})`)
+      return true
+    },
+
+    deleteMoment: async (id) => {
+      await window.api.deleteMoment(id)
+      set((s) => {
+        const nextMoments = s.moments.filter((m) => m.id !== id)
+        const wasLoopingThis = s.abLoop && (s.abLoop.startId === -id || s.abLoop.endId === -id)
+        const nextLoop = wasLoopingThis ? null : s.abLoop
+        const nextMode: MomentPlaybackMode =
+          wasLoopingThis ? (nextMoments.length > 0 ? 'moments' : 'full') : s.momentMode
+        return { moments: nextMoments, abLoop: nextLoop, momentMode: nextMode }
+      })
+      syncMiniPlayer(true)
+      get().notify('Момент удалён')
+    },
+
+    setMomentMode: (mode) => {
+      const s = get()
+      if (mode === 'full') {
+        set({ momentMode: 'full', abLoop: null })
+        syncMiniPlayer(true)
+        get().notify('Режим: играть трек целиком')
+        return
+      }
+      if (mode === 'moments') {
+        set({ momentMode: 'moments', abLoop: null })
+        syncMiniPlayer(true)
+        if (s.moments.length > 0) {
+          const el = getActiveAudio()
+          const decision = evaluateMomentPlayback(el.currentTime, s.moments)
+          if (decision.action === 'jump') {
+            momentJumpLockUntil = Date.now() + 280
+            seekWithMicroFade(decision.targetSec, (sec) => {
+              set({ progress: sec })
+              syncDiscord(undefined, sec)
+              if (get().miniOpen) syncMiniProgress(true)
+            })
+          } else if (decision.action === 'end_track') {
+            momentJumpLockUntil = Date.now() + 280
+            seekWithMicroFade(s.moments[0].startSec, (sec) => {
+              set({ progress: sec })
+              syncDiscord(undefined, sec)
+              if (get().miniOpen) syncMiniProgress(true)
+            })
+          }
+        }
+        get().notify('Режим: только сохранённые моменты')
+        return
+      }
+      if (mode === 'abLoop') {
+        if (s.abLoop?.active) {
+          set({ momentMode: 'abLoop' })
+          syncMiniPlayer(true)
+          return
+        }
+        if (s.moments.length > 0) {
+          const cur = getActiveAudio().currentTime
+          const activeSeg =
+            s.moments.find((m) => cur >= m.startSec && cur <= m.endSec) ?? s.moments[0]
+          get().setMomentAbLoop(activeSeg)
+        } else if (s.bookmarks.length >= 2) {
+          get().setAbLoop(s.bookmarks[0], s.bookmarks[s.bookmarks.length - 1])
+        } else {
+          get().notify('Добавьте момент или две закладки для A–B Loop')
+        }
+      }
+    },
+
+    setMomentAbLoop: (moment) => {
+      const next: AbLoopState = {
+        startId: -moment.id,
+        endId: -moment.id,
+        startSec: moment.startSec,
+        endSec: moment.endSec,
+        active: true
+      }
+      set({ abLoop: next, momentMode: 'abLoop' })
+      syncMiniPlayer(true)
+      const el = getActiveAudio()
+      if (el.currentTime < next.startSec || el.currentTime >= next.endSec) {
+        momentJumpLockUntil = Date.now() + 280
+        seekWithMicroFade(next.startSec, (sec) => {
+          set({ progress: sec })
+          syncDiscord(undefined, sec)
+        })
+      }
+      get().notify(`A–B Loop: ${formatTimecode(next.startSec)} → ${formatTimecode(next.endSec)}`)
+    },
+
+    seekToMoment: (moment) => {
+      userManuallySeekedSeq = playSeq
+      pendingMomentStart = null
+      momentEndingSeq = -1
+      momentJumpLockUntil = Date.now() + 300
+      seekWithMicroFade(moment.startSec, (sec) => {
+        set({ progress: sec })
+        syncMiniPlayer(true)
+        syncDiscord(undefined, sec)
+        broadcastHostJam(undefined, sec, 'seek')
+      })
+    },
+
     setAbLoop: (a, b) => {
       const [first, second] = a.timestampSec <= b.timestampSec ? [a, b] : [b, a]
       if (second.timestampSec - first.timestampSec < 0.3) {
@@ -1586,19 +1888,26 @@ export const useStore = create<State>((set, get) => {
         endSec: second.timestampSec,
         active: true
       }
-      set({ abLoop: next })
+      set({ abLoop: next, momentMode: 'abLoop' })
+      syncMiniPlayer(true)
       const el = getActiveAudio()
       if (el.currentTime < next.startSec || el.currentTime >= next.endSec) {
-        el.currentTime = next.startSec
-        set({ progress: next.startSec })
-        syncDiscord(undefined, next.startSec)
+        momentJumpLockUntil = Date.now() + 280
+        seekWithMicroFade(next.startSec, (sec) => {
+          set({ progress: sec })
+          syncDiscord(undefined, sec)
+        })
       }
       const fmtSec = (v: number): string => `${Math.floor(v / 60)}:${String(Math.floor(v % 60)).padStart(2, '0')}`
       get().notify(`A-B Loop включён: ${fmtSec(next.startSec)} → ${fmtSec(next.endSec)}`)
     },
 
     clearAbLoop: () => {
-      set({ abLoop: null })
+      set((s) => ({
+        abLoop: null,
+        momentMode: s.moments.length > 0 ? 'moments' : 'full'
+      }))
+      syncMiniPlayer(true)
       get().notify('A-B Loop выключен')
     },
 
@@ -1888,6 +2197,11 @@ export const useStore = create<State>((set, get) => {
       const snapshot = buildMiniState()
       set({ miniOpen: true, compact: false, lyricsOpen: false })
       await window.api.openMiniPlayer(snapshot)
+    },
+
+    closeMiniPlayer: async () => {
+      set({ miniOpen: false })
+      await window.api.closeMiniPlayer(true)
     },
 
     transferPlaylistTo: async (target, title, tracks) => {
@@ -2244,6 +2558,29 @@ export const useStore = create<State>((set, get) => {
           else if (cmd.type === 'toggleMute') s.setVolume(s.volume > 0 ? 0 : lastAudibleVolume >= 0.05 ? lastAudibleVolume : 0.8)
         })
         window.api.onDiscordStatus((discordStatus) => set({ discordStatus }))
+        window.api.onAgentHotkey(() => {
+          void get().toggleAgentVoice()
+        })
+        bindVoiceCaptureEvents({
+          onTranscript: (text) => {
+            void get().sendAgentMessage(text, 'auto')
+          },
+          onError: (msg) => {
+            get().notify(msg)
+          },
+          onLoadedChange: () => {
+            void get().refreshAgentSttStatus()
+          }
+        })
+        void Promise.all([
+          window.api.agentSttStatus().catch(() => null),
+          window.api.agentHotkeyStatus().catch(() => null)
+        ]).then(([sttSt, hkSt]) => {
+          set({
+            ...(sttSt ? { agentSttStatus: sttSt } : {}),
+            ...(hkSt ? { agentHotkeyStatus: hkSt } : {})
+          })
+        })
         window.api.onUpdateAvailable((ev) => {
           set((st) => ({
             updateStatus: {
@@ -2827,8 +3164,255 @@ export const useStore = create<State>((set, get) => {
     },
 
     clearDjChat: () => {
-      set({ djChatMessages: [] })
+      djSessionSeq++
+      set({ djChatMessages: [], agentMessages: [], activeDjSession: null })
       get().notify('Диалог очищен (история прослушанных треков сохранена)')
+    },
+
+    clearAgentChat: () => {
+      djSessionSeq++
+      set({ agentMessages: [], djChatMessages: [], activeDjSession: null })
+      get().notify('Диалог Агента Волна очищен')
+    },
+
+    dismissAgentInterTrackBanner: () => {
+      clearTimeout(agentInterTrackTimer)
+      set({ agentInterTrackBanner: null })
+    },
+
+    refreshAgentSttStatus: async () => {
+      try {
+        const st = await window.api.agentSttStatus()
+        set({ agentSttStatus: st })
+      } catch {
+        /* ignore */
+      }
+    },
+
+    unloadAgentStt: async () => {
+      try {
+        const st = await window.api.agentSttUnload()
+        set({ agentSttStatus: st })
+        get().notify('Голосовые модели выгружены из RAM (0% CPU)')
+      } catch {
+        /* ignore */
+      }
+    },
+
+    setAgentHotkey: async (accelerator) => {
+      const status = await window.api.agentSetHotkey(accelerator)
+      set({ agentHotkeyStatus: status })
+      if (status.registered) {
+        set((st) => ({ settings: { ...st.settings, agentHotkey: status.accelerator } }))
+        get().notify(`Хоткей Агента Волна: ${status.accelerator}`)
+      } else if (status.error) {
+        get().notify(status.error)
+      }
+      return status
+    },
+
+    toggleAgentVoice: async () => {
+      if (isVoiceListening()) {
+        await stopVoiceCapture()
+        return
+      }
+      const res = await startVoiceCapture()
+      void get().refreshAgentSttStatus()
+      if (!res.ok && res.error) {
+        get().notify(res.error)
+      }
+    },
+
+    applyAgentWaveTracks: (tracks, mode) => {
+      if (!tracks.length) return
+      const latest = get()
+      const nextDjIds = new Set(latest.djWaveIds)
+      for (const tr of tracks) nextDjIds.add(tr.id)
+      if (!latest.queue.length || latest.index < 0) {
+        set({ waveMode: true, playingDjAlbumId: null, queue: tracks, index: 0, current: tracks[0], djWaveIds: nextDjIds })
+        syncPrefetch(tracks, 0)
+        startTrackPlayback(tracks, 0, tracks[0], null, false)
+      } else if (mode === 'replace_next') {
+        const head = latest.queue.slice(0, latest.index + 1)
+        const merged = [...head, ...tracks]
+        const targetIdx = head.length
+        set({ waveMode: true, playingDjAlbumId: null, queue: merged, djWaveIds: nextDjIds })
+        syncPrefetch(merged, targetIdx)
+        void report(false)
+        startTrackPlayback(merged, targetIdx, merged[targetIdx], latest.current, false)
+      } else {
+        const merged = [...latest.queue, ...tracks]
+        set({ waveMode: true, playingDjAlbumId: null, queue: merged, djWaveIds: nextDjIds })
+        syncPrefetch(merged, latest.index)
+      }
+    },
+
+    sendAgentMessage: async (rawText, intent = 'auto') => {
+      const clean = (rawText || '').trim().slice(0, 400)
+      if (!clean || get().agentBusy) return
+      const s = get()
+      const persona = s.settings.agentPersona
+
+      const userMsg: AgentChatMessage = {
+        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        text: clean,
+        timestamp: Date.now()
+      }
+      set((st) => ({ agentMessages: [...st.agentMessages, userMsg] }))
+
+      // Level 1: 0 ms Offline Local Router (no tokens, no network)
+      if (intent !== 'album') {
+        const localHit = routeLocalCommand(clean, {
+          persona,
+          userName: s.settings.agentUserName
+        })
+        if (localHit.matched) {
+          const execRes = await executeAgentActions(localHit.actions)
+          const noteSuffix = execRes.notes.length ? ` (${execRes.notes[0]})` : ''
+          const replyText = `${localHit.replyText}${noteSuffix}`
+          const agentMsg: AgentChatMessage = {
+            id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: 'agent',
+            text: replyText,
+            persona,
+            emotion: localHit.emotion,
+            source: 'local',
+            actions: execRes.executed,
+            timestamp: Date.now()
+          }
+          set((st) => ({ agentMessages: [...st.agentMessages, agentMsg] }))
+          await emitAgentReply({
+            replyText,
+            emotion: localHit.emotion,
+            actions: execRes.executed,
+            source: 'local',
+            timestamp: Date.now()
+          })
+          return
+        }
+      }
+
+      // Level 2: Cloud fallback via Main Process IPC
+      set({ agentBusy: true })
+      setAgentLifecycleState('thinking')
+      try {
+        const cur = get()
+        const context: AgentPlayerContext = {
+          playing: cur.playing,
+          volume: cur.volume,
+          muted: cur.volume <= 0.001,
+          repeat: cur.repeat,
+          shuffle: cur.shuffle,
+          waveMode: cur.waveMode,
+          momentMode: cur.momentMode,
+          momentsCount: cur.moments.length,
+          audioEffects: { ...cur.audioEffects },
+          sleepTimerActive: cur.sleepTimer.mode !== 'off',
+          currentTrack: cur.current
+            ? {
+                id: cur.current.id,
+                artist: cur.current.artist,
+                title: cur.current.title,
+                genre: cur.current.genre,
+                bpm: cur.current.bpm,
+                duration: cur.current.duration
+              }
+            : null,
+          queueTracks: cur.queue.slice(Math.max(0, cur.index - 2), cur.index + 16).map((q) => ({
+            id: q.id,
+            artist: q.artist,
+            title: q.title
+          }))
+        }
+        const history = cur.agentMessages
+          .filter((m) => !m.error)
+          .slice(-8)
+          .map((m) => ({
+            role: m.role,
+            text: m.text,
+            emotion: m.emotion
+          }))
+
+        const res = await window.api.agentTurn({
+          message: clean,
+          history,
+          intent,
+          context
+        })
+
+        if (!res.ok) {
+          const errMsg: AgentChatMessage = {
+            id: `err-${Date.now()}`,
+            role: 'agent',
+            text: res.error || 'Не удалось обработать запрос',
+            persona: get().settings.agentPersona,
+            emotion: 'thinking',
+            timestamp: Date.now(),
+            error: true,
+            openSettingsCta: Boolean(res.openSettingsCta || res.limitExceeded)
+          }
+          set((st) => ({
+            agentMessages: [...st.agentMessages, errMsg],
+            ...(res.limitExceeded || res.remainingRequests === 0 ? { djRemainingRequests: 0 } : {})
+          }))
+          setAgentLifecycleState('idle')
+          return
+        }
+
+        if (res.remainingRequests != null) {
+          set({
+            djRemainingRequests: res.remainingRequests,
+            ...(res.dailyLimit ? { djDailyLimit: res.dailyLimit } : {})
+          })
+        }
+
+        const execRes = res.actions.length ? await executeAgentActions(res.actions) : { executed: [], rejected: 0, notes: [] }
+        if (res.album) {
+          get().openDjAlbum(res.album)
+        }
+
+        const agentMsg: AgentChatMessage = {
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'agent',
+          text: res.replyText,
+          persona: get().settings.agentPersona,
+          emotion: res.emotion,
+          source: res.source,
+          actions: execRes.executed,
+          tracks: res.tracks,
+          album: res.album ?? null,
+          timestamp: Date.now(),
+          openSettingsCta: res.openSettingsCta
+        }
+        set((st) => ({ agentMessages: [...st.agentMessages, agentMsg] }))
+        await emitAgentReply({
+          replyText: res.replyText,
+          emotion: res.emotion,
+          actions: execRes.executed,
+          source: res.source,
+          timestamp: Date.now()
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ошибка связи с Агентом Волна'
+        set((st) => ({
+          agentMessages: [
+            ...st.agentMessages,
+            {
+              id: `err-${Date.now()}`,
+              role: 'agent',
+              text: msg,
+              persona: get().settings.agentPersona,
+              emotion: 'thinking',
+              timestamp: Date.now(),
+              error: true
+            }
+          ]
+        }))
+        setAgentLifecycleState('idle')
+      } finally {
+        set({ agentBusy: false })
+      }
     },
 
     saveDjApiKey: async (apiKey) => {
@@ -3588,7 +4172,11 @@ export const useStore = create<State>((set, get) => {
     },
 
     setSleepTimer: (preset) => {
-      if (!['off', 'trackEnd', 15, 30, 45, 60].includes(preset)) return
+      if (preset !== 'off' && preset !== 'trackEnd') {
+        const mins = Math.round(Number(preset))
+        if (!Number.isFinite(mins) || mins < 1 || mins > 180) return
+        preset = mins
+      }
       clearInterval(sleepInterval)
       setSleepFadeMultiplier(1)
       if (preset === 'off') {
@@ -3628,6 +4216,13 @@ export const useStore = create<State>((set, get) => {
         set({ sleepTimer: { mode: 'minutes', endsAt, remainingSec: leftSec } })
         if (get().miniOpen) syncMiniPlayer(true)
       }, 250)
+    },
+
+    setRepeatMode: (mode) => {
+      if (mode !== 'off' && mode !== 'all' && mode !== 'one') return
+      save('repeat', mode)
+      set({ repeat: mode })
+      syncMiniPlayer(true)
     },
 
     setOutputDevice: async (id, label) => {
@@ -3704,7 +4299,10 @@ export const useStore = create<State>((set, get) => {
         void window.api.record(s.current.id, dur, dur, 'replay')
         recorded = false
         crossfading = false
-        el.currentTime = 0
+        momentEndingSeq = -1
+        const restartSec = s.momentMode === 'moments' && s.moments.length > 0 ? s.moments[0].startSec : 0
+        el.currentTime = restartSec
+        set({ progress: restartSec })
         void el.play()
         return
       }
@@ -3758,6 +4356,11 @@ export const useStore = create<State>((set, get) => {
 
     seek: (t) => {
       const el = getActiveAudio()
+      userManuallySeekedSeq = playSeq
+      pendingMomentStart = null
+      momentEndingSeq = -1
+      cancelMicroFade()
+      momentJumpLockUntil = Date.now() + 300
       el.currentTime = t
       crossfading = false
       set({ progress: t })
@@ -3807,6 +4410,7 @@ export const useStore = create<State>((set, get) => {
     },
 
     toggleLyrics: () => set((s) => ({ lyricsOpen: !s.lyricsOpen })),
+    setLyricsOpen: (open) => set({ lyricsOpen: open }),
 
     toggleCompact: async () => {
       await get().openMiniPlayer()

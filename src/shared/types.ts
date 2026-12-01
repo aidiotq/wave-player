@@ -258,6 +258,13 @@ export interface MiniPlayerState {
   muted?: boolean
   alwaysOnTop?: boolean
   gameMode?: boolean
+  moments?: MiniMomentSegment[]
+  momentMode?: MomentPlaybackMode
+}
+
+export interface MiniMomentSegment {
+  startSec: number
+  endSec: number
 }
 
 export type MiniPlayerCommand =
@@ -591,6 +598,13 @@ export interface AppSettings {
   aiDjHasKey: boolean
   /** Safe masked preview (e.g. "AIza••••3k9F") — raw API key never leaves Main Process */
   aiDjKeyMasked: string
+  /** Agent Wave personalization & voice settings */
+  agentPersona: import('./agent/types').AgentPersonaPreset
+  agentUserName: string
+  agentTalkativeness: import('./agent/types').AgentTalkativeness
+  agentCustomPrompt: string
+  agentHotkey: string
+  agentSttIdleUnloadMin: number
   discordRpcEnabled: boolean
   autoGainEnabled: boolean
   autoGainLevel: AutoGainLevel
@@ -631,6 +645,24 @@ export interface TrackBookmark {
   timestampSec: number
   label: string
   createdAt: number
+}
+
+export interface TrackMoment {
+  id: number
+  trackKey: string
+  startSec: number
+  endSec: number
+  label?: string
+  createdAt: number
+}
+
+export type MomentPlaybackMode = 'moments' | 'abLoop' | 'full'
+
+export interface AddMomentResult {
+  ok: boolean
+  moment?: TrackMoment
+  moments: TrackMoment[]
+  error?: string
 }
 
 export interface LyricsSearchMatch {
@@ -782,6 +814,16 @@ export interface Api {
   djGenerateAlbum(req: DjAlbumRequest): Promise<DjAlbumIpcResult>
   djSpeak(req: DjSpeechRequest): Promise<DjSpeechResponse | null>
   djTts(text: string, persona?: DjPersona): Promise<DjTtsResponse>
+  agentTurn(req: import('./agent/types').AgentTurnRequest): Promise<import('./agent/types').AgentTurnIpcResult>
+  agentHotkeyStatus(): Promise<import('./agent/types').AgentHotkeyStatus>
+  agentSetHotkey(accelerator: string): Promise<import('./agent/types').AgentHotkeyStatus>
+  agentSttStatus(): Promise<import('./agent/types').AgentSttStatus>
+  agentSttStart(): Promise<{ ok: boolean; error?: string; status: import('./agent/types').AgentSttStatus }>
+  agentSttChunk(samples: Float32Array, sampleRate?: number): void
+  agentSttStop(): Promise<void>
+  agentSttCancel(): Promise<void>
+  agentSttUnload(): Promise<import('./agent/types').AgentSttStatus>
+  agentOpenSttFolder(): Promise<string>
   tts: {
     synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>
   }
@@ -849,6 +891,15 @@ export interface Api {
   addBookmark(trackKey: string, timestampSec: number, label: string): Promise<TrackBookmark>
   deleteBookmark(id: number): Promise<void>
   mergeCloudBookmarks(items: CloudBookmarkInput[]): Promise<void>
+  listMoments(trackKey: string): Promise<TrackMoment[]>
+  addMoment(
+    trackKey: string,
+    startSec: number,
+    endSec: number,
+    label?: string,
+    maxDuration?: number
+  ): Promise<AddMomentResult>
+  deleteMoment(id: number): Promise<void>
   setCompact(enabled: boolean): Promise<void>
   openMiniPlayer(initialState?: MiniPlayerState): Promise<void>
   closeMiniPlayer(restoreMain?: boolean): Promise<void>
@@ -919,4 +970,6 @@ export interface Api {
   onMiniProgress(cb: (tick: MiniProgressTick) => void): () => void
   onMiniCommand(cb: (cmd: MiniPlayerCommand) => void): () => void
   onMiniOpen(cb: (open: boolean) => void): () => void
+  onAgentHotkey(cb: () => void): () => void
+  onAgentSttEvent(cb: (ev: import('./agent/types').AgentSttSessionEvent) => void): () => void
 }

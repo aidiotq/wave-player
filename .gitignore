@@ -39,6 +39,17 @@ supabase/.branches/
 # Large bundled binaries (download yt-dlp.exe into resources/bin/ before building)
 resources/bin/*.exe
 
+# Local offline voice models (downloaded via `npm run setup:voice`, bundled into .exe via extraResources)
+resources/voice/stt/*
+!resources/voice/stt/.gitkeep
+resources/voice/tts/*
+!resources/voice/tts/.gitkeep
+resources/voice/.tmp-download/
+resources/voice/**/*.onnx
+resources/voice/**/*.tar.bz2
+resources/voice/**/*.tar.gz
+!resources/voice/README.md
+
 # Logs
 *.log
 npm-debug.log*

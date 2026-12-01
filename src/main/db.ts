@@ -4,6 +4,7 @@ import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type {
+  AddMomentResult,
   AppSettings,
   ArtistSummary,
   BlacklistEntityType,
@@ -15,10 +16,18 @@ import type {
   LocalPlaylist,
   Track,
   TrackBookmark,
+  TrackMoment,
   TrackRadioStation,
   UserTasteSummary,
   WaveBlacklistEntry
 } from '../shared/types'
+import { sanitizeCustomCharacter, sanitizeUserName } from '../shared/agent/personas'
+import {
+  DEFAULT_AGENT_HOTKEY,
+  normalizeAgentPersona,
+  normalizeAgentTalkativeness
+} from '../shared/agent/types'
+import { sanitizeHotkeyAccelerator } from './agent/hotkeyManager'
 
 let _db: Database.Database | null = null
 
@@ -101,6 +110,15 @@ CREATE TABLE IF NOT EXISTS track_bookmarks(
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_track_bookmarks_key ON track_bookmarks(track_key, timestamp_sec);
+CREATE TABLE IF NOT EXISTS track_moments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_key TEXT NOT NULL,
+  start_sec REAL NOT NULL,
+  end_sec REAL NOT NULL,
+  label TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_track_moments_key ON track_moments(track_key, start_sec);
 CREATE TABLE IF NOT EXISTS offline_tracks(
   track_key TEXT PRIMARY KEY,
   track_id TEXT DEFAULT '',
@@ -1348,6 +1366,97 @@ export function deleteTrackBookmark(id: number): void {
   db().prepare('DELETE FROM track_bookmarks WHERE id=?').run(id)
 }
 
+export function listTrackMoments(trackKey: string): TrackMoment[] {
+  const cleanKey = trackKey.trim()
+  if (!cleanKey) return []
+  return (
+    db()
+      .prepare(
+        'SELECT id, track_key, start_sec, end_sec, label, created_at FROM track_moments WHERE track_key=? ORDER BY start_sec ASC, id ASC'
+      )
+      .all(cleanKey) as {
+      id: number
+      track_key: string
+      start_sec: number
+      end_sec: number
+      label: string
+      created_at: number
+    }[]
+  ).map((r) => ({
+    id: r.id,
+    trackKey: r.track_key,
+    startSec: Number(r.start_sec) || 0,
+    endSec: Number(r.end_sec) || 0,
+    label: r.label ? r.label : undefined,
+    createdAt: r.created_at
+  }))
+}
+
+export function addTrackMoment(
+  trackKey: string,
+  startSec: number,
+  endSec: number,
+  label?: string,
+  maxDuration?: number
+): AddMomentResult {
+  const cleanKey = trackKey.trim()
+  if (!cleanKey) {
+    return { ok: false, moments: [], error: 'Некорректный ключ трека' }
+  }
+  const start = Math.round(Number(startSec) * 10) / 10
+  const end = Math.round(Number(endSec) * 10) / 10
+  const existing = listTrackMoments(cleanKey)
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0) {
+    return { ok: false, moments: existing, error: 'Начало отрезка должно быть ≥ 0' }
+  }
+  if (end <= start + 1) {
+    return { ok: false, moments: existing, error: 'Длительность отрезка должна быть больше 1 секунды' }
+  }
+  if (typeof maxDuration === 'number' && Number.isFinite(maxDuration) && maxDuration > 0 && end > maxDuration + 0.5) {
+    return { ok: false, moments: existing, error: 'Конец отрезка выходит за длительность трека' }
+  }
+  const clampedEnd =
+    typeof maxDuration === 'number' && Number.isFinite(maxDuration) && maxDuration > 0
+      ? Math.min(end, Math.round(maxDuration * 10) / 10)
+      : end
+  if (clampedEnd <= start + 1) {
+    return { ok: false, moments: existing, error: 'Длительность отрезка должна быть больше 1 секунды' }
+  }
+
+  const overlaps = existing.some((m) => start < m.endSec && clampedEnd > m.startSec)
+  if (overlaps) {
+    return { ok: false, moments: existing, error: 'Отрезок пересекается с уже сохранённым моментом' }
+  }
+
+  const cleanLabel = (label ?? '').trim().slice(0, 80)
+  const now = Date.now()
+  const insertTx = db().transaction(() => {
+    const info = db()
+      .prepare('INSERT INTO track_moments(track_key, start_sec, end_sec, label, created_at) VALUES(?,?,?,?,?)')
+      .run(cleanKey, start, clampedEnd, cleanLabel, now)
+    return Number(info.lastInsertRowid)
+  })
+  const id = insertTx()
+  const moment: TrackMoment = {
+    id,
+    trackKey: cleanKey,
+    startSec: start,
+    endSec: clampedEnd,
+    label: cleanLabel || undefined,
+    createdAt: now
+  }
+  return {
+    ok: true,
+    moment,
+    moments: listTrackMoments(cleanKey)
+  }
+}
+
+export function deleteTrackMoment(id: number): void {
+  db().prepare('DELETE FROM track_moments WHERE id=?').run(id)
+}
+
 export function listAllTrackBookmarks(): TrackBookmark[] {
   return (
     db()
@@ -1475,6 +1584,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   aiDjModel: getDefaultDjModel('wave_builtin'),
   aiDjHasKey: false,
   aiDjKeyMasked: '',
+  agentPersona: 'cute_anime',
+  agentUserName: '',
+  agentTalkativeness: 'rare',
+  agentCustomPrompt: '',
+  agentHotkey: DEFAULT_AGENT_HOTKEY,
+  agentSttIdleUnloadMin: 4,
   discordRpcEnabled: true,
   autoGainEnabled: true,
   autoGainLevel: 'standard',
@@ -1590,6 +1705,18 @@ export function getSettings(): AppSettings {
       aiDjModel: model,
       aiDjHasKey,
       aiDjKeyMasked,
+      agentPersona:
+        parsed.agentPersona !== undefined
+          ? normalizeAgentPersona(parsed.agentPersona)
+          : DEFAULT_SETTINGS.agentPersona,
+      agentUserName: sanitizeUserName(parsed.agentUserName),
+      agentTalkativeness: normalizeAgentTalkativeness(parsed.agentTalkativeness),
+      agentCustomPrompt: sanitizeCustomCharacter(parsed.agentCustomPrompt),
+      agentHotkey: sanitizeHotkeyAccelerator(parsed.agentHotkey) || DEFAULT_AGENT_HOTKEY,
+      agentSttIdleUnloadMin: Math.max(
+        1,
+        Math.min(10, Math.round(Number(parsed.agentSttIdleUnloadMin ?? DEFAULT_SETTINGS.agentSttIdleUnloadMin)))
+      ),
       discordRpcEnabled: parsed.discordRpcEnabled ?? DEFAULT_SETTINGS.discordRpcEnabled,
       autoGainEnabled: parsed.autoGainEnabled ?? DEFAULT_SETTINGS.autoGainEnabled,
       autoGainLevel:
@@ -1673,6 +1800,26 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     aiDjModel: nextModel,
     aiDjHasKey,
     aiDjKeyMasked,
+    agentPersona:
+      patch.agentPersona !== undefined ? normalizeAgentPersona(patch.agentPersona) : cur.agentPersona,
+    agentUserName:
+      patch.agentUserName !== undefined ? sanitizeUserName(patch.agentUserName) : cur.agentUserName,
+    agentTalkativeness:
+      patch.agentTalkativeness !== undefined
+        ? normalizeAgentTalkativeness(patch.agentTalkativeness)
+        : cur.agentTalkativeness,
+    agentCustomPrompt:
+      patch.agentCustomPrompt !== undefined
+        ? sanitizeCustomCharacter(patch.agentCustomPrompt)
+        : cur.agentCustomPrompt,
+    agentHotkey:
+      patch.agentHotkey !== undefined
+        ? sanitizeHotkeyAccelerator(patch.agentHotkey) || cur.agentHotkey
+        : cur.agentHotkey,
+    agentSttIdleUnloadMin:
+      typeof patch.agentSttIdleUnloadMin === 'number' && Number.isFinite(patch.agentSttIdleUnloadMin)
+        ? Math.max(1, Math.min(10, Math.round(patch.agentSttIdleUnloadMin)))
+        : cur.agentSttIdleUnloadMin,
     discordRpcEnabled: patch.discordRpcEnabled ?? cur.discordRpcEnabled,
     autoGainEnabled: patch.autoGainEnabled ?? cur.autoGainEnabled,
     autoGainLevel: patch.autoGainLevel ?? cur.autoGainLevel,

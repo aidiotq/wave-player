@@ -10,6 +10,7 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "setup:voice": "node scripts/setup-voice-models.mjs",
     "postinstall": "electron-builder install-app-deps",
     "dist": "electron-vite build && electron-builder --win nsis --x64",
     "dist:portable": "electron-vite build && electron-builder --win portable --x64"
@@ -21,7 +22,8 @@
     "electron-updater": "^6.8.11",
     "msedge-tts": "^2.1.1",
     "music-metadata": "7.14.0",
-    "peerjs": "^1.5.5"
+    "peerjs": "^1.5.5",
+    "sherpa-onnx-node": "^2.0.3"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
@@ -65,6 +67,15 @@
         ]
       },
       {
+        "from": "resources/voice",
+        "to": "voice",
+        "filter": [
+          "**/*",
+          "!.tmp-download/**",
+          "!**/*.part"
+        ]
+      },
+      {
         "from": "resources/icon.png",
         "to": "icon.png"
       },
@@ -74,7 +85,9 @@
       }
     ],
     "asarUnpack": [
-      "**/*.node"
+      "**/*.node",
+      "**/*.dll",
+      "**/node_modules/sherpa-onnx-*/**"
     ],
     "win": {
       "icon": "build/icon.ico",

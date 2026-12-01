@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
-import { Ban, Radio, RotateCcw, SkipForward, X } from 'lucide-react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Ban, Mic, RotateCcw, SkipForward, Sparkles, X } from 'lucide-react'
 import { extractAmbientColors } from './ambient'
+import { AgentWaveDrawer } from './agent/AgentWaveDrawer'
+import { getAgentStateSnapshot, subscribeAgentState } from './agent/agentBus'
 import { CustomBackground, JamPanel, LyricsView, PlayerBar, PlayingBars, Sidebar, TitleBar } from './components'
 import { CreateDjAlbumModal, DjAlbumView } from './DjAlbumView'
-import { DjChatDrawer } from './DjChatDrawer'
 import { ArtistView } from './ArtistView'
 import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
+import { NewYearGreetingModal } from './NewYearEvent'
 import { DeletePlaylistModal, EditPlaylistModal } from './PlaylistModals'
 import { RadioView } from './RadioView'
 import { FriendsDrawer, JamRequestsToast, ServiceUnlockModal, WaveAuthModal } from './socialUi'
@@ -21,6 +23,10 @@ export default function App() {
   const djSpeaking = useStore((s) => s.djSpeaking)
   const djCaption = useStore((s) => s.djCaption)
   const skipDjSpeech = useStore((s) => s.skipDjSpeech)
+  const agentInterTrackBanner = useStore((s) => s.agentInterTrackBanner)
+  const dismissAgentInterTrackBanner = useStore((s) => s.dismissAgentInterTrackBanner)
+  const toggleAgentVoice = useStore((s) => s.toggleAgentVoice)
+  const agentBusState = useSyncExternalStore(subscribeAgentState, getAgentStateSnapshot, getAgentStateSnapshot)
   const dislikePrompt = useStore((s) => s.dislikePrompt)
   const blacklistDislikedArtist = useStore((s) => s.blacklistDislikedArtist)
   const undoDislikeTrack = useStore((s) => s.undoDislikeTrack)
@@ -161,13 +167,14 @@ export default function App() {
       <TitleBar />
       <JamPanel />
       <FriendsDrawer />
-      <DjChatDrawer />
+      <AgentWaveDrawer />
       <CreateDjAlbumModal />
       <WaveAuthModal />
       <ServiceUnlockModal />
       <EditPlaylistModal />
       <DeletePlaylistModal />
       <JamRequestsToast />
+      <NewYearGreetingModal />
 
       <div className="relative z-10 flex flex-1 min-h-0 px-3 pb-3 gap-3">
         <Sidebar />
@@ -204,6 +211,56 @@ export default function App() {
 
       <PlayerBar ambient={ambient} />
 
+      {agentBusState.state === 'listening' && (
+        <div
+          data-testid="agent-listening-pill"
+          className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-md w-[90vw] sm:w-auto bg-zinc-900/95 backdrop-blur-2xl border border-rose-400/50 text-white px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-8 h-8 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-300 flex items-center justify-center shrink-0">
+              <Mic size={16} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-rose-300">
+                Агент Волна слушает…
+              </div>
+              <div className="text-xs text-zinc-200 truncate">
+                Музыка приглушена · говорите команду
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void toggleAgentVoice()}
+            className="px-3 py-1 rounded-xl bg-rose-500/20 hover:bg-rose-500 text-rose-100 hover:text-white border border-rose-400/40 text-xs font-bold shrink-0 active:scale-95 transition-all"
+          >
+            Стоп
+          </button>
+        </div>
+      )}
+
+      {agentBusState.state !== 'listening' && !djSpeaking && agentInterTrackBanner && (
+        <div
+          data-testid="agent-intertrack-banner"
+          className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/92 backdrop-blur-2xl border border-[#00F5D4]/35 text-white px-4 py-2.5 rounded-2xl shadow-2xl z-40 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-7 h-7 rounded-xl bg-[#00F5D4]/15 border border-[#00F5D4]/35 text-[#00F5D4] flex items-center justify-center shrink-0">
+              <Sparkles size={14} />
+            </span>
+            <div className="text-xs text-white/95 line-clamp-2">{agentInterTrackBanner.text}</div>
+          </div>
+          <button
+            type="button"
+            onClick={dismissAgentInterTrackBanner}
+            className="p-1 rounded-lg text-zinc-400 hover:text-white shrink-0"
+            title="Закрыть"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
       {djSpeaking && (
         <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/92 backdrop-blur-2xl border border-[#00F5D4]/45 ai-dj-pulse text-white px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -212,11 +269,11 @@ export default function App() {
             </span>
             <div className="min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#00F5D4] flex items-center gap-1.5">
-                <Radio size={11} className="animate-pulse shrink-0" />
-                <span>AI Диджей в эфире</span>
+                <Sparkles size={11} className="shrink-0" />
+                <span>Агент Волна</span>
               </div>
               <div className="text-xs sm:text-sm text-white/95 leading-snug line-clamp-2">
-                {djCaption || 'Говорит ведущий…'}
+                {djCaption || 'Говорит Агент Волна…'}
               </div>
             </div>
           </div>
@@ -224,7 +281,7 @@ export default function App() {
             type="button"
             onClick={skipDjSpeech}
             className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-[#00F5D4] text-white hover:text-black border border-white/15 hover:border-transparent text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
-            title="Пропустить речь диджея и сразу включить трек"
+            title="Пропустить реплику"
           >
             <SkipForward size={13} /> Пропустить
           </button>

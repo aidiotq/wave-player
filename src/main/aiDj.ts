@@ -1746,6 +1746,33 @@ export async function testDjApiKey(req?: DjKeyTestRequest): Promise<DjKeyTestRes
   }
 }
 
+export async function resolveVerifiedAgentTracks(
+  candidates: { artist: string; title: string }[],
+  opts: {
+    currentTrack?: Pick<Track, 'id' | 'artist' | 'title' | 'genre' | 'bpm'> | null
+    queueTracks?: { id?: string; artist: string; title: string }[]
+    maxTracks?: number
+  } = {}
+): Promise<Track[]> {
+  if (!Array.isArray(candidates) || candidates.length === 0) return []
+  const blocked = buildBlockedSets({
+    message: '',
+    history: [],
+    persona: 'night_host',
+    currentTrack: opts.currentTrack ?? null,
+    queueTracks: opts.queueTracks ?? []
+  })
+  const seenKeys = new Set<string>()
+  const seenArtists = new Set<string>()
+  const rejectedLabels: string[] = []
+  const limit = Math.max(1, Math.min(15, Math.round(opts.maxTracks ?? 9)))
+  const resolved = await filterAndResolveCandidates(candidates, blocked, seenKeys, seenArtists, rejectedLabels, limit, 1)
+  if (resolved.length > 0) {
+    recordDjPlayedBatch(resolved.map((t) => ({ artist: t.artist, title: t.title })))
+  }
+  return resolved
+}
+
 export async function runDjChat(req: DjChatRequest): Promise<DjChatResponse> {
   const settings = getSettings()
   const provider = settings.aiDjProvider

@@ -65,13 +65,16 @@ import type {
   FollowedArtist,
   LocalPlaylist,
   LyricsData,
+  MomentPlaybackMode,
   OfflineTrackItem,
   Track,
-  TrackBookmark
+  TrackBookmark,
+  TrackMoment
 } from '../../shared/types'
 import { EQ_LABELS, EQ_PRESETS, fmt, getAnalyser } from './audio'
 import { PlaylistContextMenu } from './PlaylistModals'
 import { getCustomBgUrl, getOfflineTrackKey, useStore, type AbLoopState } from './store'
+import { parseTimecode, validateMomentCandidate } from './utils/trackMoments'
 import {
   dedupeTrackResults,
   getTrackDedupeKey,
@@ -811,7 +814,7 @@ export function TitleBar() {
             onClick={() => setProfileMenuOpen((v) => !v)}
             aria-expanded={profileMenuOpen}
             aria-label="Профиль и меню"
-            title="Профиль, Настройки, AI Диджей, Скачанное и сервисы"
+            title="Профиль, Настройки, Агент Волна, Скачанное и сервисы"
             className={`relative h-9 pl-1.5 pr-2.5 rounded-full flex items-center gap-1.5 border active:scale-95 transition-all shrink-0 ${
               profileMenuOpen
                 ? 'bg-white/18 text-white border-white/30 shadow-[0_0_16px_rgba(0,245,212,0.2)]'
@@ -1950,9 +1953,9 @@ function CreateMenuPopover({
           <Sparkles size={20} />
         </span>
         <div className="min-w-0">
-          <div className="text-sm font-bold text-white leading-snug">DJ-альбом / AI-плейлист</div>
+          <div className="text-sm font-bold text-white leading-snug">AI-альбом / плейлист</div>
           <div className="text-xs text-zinc-400 leading-snug line-clamp-2 mt-0.5">
-            AI Диджей соберёт готовый альбом из 12–20 треков
+            Агент Волна соберёт готовый альбом из 12–20 треков
           </div>
         </div>
       </button>
@@ -3798,20 +3801,27 @@ function ProgressBarWithBookmarks({
   buffered = 0,
   max,
   bookmarks,
+  moments,
+  momentMode,
   abLoop,
   onSeek,
+  onSeekMoment,
   onPreviewChange
 }: {
   value: number
   buffered?: number
   max: number
   bookmarks: TrackBookmark[]
+  moments: TrackMoment[]
+  momentMode: MomentPlaybackMode
   abLoop: AbLoopState | null
   onSeek: (sec: number) => void
+  onSeekMoment?: (moment: TrackMoment) => void
   onPreviewChange?: (sec: number | null) => void
 }) {
   const trackRef = useRef<HTMLDivElement>(null)
   const [hovered, setHovered] = useState<TrackBookmark | null>(null)
+  const [hoveredMoment, setHoveredMoment] = useState<TrackMoment | null>(null)
   const [dragging, setDragging] = useState(false)
   const [dragSec, setDragSec] = useState<number | null>(null)
 
@@ -3895,10 +3905,34 @@ function ProgressBarWithBookmarks({
           />
         )}
 
+        {/* Saved multi-segment moments highlights */}
+        {max > 0 &&
+          moments.map((m) => {
+            const startPct = Math.max(0, Math.min(100, (m.startSec / safeMax) * 100))
+            const endPct = Math.max(startPct, Math.min(100, (m.endSec / safeMax) * 100))
+            const widthPct = Math.max(0.6, endPct - startPct)
+            const isLooped = Boolean(abLoop?.active && abLoop.startId === -m.id)
+            const isMomentsActive = momentMode === 'moments' && !abLoop?.active
+            return (
+              <div
+                key={`seg-${m.id}`}
+                data-moment-segment={m.id}
+                className={`absolute top-0 bottom-0 rounded-full ${
+                  isLooped
+                    ? 'bg-amber-400/70'
+                    : isMomentsActive
+                      ? 'bg-[#00F5D4]/65 shadow-[0_0_8px_rgba(0,245,212,0.55)]'
+                      : 'bg-[#00F5D4]/30'
+                }`}
+                style={{ left: `${startPct}%`, width: `${widthPct}%` }}
+              />
+            )
+          })}
+
         {/* A-B Loop highlight */}
         {abLoop?.active && loopEndPct > loopStartPct && (
           <div
-            className="absolute top-0 bottom-0 rounded-full bg-amber-400/55 shadow-[0_0_8px_rgba(251,191,36,0.7)]"
+            className="absolute top-0 bottom-0 rounded-full bg-amber-400/60 shadow-[0_0_8px_rgba(251,191,36,0.7)]"
             style={{ left: `${loopStartPct}%`, width: `${loopEndPct - loopStartPct}%` }}
           />
         )}
@@ -3921,6 +3955,54 @@ function ProgressBarWithBookmarks({
         }`}
         style={{ left: `${pct}%` }}
       />
+
+      {/* Interactive start markers for saved moment segments */}
+      {max > 0 && moments.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 z-20">
+          {moments.map((m) => {
+            const leftPct = Math.max(0, Math.min(100, (m.startSec / safeMax) * 100))
+            const isHovered = hoveredMoment?.id === m.id
+            const isLooped = Boolean(abLoop?.active && abLoop.startId === -m.id)
+            return (
+              <div
+                key={`mk-${m.id}`}
+                className="pointer-events-auto absolute top-1/2 -translate-y-1/2 -translate-x-1/2"
+                style={{ left: `${leftPct}%` }}
+              >
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseEnter={() => setHoveredMoment(m)}
+                  onMouseLeave={() => setHoveredMoment((cur) => (cur?.id === m.id ? null : cur))}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (onSeekMoment) onSeekMoment(m)
+                    else onSeek(m.startSec)
+                  }}
+                  aria-label={`Момент ${fmt(m.startSec)}–${fmt(m.endSec)} ${m.label || ''}`}
+                  className={`block w-1.5 h-2.5 rounded-full transition-transform duration-150 ring-1 ring-zinc-950/90 hover:scale-125 active:scale-95 ${
+                    isLooped
+                      ? 'bg-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.9)]'
+                      : momentMode === 'moments'
+                        ? 'bg-[#00F5D4] shadow-[0_0_8px_rgba(0,245,212,0.9)]'
+                        : 'bg-[#00F5D4]/60'
+                  }`}
+                />
+                {isHovered && (
+                  <div className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 z-40 whitespace-nowrap max-w-[240px] rounded-xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 px-2.5 py-1.5 shadow-2xl flex items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-[#00F5D4] tabular-nums">
+                      {fmt(m.startSec)}–{fmt(m.endSec)}
+                    </span>
+                    <span className="text-[11px] text-white font-medium truncate">
+                      {m.label || 'Любимый момент'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       {max > 0 && bookmarks.length > 0 && (
         <div className="pointer-events-none absolute inset-0 z-20">
@@ -3975,18 +4057,56 @@ function ProgressBarWithBookmarks({
 }
 
 function BookmarksPanel({ onClose }: { onClose: () => void }) {
-  const { current, bookmarks, abLoop, seek, addBookmark, deleteBookmark, setAbLoop, clearAbLoop } = useStore(
+  const {
+    current,
+    duration,
+    bookmarks,
+    moments,
+    momentMode,
+    abLoop,
+    seek,
+    seekToMoment,
+    addBookmark,
+    deleteBookmark,
+    addMoment,
+    deleteMoment,
+    setMomentMode,
+    setMomentAbLoop,
+    setAbLoop,
+    clearAbLoop
+  } = useStore(
     useShallow((s) => ({
       current: s.current,
+      duration: s.duration,
       bookmarks: s.bookmarks,
+      moments: s.moments,
+      momentMode: s.momentMode,
       abLoop: s.abLoop,
       seek: s.seek,
+      seekToMoment: s.seekToMoment,
       addBookmark: s.addBookmark,
       deleteBookmark: s.deleteBookmark,
+      addMoment: s.addMoment,
+      deleteMoment: s.deleteMoment,
+      setMomentMode: s.setMomentMode,
+      setMomentAbLoop: s.setMomentAbLoop,
       setAbLoop: s.setAbLoop,
       clearAbLoop: s.clearAbLoop
     }))
   )
+
+  const [tab, setTab] = useState<'moments' | 'bookmarks'>('moments')
+  const [startInput, setStartInput] = useState<string>(() => fmt(Math.floor(useStore.getState().progress)))
+  const [endInput, setEndInput] = useState<string>(() => {
+    const p = Math.floor(useStore.getState().progress)
+    const maxD = useStore.getState().duration || 0
+    const suggested = maxD > 0 ? Math.min(Math.floor(maxD), p + 20) : p + 20
+    return fmt(suggested)
+  })
+  const [momentLabel, setMomentLabel] = useState('')
+  const [momentError, setMomentError] = useState<string | null>(null)
+  const [savingMoment, setSavingMoment] = useState(false)
+
   const [capturedSec, setCapturedSec] = useState<number>(() => Math.floor(useStore.getState().progress))
   const [label, setLabel] = useState('')
   const [saving, setSaving] = useState(false)
@@ -3994,12 +4114,59 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
   const [pickB, setPickB] = useState<TrackBookmark | null>(null)
 
   useEffect(() => {
-    setCapturedSec(Math.floor(useStore.getState().progress))
+    const p = Math.floor(useStore.getState().progress)
+    const maxD = useStore.getState().duration || 0
+    setStartInput(fmt(p))
+    setEndInput(fmt(maxD > 0 ? Math.min(Math.floor(maxD), p + 20) : p + 20))
+    setMomentError(null)
+    setCapturedSec(p)
     setPickA(null)
     setPickB(null)
   }, [current?.id])
 
   if (!current) return null
+
+  const captureStartNow = (): void => {
+    const p = Math.floor(useStore.getState().progress)
+    setStartInput(fmt(p))
+    setMomentError(null)
+  }
+
+  const captureEndNow = (): void => {
+    const p = Math.floor(useStore.getState().progress)
+    setEndInput(fmt(p))
+    setMomentError(null)
+  }
+
+  const saveMoment = async (): Promise<void> => {
+    if (savingMoment) return
+    const parsedStart = parseTimecode(startInput)
+    const parsedEnd = parseTimecode(endInput)
+    if (parsedStart === null || parsedEnd === null) {
+      setMomentError('Введите время в формате мм:сс (например, 0:45)')
+      return
+    }
+    const maxDur = duration > 0 ? duration : current.duration || undefined
+    const check = validateMomentCandidate(parsedStart, parsedEnd, moments, maxDur)
+    if (!check.valid) {
+      setMomentError(check.error || 'Некорректный отрезок')
+      return
+    }
+    setSavingMoment(true)
+    setMomentError(null)
+    try {
+      const ok = await addMoment(check.startSec, check.endSec, momentLabel.trim() || undefined)
+      if (ok) {
+        setMomentLabel('')
+        const nextStart = Math.min(maxDur ?? check.endSec + 10, check.endSec + 5)
+        const nextEnd = maxDur ? Math.min(maxDur, nextStart + 20) : nextStart + 20
+        setStartInput(fmt(Math.floor(nextStart)))
+        setEndInput(fmt(Math.floor(nextEnd)))
+      }
+    } finally {
+      setSavingMoment(false)
+    }
+  }
 
   const saveBookmark = async (): Promise<void> => {
     if (saving) return
@@ -4049,14 +4216,14 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
   }
 
   return createPortal(
-    <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 w-[390px] max-w-[92vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60] flex flex-col gap-3">
+    <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 w-[420px] max-w-[94vw] bg-zinc-900/95 backdrop-blur-2xl rounded-2xl p-4 shadow-2xl border border-white/15 z-[60] flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span className="w-7 h-7 rounded-xl bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 flex items-center justify-center shrink-0">
             <Bookmark size={14} />
           </span>
           <div className="min-w-0">
-            <div className="text-sm font-bold text-white leading-tight">Закладки-таймкоды</div>
+            <div className="text-sm font-bold text-white leading-tight">Моменты и закладки</div>
             <div className="text-[11px] text-zinc-400 truncate">
               {current.artist} — {current.title}
             </div>
@@ -4071,148 +4238,346 @@ function BookmarksPanel({ onClose }: { onClose: () => void }) {
         </button>
       </div>
 
-      <div className="rounded-xl bg-black/45 border border-white/10 p-2.5 flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2 text-[11px]">
-          <span className="text-zinc-400">Новая метка на таймкоде</span>
-          <button
-            type="button"
-            onClick={() => setCapturedSec(Math.floor(useStore.getState().progress))}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 font-bold tabular-nums hover:bg-[#00F5D4]/25 active:scale-95 transition-all"
-            title="Обновить до текущей секунды воспроизведения"
-          >
-            <Clock size={11} /> {fmt(capturedSec)}
-          </button>
-        </div>
-        <div className="flex gap-2">
-          <input
-            autoFocus
-            type="text"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void saveBookmark()
-            }}
-            placeholder="Например: Любимый дроп"
-            maxLength={80}
-            className="flex-1 bg-zinc-950/75 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3 py-1.5 text-xs text-white placeholder:text-zinc-500 outline-none"
-          />
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void saveBookmark()}
-            className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1 shrink-0"
-          >
-            <Plus size={13} strokeWidth={2.5} /> Метка
-          </button>
-        </div>
+      {/* Mode Switcher: Только моменты / A–B Loop / Играть целиком */}
+      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/50 border border-white/10 text-[11px] font-bold">
+        <button
+          type="button"
+          onClick={() => setMomentMode('moments')}
+          className={`py-1.5 px-2 rounded-lg transition-all ${
+            momentMode === 'moments' && !abLoop?.active
+              ? 'bg-[#00F5D4] text-black shadow-sm'
+              : 'text-zinc-300 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          Только моменты
+        </button>
+        <button
+          type="button"
+          onClick={() => setMomentMode('abLoop')}
+          className={`py-1.5 px-2 rounded-lg transition-all ${
+            abLoop?.active || momentMode === 'abLoop'
+              ? 'bg-amber-400 text-black shadow-sm'
+              : 'text-zinc-300 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          A–B Loop
+        </button>
+        <button
+          type="button"
+          onClick={() => setMomentMode('full')}
+          className={`py-1.5 px-2 rounded-lg transition-all ${
+            momentMode === 'full' && !abLoop?.active
+              ? 'bg-white text-black shadow-sm'
+              : 'text-zinc-300 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          Играть целиком
+        </button>
       </div>
 
-      {abLoop?.active ? (
-        <div className="rounded-xl bg-amber-400/15 border border-amber-400/35 px-3 py-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Repeat size={14} className="text-amber-300 shrink-0" />
-            <div className="text-xs text-amber-100 font-semibold truncate tabular-nums">
-              A–B Loop: {fmt(abLoop.startSec)} → {fmt(abLoop.endSec)}
-            </div>
-          </div>
-          <button
-            onClick={clearAbLoop}
-            className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/35 text-amber-200 text-[11px] font-bold active:scale-95 transition-all shrink-0"
-          >
-            Выкл
-          </button>
-        </div>
-      ) : pickA ? (
-        <div className="text-[11px] text-[#00F5D4] bg-[#00F5D4]/10 border border-[#00F5D4]/25 rounded-xl px-3 py-1.5 flex items-center justify-between">
-          <span>Точка A: {fmt(pickA.timestampSec)} — выберите B на второй метке</span>
-          <button onClick={() => setPickA(null)} className="text-zinc-400 hover:text-white ml-2">
-            Отмена
-          </button>
-        </div>
-      ) : null}
+      {/* Section tabs: Отрезки (Моменты) vs Точечные закладки */}
+      <div className="flex items-center gap-1.5 text-[11px]">
+        <button
+          type="button"
+          onClick={() => setTab('moments')}
+          className={`px-2.5 py-1 rounded-lg font-semibold transition-all ${
+            tab === 'moments'
+              ? 'bg-white/15 text-white'
+              : 'text-zinc-400 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          Отрезки ({moments.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('bookmarks')}
+          className={`px-2.5 py-1 rounded-lg font-semibold transition-all ${
+            tab === 'bookmarks'
+              ? 'bg-white/15 text-white'
+              : 'text-zinc-400 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          Метки ({bookmarks.length})
+        </button>
+      </div>
 
-      <div className="flex flex-col gap-1 max-h-52 overflow-y-auto pr-0.5">
-        {bookmarks.length === 0 ? (
-          <div className="text-xs text-zinc-400 text-center py-4">
-            У этого трека пока нет закладок. Сохраните любимый момент — точка появится прямо на полосе перемотки.
-          </div>
-        ) : (
-          <>
-            <div className="flex items-center justify-between text-[11px] text-zinc-400 px-1 pb-1">
-              <span>Метки трека ({bookmarks.length})</span>
-              {bookmarks.length >= 2 && !abLoop?.active && (
-                <button
-                  onClick={() => setAbLoop(bookmarks[0], bookmarks[bookmarks.length - 1])}
-                  className="text-[#00F5D4] hover:underline font-semibold flex items-center gap-1"
-                  title="Зациклить отрезок между первой и последней меткой"
-                >
-                  <Repeat size={11} /> Быстрый A–B Loop
-                </button>
-              )}
-            </div>
-            {bookmarks.map((bm) => {
-              const isA = (abLoop?.active && abLoop.startId === bm.id) || pickA?.id === bm.id
-              const isB = (abLoop?.active && abLoop.endId === bm.id) || pickB?.id === bm.id
-              return (
-                <div
-                  key={bm.id}
-                  className="group rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 transition-colors"
-                >
+      {tab === 'moments' ? (
+        <>
+          <div className="rounded-xl bg-black/45 border border-white/10 p-2.5 flex flex-col gap-2">
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span>Начало (мм:сс)</span>
                   <button
                     type="button"
-                    onClick={() => seek(bm.timestampSec)}
-                    className="flex items-center gap-2 min-w-0 flex-1 text-left active:scale-[0.99] transition-transform"
-                    title="Перейти к этому таймкоду"
+                    onClick={captureStartNow}
+                    className="inline-flex items-center gap-0.5 text-[#00F5D4] hover:underline font-semibold"
+                    title="Взять текущую позицию трека"
                   >
-                    <span className="px-1.5 py-0.5 rounded-md bg-[#00F5D4]/15 text-[#00F5D4] font-bold text-[11px] tabular-nums shrink-0">
-                      {fmt(bm.timestampSec)}
-                    </span>
-                    <span className="text-xs text-white truncate">{bm.label || 'Закладка'}</span>
+                    <Clock size={10} /> Сейчас
                   </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {bookmarks.length >= 2 && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handlePickPoint('A', bm)}
-                          className={`w-6 h-6 rounded-lg text-[10px] font-black active:scale-95 transition-all border ${
-                            isA
-                              ? 'bg-amber-400 text-black border-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.5)]'
-                              : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/15 border-white/10'
-                          }`}
-                          title="Установить начало петли A"
-                        >
-                          A
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handlePickPoint('B', bm)}
-                          className={`w-6 h-6 rounded-lg text-[10px] font-black active:scale-95 transition-all border ${
-                            isB
-                              ? 'bg-amber-400 text-black border-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.5)]'
-                              : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/15 border-white/10'
-                          }`}
-                          title="Установить конец петли B"
-                        >
-                          B
-                        </button>
-                      </>
-                    )}
+                </div>
+                <input
+                  type="text"
+                  value={startInput}
+                  onChange={(e) => {
+                    setStartInput(e.target.value)
+                    setMomentError(null)
+                  }}
+                  placeholder="0:30"
+                  className="w-full bg-zinc-950/80 border border-white/10 focus:border-[#00F5D4]/60 rounded-lg px-2.5 py-1 text-xs text-white tabular-nums outline-none"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span>Конец (мм:сс)</span>
+                  <button
+                    type="button"
+                    onClick={captureEndNow}
+                    className="inline-flex items-center gap-0.5 text-[#00F5D4] hover:underline font-semibold"
+                    title="Взять текущую позицию трека"
+                  >
+                    <Clock size={10} /> Сейчас
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={endInput}
+                  onChange={(e) => {
+                    setEndInput(e.target.value)
+                    setMomentError(null)
+                  }}
+                  placeholder="1:05"
+                  className="w-full bg-zinc-950/80 border border-white/10 focus:border-[#00F5D4]/60 rounded-lg px-2.5 py-1 text-xs text-white tabular-nums outline-none"
+                />
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={momentLabel}
+                onChange={(e) => setMomentLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void saveMoment()
+                }}
+                placeholder="Название момента (необязательно, напр. Припев)"
+                maxLength={80}
+                className="flex-1 bg-zinc-950/75 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3 py-1.5 text-xs text-white placeholder:text-zinc-500 outline-none"
+              />
+              <button
+                type="button"
+                disabled={savingMoment}
+                onClick={() => void saveMoment()}
+                className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1 shrink-0"
+              >
+                <Plus size={13} strokeWidth={2.5} /> Добавить
+              </button>
+            </div>
+            {momentError && <div className="text-[11px] text-rose-400 px-0.5">{momentError}</div>}
+          </div>
+
+          <div className="flex flex-col gap-1 max-h-52 overflow-y-auto pr-0.5">
+            {moments.length === 0 ? (
+              <div className="text-xs text-zinc-400 text-center py-4">
+                Добавьте один или несколько отрезков — в режиме «Только моменты» плеер будет проигрывать только их и
+                плавно переходить к следующему треку.
+              </div>
+            ) : (
+              moments.map((m, idx) => {
+                const isLooped = Boolean(abLoop?.active && abLoop.startId === -m.id)
+                return (
+                  <div
+                    key={m.id}
+                    className={`group rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-2 transition-colors ${
+                      isLooped
+                        ? 'bg-amber-400/12 border-amber-400/35'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/5'
+                    }`}
+                  >
                     <button
                       type="button"
-                      onClick={() => void deleteBookmark(bm.id)}
-                      className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
-                      title="Удалить метку"
+                      onClick={() => seekToMoment(m)}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left active:scale-[0.99] transition-transform"
+                      title="Перейти к началу этого момента"
                     >
-                      <Trash2 size={13} />
+                      <span className="px-1.5 py-0.5 rounded-md bg-[#00F5D4]/15 text-[#00F5D4] font-bold text-[11px] tabular-nums shrink-0">
+                        {fmt(m.startSec)}–{fmt(m.endSec)}
+                      </span>
+                      <span className="text-xs text-white truncate">{m.label || `Момент ${idx + 1}`}</span>
                     </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => (isLooped ? clearAbLoop() : setMomentAbLoop(m))}
+                        className={`px-1.5 h-6 rounded-lg text-[10px] font-black active:scale-95 transition-all border ${
+                          isLooped
+                            ? 'bg-amber-400 text-black border-amber-300'
+                            : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/15 border-white/10'
+                        }`}
+                        title={isLooped ? 'Выключить A–B Loop' : 'Зациклить этот отрезок (A–B Loop)'}
+                      >
+                        A-B
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteMoment(m.id)}
+                        className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
+                        title="Удалить момент"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
                   </div>
+                )
+              })
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="rounded-xl bg-black/45 border border-white/10 p-2.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-zinc-400">Новая метка на таймкоде</span>
+              <button
+                type="button"
+                onClick={() => setCapturedSec(Math.floor(useStore.getState().progress))}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/30 font-bold tabular-nums hover:bg-[#00F5D4]/25 active:scale-95 transition-all"
+                title="Обновить до текущей секунды воспроизведения"
+              >
+                <Clock size={11} /> {fmt(capturedSec)}
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void saveBookmark()
+                }}
+                placeholder="Например: Любимый дроп"
+                maxLength={80}
+                className="flex-1 bg-zinc-950/75 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3 py-1.5 text-xs text-white placeholder:text-zinc-500 outline-none"
+              />
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void saveBookmark()}
+                className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-xs hover:brightness-110 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1 shrink-0"
+              >
+                <Plus size={13} strokeWidth={2.5} /> Метка
+              </button>
+            </div>
+          </div>
+
+          {abLoop?.active ? (
+            <div className="rounded-xl bg-amber-400/15 border border-amber-400/35 px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Repeat size={14} className="text-amber-300 shrink-0" />
+                <div className="text-xs text-amber-100 font-semibold truncate tabular-nums">
+                  A–B Loop: {fmt(abLoop.startSec)} → {fmt(abLoop.endSec)}
                 </div>
-              )
-            })}
-          </>
-        )}
-      </div>
+              </div>
+              <button
+                onClick={clearAbLoop}
+                className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/35 text-amber-200 text-[11px] font-bold active:scale-95 transition-all shrink-0"
+              >
+                Выкл
+              </button>
+            </div>
+          ) : pickA ? (
+            <div className="text-[11px] text-[#00F5D4] bg-[#00F5D4]/10 border border-[#00F5D4]/25 rounded-xl px-3 py-1.5 flex items-center justify-between">
+              <span>Точка A: {fmt(pickA.timestampSec)} — выберите B на второй метке</span>
+              <button onClick={() => setPickA(null)} className="text-zinc-400 hover:text-white ml-2">
+                Отмена
+              </button>
+            </div>
+          ) : null}
+
+          <div className="flex flex-col gap-1 max-h-52 overflow-y-auto pr-0.5">
+            {bookmarks.length === 0 ? (
+              <div className="text-xs text-zinc-400 text-center py-4">
+                У этого трека пока нет закладок. Сохраните любимый момент — точка появится прямо на полосе перемотки.
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between text-[11px] text-zinc-400 px-1 pb-1">
+                  <span>Метки трека ({bookmarks.length})</span>
+                  {bookmarks.length >= 2 && !abLoop?.active && (
+                    <button
+                      onClick={() => setAbLoop(bookmarks[0], bookmarks[bookmarks.length - 1])}
+                      className="text-[#00F5D4] hover:underline font-semibold flex items-center gap-1"
+                      title="Зациклить отрезок между первой и последней меткой"
+                    >
+                      <Repeat size={11} /> Быстрый A–B Loop
+                    </button>
+                  )}
+                </div>
+                {bookmarks.map((bm) => {
+                  const isA = (abLoop?.active && abLoop.startId === bm.id) || pickA?.id === bm.id
+                  const isB = (abLoop?.active && abLoop.endId === bm.id) || pickB?.id === bm.id
+                  return (
+                    <div
+                      key={bm.id}
+                      className="group rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => seek(bm.timestampSec)}
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left active:scale-[0.99] transition-transform"
+                        title="Перейти к этому таймкоду"
+                      >
+                        <span className="px-1.5 py-0.5 rounded-md bg-[#00F5D4]/15 text-[#00F5D4] font-bold text-[11px] tabular-nums shrink-0">
+                          {fmt(bm.timestampSec)}
+                        </span>
+                        <span className="text-xs text-white truncate">{bm.label || 'Закладка'}</span>
+                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {bookmarks.length >= 2 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handlePickPoint('A', bm)}
+                              className={`w-6 h-6 rounded-lg text-[10px] font-black active:scale-95 transition-all border ${
+                                isA
+                                  ? 'bg-amber-400 text-black border-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.5)]'
+                                  : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/15 border-white/10'
+                              }`}
+                              title="Установить начало петли A"
+                            >
+                              A
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handlePickPoint('B', bm)}
+                              className={`w-6 h-6 rounded-lg text-[10px] font-black active:scale-95 transition-all border ${
+                                isB
+                                  ? 'bg-amber-400 text-black border-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.5)]'
+                                  : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/15 border-white/10'
+                              }`}
+                              title="Установить конец петли B"
+                            >
+                              B
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void deleteBookmark(bm.id)}
+                          className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
+                          title="Удалить метку"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </>
+            )}
+          </div>
+        </>
+      )}
     </div>,
     document.body
   )
@@ -4232,11 +4597,18 @@ const PlayerProgressSection = memo(function PlayerProgressSection({
   const buffered = useStore((s) => s.buffered)
   const duration = useStore((s) => s.duration)
   const bookmarks = useStore((s) => s.bookmarks)
+  const moments = useStore((s) => s.moments)
+  const momentMode = useStore((s) => s.momentMode)
   const abLoop = useStore((s) => s.abLoop)
   const seek = useStore((s) => s.seek)
+  const seekToMoment = useStore((s) => s.seekToMoment)
+  const setMomentMode = useStore((s) => s.setMomentMode)
   const [previewSec, setPreviewSec] = useState<number | null>(null)
   const loopActive = Boolean(abLoop?.active)
+  const hasMoments = moments.length > 0
+  const playingFull = momentMode === 'full' && !loopActive
   const displayedSec = previewSec !== null ? previewSec : progress
+  const totalBadgeCount = moments.length + bookmarks.length
 
   return (
     <div className="flex items-center gap-2 w-full text-xs text-zinc-400 tabular-nums">
@@ -4246,11 +4618,32 @@ const PlayerProgressSection = memo(function PlayerProgressSection({
         buffered={buffered}
         max={duration || 0}
         bookmarks={bookmarks}
+        moments={moments}
+        momentMode={momentMode}
         abLoop={abLoop}
         onSeek={seek}
+        onSeekMoment={seekToMoment}
         onPreviewChange={setPreviewSec}
       />
       <span className="w-10">{fmt(duration)}</span>
+      {hasTrack && hasMoments && (
+        <button
+          type="button"
+          onClick={() => setMomentMode(playingFull ? 'moments' : 'full')}
+          className={`px-2 py-0.5 rounded-lg text-[10px] font-bold leading-tight active:scale-95 transition-all shrink-0 border ${
+            playingFull
+              ? 'bg-white/15 text-white border-white/25 hover:bg-white/20'
+              : 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/35 hover:bg-[#00F5D4]/25'
+          }`}
+          title={
+            playingFull
+              ? 'Сейчас трек играет целиком · нажмите, чтобы слушать только сохранённые моменты'
+              : 'Сейчас играют только моменты · нажмите, чтобы временно послушать трек целиком'
+          }
+        >
+          {playingFull ? 'Целиком' : 'Моменты'}
+        </button>
+      )}
       <button
         type="button"
         disabled={!hasTrack}
@@ -4258,21 +4651,21 @@ const PlayerProgressSection = memo(function PlayerProgressSection({
         className={`relative p-1 rounded-lg disabled:opacity-30 active:scale-95 transition-all flex items-center gap-1 shrink-0 ${
           loopActive
             ? 'text-amber-300 bg-amber-400/15 border border-amber-400/35 shadow-[0_0_10px_rgba(251,191,36,0.3)]'
-            : panelBookmarksOpen || bookmarks.length > 0
+            : panelBookmarksOpen || totalBadgeCount > 0
               ? 'text-[#00F5D4] bg-[#00F5D4]/10 border border-[#00F5D4]/25'
               : 'text-zinc-400 hover:text-white hover:bg-white/10 border border-transparent'
         }`}
         title={
           loopActive
-            ? `A–B Loop (${fmt(abLoop!.startSec)} → ${fmt(abLoop!.endSec)}) · Закладки-таймкоды`
-            : 'Закладки-таймкоды и A–B Loop'
+            ? `A–B Loop (${fmt(abLoop!.startSec)} → ${fmt(abLoop!.endSec)}) · Моменты и закладки`
+            : 'Моменты в треке, закладки-таймкоды и A–B Loop'
         }
       >
         <Flag size={13} />
         {loopActive ? (
           <span className="text-[10px] font-black leading-none pr-0.5">A-B</span>
-        ) : bookmarks.length > 0 ? (
-          <span className="text-[10px] font-bold leading-none pr-0.5">{bookmarks.length}</span>
+        ) : totalBadgeCount > 0 ? (
+          <span className="text-[10px] font-bold leading-none pr-0.5">{totalBadgeCount}</span>
         ) : null}
       </button>
     </div>
@@ -4451,24 +4844,17 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
       <div className="flex items-center justify-end gap-2">
         <Visualizer />
         <button
+          data-testid="agent-wave-toggle-btn"
           onClick={() => s.toggleDjChat()}
           className={`px-2.5 py-1 rounded-full text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-all shrink-0 ${
-            s.djChatOpen ||
-            s.djSpeaking ||
-            ((s.settings.aiDjProvider === 'wave_builtin' || s.settings.aiDjHasKey) && s.settings.aiDjEnabled)
-              ? 'bg-[#00F5D4]/15 text-[#00F5D4] ai-dj-pulse'
-              : 'bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white border border-white/10'
+            s.djChatOpen || s.djSpeaking
+              ? 'bg-[#00F5D4]/15 text-[#00F5D4] border border-[#00F5D4]/40'
+              : 'bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10'
           }`}
-          title={
-            s.settings.aiDjProvider === 'wave_builtin'
-              ? 'Открыть чат с AI Диджеем (Wave AI — бесплатно)'
-              : s.settings.aiDjHasKey
-                ? 'Открыть чат с AI Диджеем'
-                : 'AI Диджей (включите Wave AI или свой ключ)'
-          }
+          title={`Открыть «Агента Волна» (голосовой хоткей: ${s.settings.agentHotkey})`}
         >
-          <Radio size={13} className={s.djSpeaking ? 'animate-pulse' : ''} />
-          DJ
+          <Sparkles size={13} className="text-[#00F5D4]" />
+          Волна
         </button>
         <button
           onClick={s.toggleLyrics}

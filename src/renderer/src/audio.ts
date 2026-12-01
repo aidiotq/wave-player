@@ -44,6 +44,7 @@ let lfo8dDepth: GainNode | null = null
 let lfo8dConnected = false
 let safetyLimiter: DynamicsCompressorNode | null = null
 let musicDuckGain: GainNode | null = null
+let momentFadeGain: GainNode | null = null
 let masterGainNode: GainNode | null = null
 let djHighpass: BiquadFilterNode | null = null
 let djCompressor: DynamicsCompressorNode | null = null
@@ -58,14 +59,20 @@ let pendingGains: number[] = new Array(EQ_FREQS.length).fill(0)
 let masterVolume = 0.8
 let sleepMultiplier = 1
 let musicDucked = false
+let micDucked = false
 let currentSinkId = 'default'
 let fadeCleanup: ReturnType<typeof setTimeout> | undefined
+let fallbackDuckTimer: ReturnType<typeof setInterval> | undefined
+let fallbackDuckGain = 1
+let momentFadeTimer: ReturnType<typeof setTimeout> | undefined
+let momentFadeRestoreTimer: ReturnType<typeof setTimeout> | undefined
 let djFallbackTimer: ReturnType<typeof setTimeout> | undefined
 let idleSuspendTimer: ReturnType<typeof setTimeout> | undefined
 
 const DUCK_TARGET_GAIN = 0.22 // Smoothly duck music to 22% during live DJ speech
-const DUCK_DOWN_SEC = 0.3 // 300 ms smooth fade down
-const DUCK_UP_SEC = 0.5 // 500 ms smooth restore
+const MIC_DUCK_TARGET_GAIN = 0.18 // Smoothly duck music to 18% while microphone is listening
+const DUCK_DOWN_SEC = 0.25 // 250 ms smooth fade down
+const DUCK_UP_SEC = 0.45 // 450 ms smooth restore
 
 let effectsState: AudioEffectsState = { ...DEFAULT_AUDIO_EFFECTS }
 let autoGainEnabled = true
@@ -139,6 +146,12 @@ function computeDjVoiceGain(vol: number): number {
   return Math.max(0.45, Math.min(1.05, vol * 1.15))
 }
 
+function getEffectiveDuckTarget(): number {
+  if (micDucked) return MIC_DUCK_TARGET_GAIN
+  if (musicDucked) return DUCK_TARGET_GAIN
+  return 1.0
+}
+
 function applyEffectiveVolume(timeConstant = 0.018): void {
   const v = Math.max(0, Math.min(1, masterVolume * sleepMultiplier))
   if (connected && ctx && masterGainNode) {
@@ -151,7 +164,7 @@ function applyEffectiveVolume(timeConstant = 0.018): void {
       djVoiceGain.gain.setTargetAtTime(computeDjVoiceGain(masterVolume), now, 0.02)
     }
   } else {
-    const fallbackV = Math.max(0, Math.min(1, v * (musicDucked ? DUCK_TARGET_GAIN : 1)))
+    const fallbackV = Math.max(0, Math.min(1, v * fallbackDuckGain))
     deckA.volume = fallbackV
     deckB.volume = fallbackV
   }
@@ -414,23 +427,59 @@ export function setSleepFadeMultiplier(mult: number): void {
   applyEffectiveVolume()
 }
 
+function applyDuckRamp(): void {
+  const target = getEffectiveDuckTarget()
+  const isDuckingDown = target < 0.99
+  if (connected && ctx && musicDuckGain) {
+    clearInterval(fallbackDuckTimer)
+    fallbackDuckTimer = undefined
+    fallbackDuckGain = target
+    const now = ctx.currentTime
+    const param = musicDuckGain.gain
+    const curVal = Number.isFinite(param.value) ? param.value : isDuckingDown ? 1.0 : target
+    param.cancelScheduledValues(now)
+    param.setValueAtTime(curVal, now)
+    param.linearRampToValueAtTime(target, now + (isDuckingDown ? DUCK_DOWN_SEC : DUCK_UP_SEC))
+  } else {
+    // Smooth fallback ramp when AudioContext has not been created yet (never mutates masterVolume)
+    clearInterval(fallbackDuckTimer)
+    const startVal = fallbackDuckGain
+    const durationMs = (isDuckingDown ? DUCK_DOWN_SEC : DUCK_UP_SEC) * 1000
+    const startedAt = Date.now()
+    fallbackDuckTimer = setInterval(() => {
+      const t = Math.min(1, (Date.now() - startedAt) / durationMs)
+      fallbackDuckGain = startVal + (target - startVal) * t
+      applyEffectiveVolume()
+      if (t >= 1) {
+        clearInterval(fallbackDuckTimer)
+        fallbackDuckTimer = undefined
+      }
+    }, 20)
+  }
+}
+
 /**
  * Smooth Web Audio API music ducking via dedicated `musicDuckGain`:
- * - `true`: ramps music down to 22% over 300 ms (music keeps playing quietly underneath!)
- * - `false`: ramps music smoothly back to 100% over 500 ms.
+ * - `true`: ramps music down to 22% over 250 ms (music keeps playing quietly underneath!)
+ * - `false`: ramps music smoothly back to 100% over 450 ms (unless mic is still ducking).
  */
 export function setMusicDucking(ducked: boolean): void {
   musicDucked = ducked
-  if (connected && ctx && musicDuckGain) {
-    const now = ctx.currentTime
-    const param = musicDuckGain.gain
-    const curVal = Number.isFinite(param.value) ? param.value : ducked ? 1.0 : DUCK_TARGET_GAIN
-    param.cancelScheduledValues(now)
-    param.setValueAtTime(curVal, now)
-    param.linearRampToValueAtTime(ducked ? DUCK_TARGET_GAIN : 1.0, now + (ducked ? DUCK_DOWN_SEC : DUCK_UP_SEC))
-  } else {
-    applyEffectiveVolume()
-  }
+  applyDuckRamp()
+}
+
+/**
+ * Smooth Audio Ducking for Agent Wave microphone listening:
+ * - `true`: ramps music down to ~18% of current volume without altering saved user volume
+ * - `false`: smoothly restores music back to 100% of user volume.
+ */
+export function setMicDucking(ducked: boolean): void {
+  micDucked = ducked
+  applyDuckRamp()
+}
+
+export function isMusicDucked(): boolean {
+  return micDucked || musicDucked
 }
 
 function stopActiveDjSourceOnly(): void {
@@ -635,7 +684,9 @@ export function ensureAudioCtx(): AnalyserNode | null {
         return g
       })
       musicDuckGain = ctx.createGain()
-      musicDuckGain.gain.value = musicDucked ? DUCK_TARGET_GAIN : 1
+      musicDuckGain.gain.value = getEffectiveDuckTarget()
+      momentFadeGain = ctx.createGain()
+      momentFadeGain.gain.value = 1
       masterGainNode = ctx.createGain()
       masterGainNode.gain.value = Math.max(0, Math.min(1, masterVolume * sleepMultiplier))
 
@@ -671,9 +722,10 @@ export function ensureAudioCtx(): AnalyserNode | null {
       panner8d &&
       safetyLimiter &&
       musicDuckGain &&
+      momentFadeGain &&
       masterGainNode
     ) {
-      // Clean chain: Source (Decks + Crossfade) -> 10-Band EQ -> FX -> NormalizeGainNode -> SafetyLimiter -> Ducking -> MasterGainNode -> Destination
+      // Clean chain: Source (Decks + Crossfade) -> 10-Band EQ -> FX -> NormalizeGainNode -> SafetyLimiter -> Ducking -> MomentFade -> MasterGainNode -> Destination
       for (let i = 0; i < decks.length; i++) {
         const src = ctx.createMediaElementSource(decks[i])
         src.connect(deckGains[i])
@@ -694,7 +746,8 @@ export function ensureAudioCtx(): AnalyserNode | null {
 
       normalizeGain.connect(safetyLimiter)
       safetyLimiter.connect(musicDuckGain)
-      musicDuckGain.connect(masterGainNode)
+      musicDuckGain.connect(momentFadeGain)
+      momentFadeGain.connect(masterGainNode)
       masterGainNode.connect(analyser)
       analyser.connect(ctx.destination)
 
@@ -725,6 +778,82 @@ export function ensureAudioCtx(): AnalyserNode | null {
 export function setMasterVolume(v: number): void {
   masterVolume = Math.max(0, Math.min(1, v))
   applyEffectiveVolume()
+}
+
+export function cancelMicroFade(): void {
+  clearTimeout(momentFadeTimer)
+  momentFadeTimer = undefined
+  clearTimeout(momentFadeRestoreTimer)
+  momentFadeRestoreTimer = undefined
+  if (connected && ctx && momentFadeGain && ctx.state === 'running') {
+    const now = ctx.currentTime
+    momentFadeGain.gain.cancelScheduledValues(now)
+    momentFadeGain.gain.setValueAtTime(1, now)
+  } else if (!connected) {
+    applyEffectiveVolume()
+  }
+}
+
+/**
+ * Clickless ~55ms micro-fade seek between track moment segments.
+ * Uses Web Audio `momentFadeGain` when AudioContext is already active and running;
+ * NEVER wakes AudioContext on pause or when idle.
+ */
+export function seekWithMicroFade(targetSec: number, onSeekApplied?: (appliedSec: number) => void): void {
+  const el = decks[activeIdx]
+  const safeTarget = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0)
+  const clamped = isFinite(el.duration) && el.duration > 0 ? Math.min(safeTarget, Math.max(0, el.duration - 0.05)) : safeTarget
+
+  cancelMicroFade()
+
+  // Never wake AudioContext when paused/ended — just seek directly
+  if (el.paused || el.ended) {
+    el.currentTime = clamped
+    onSeekApplied?.(clamped)
+    return
+  }
+
+  // Path A: Web Audio graph already connected & running -> smooth 25ms out + 30ms in ramp via GainNode
+  if (connected && ctx && momentFadeGain && ctx.state === 'running') {
+    const fadeOutSec = 0.025
+    const fadeInSec = 0.032
+    const now = ctx.currentTime
+    const param = momentFadeGain.gain
+    const curVal = Number.isFinite(param.value) ? param.value : 1
+    param.cancelScheduledValues(now)
+    param.setValueAtTime(curVal, now)
+    param.linearRampToValueAtTime(0.001, now + fadeOutSec)
+
+    const deckAtStart = el
+    momentFadeTimer = setTimeout(() => {
+      momentFadeTimer = undefined
+      if (decks[activeIdx] !== deckAtStart) return
+      deckAtStart.currentTime = clamped
+      onSeekApplied?.(clamped)
+      if (ctx && momentFadeGain && ctx.state === 'running') {
+        const t = ctx.currentTime
+        momentFadeGain.gain.cancelScheduledValues(t)
+        momentFadeGain.gain.setValueAtTime(0.001, t)
+        momentFadeGain.gain.linearRampToValueAtTime(1, t + fadeInSec)
+      }
+    }, 26)
+    return
+  }
+
+  // Path B: AudioContext not created/connected -> gentle fallback volume dip without creating AudioContext
+  const baseVol = Math.max(0, Math.min(1, masterVolume * sleepMultiplier * getEffectiveDuckTarget()))
+  el.volume = Math.min(baseVol, baseVol * 0.15)
+  const deckAtStart = el
+  momentFadeTimer = setTimeout(() => {
+    momentFadeTimer = undefined
+    if (decks[activeIdx] !== deckAtStart) return
+    deckAtStart.currentTime = clamped
+    onSeekApplied?.(clamped)
+    momentFadeRestoreTimer = setTimeout(() => {
+      momentFadeRestoreTimer = undefined
+      if (!connected) applyEffectiveVolume()
+    }, 26)
+  }, 24)
 }
 
 const EQUAL_POWER_STEPS = 64

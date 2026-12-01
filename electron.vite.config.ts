@@ -5,7 +5,17 @@ import tailwind from 'tailwindcss'
 import autoprefixer from 'autoprefixer'
 
 export default defineConfig({
-  main: { plugins: [externalizeDepsPlugin()] },
+  main: {
+    plugins: [externalizeDepsPlugin()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/main/index.ts'),
+          sttWorker: resolve('src/main/agent/sttWorker.ts')
+        }
+      }
+    }
+  },
   preload: {
     plugins: [externalizeDepsPlugin()],
     build: {

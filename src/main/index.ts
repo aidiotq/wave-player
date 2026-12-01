@@ -61,6 +61,7 @@ import type {
 } from '../shared/types'
 import {
   addTrackBookmark,
+  addTrackMoment,
   addTrackToLocalPlaylist,
   addWaveBlacklist,
   clearWaveTasteProfile,
@@ -68,6 +69,7 @@ import {
   db,
   deleteLocalPlaylist,
   deleteTrackBookmark,
+  deleteTrackMoment,
   followArtist,
   getLocalPlaylistById,
   getLocalPlaylistTracks,
@@ -81,6 +83,7 @@ import {
   listLocalPlaylists,
   listRecentRadios,
   listTrackBookmarks,
+  listTrackMoments,
   listWaveBlacklist,
   mergeCloudBookmarks,
   recordDjPlayedTrack,
@@ -115,6 +118,24 @@ import {
   testDjApiKey,
   WaveBuiltinLimitError
 } from './aiDj'
+import { runAgentTurn } from './agent/agentCloud'
+import {
+  getAgentHotkeyStatus,
+  registerAgentHotkey,
+  unregisterAgentHotkey
+} from './agent/hotkeyManager'
+import {
+  cancelSttSession,
+  ensureSttModelsDir,
+  getSttStatus,
+  pushSttAudioChunk,
+  setSttEventEmitter,
+  setSttIdleUnloadMinutes,
+  startSttSession,
+  stopSttSession,
+  unloadSttModels
+} from './agent/sttEngine'
+import type { AgentTurnRequest } from '../shared/agent/types'
 import { synthesizeEdgeTts } from './tts'
 import {
   createSpotifyPlaylistWithTracks,
@@ -808,7 +829,8 @@ function serveFile(path: string, req: Request): Response {
 function registerSecurityHeaders(): void {
   const prodCsp = [
     "default-src 'self'",
-    "script-src 'self'",
+    "script-src 'self' blob:",
+    "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' wave: https: data: blob:",
@@ -819,6 +841,41 @@ function registerSecurityHeaders(): void {
     "form-action 'self'",
     "frame-ancestors 'none'"
   ].join('; ')
+
+  // Explicitly allow microphone ('media' audio) for the Wave app window
+  const isAppWebContents = (wc: Electron.WebContents | null | undefined): boolean =>
+    Boolean(wc && ((win && !win.isDestroyed() && wc === win.webContents) || (miniWin && !miniWin.isDestroyed() && wc === miniWin.webContents)))
+
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, _requestingOrigin, details) => {
+    if (!isAppWebContents(webContents)) return false
+    const perm = String(permission)
+    if (perm === 'media') {
+      const mediaType = (details as { mediaType?: string } | undefined)?.mediaType
+      return !mediaType || mediaType === 'audio' || mediaType === 'unknown'
+    }
+    if (perm === 'speaker-selection' || perm === 'clipboard-read') {
+      return true
+    }
+    return false
+  })
+
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (!isAppWebContents(webContents)) {
+      callback(false)
+      return
+    }
+    if (permission === 'media') {
+      const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes
+      const wantsOnlyAudioOrDefault = !Array.isArray(mediaTypes) || mediaTypes.length === 0 || mediaTypes.includes('audio')
+      callback(wantsOnlyAudioOrDefault)
+      return
+    }
+    if (permission === 'speaker-selection' || permission === 'clipboard-read') {
+      callback(true)
+      return
+    }
+    callback(false)
+  })
 
   // CDN image origins that need CORS headers injected so the renderer canvas can read them
   // (canvas taint check / color extraction via getImageData would fail otherwise)
@@ -1313,6 +1370,49 @@ function registerIpc(): void {
       recordDjPlayedTrack(String(track.artist || ''), String(track.title || ''))
     }
   })
+  // Agent Wave IPC (Hybrid Router + Hotkey + Lazy Offline STT)
+  h('agent:turn', (req: AgentTurnRequest) => runAgentTurn(req))
+  h('agent:hotkey-status', () => getAgentHotkeyStatus())
+  h('agent:set-hotkey', (accelerator: string) => {
+    const status = registerAgentHotkey(String(accelerator || ''), () => {
+      sendToMain('agent:hotkey')
+    })
+    if (status.registered) {
+      updateSettings({ agentHotkey: status.accelerator })
+    }
+    return status
+  })
+  h('agent:stt-status', () => getSttStatus())
+  h('agent:stt-start', () => startSttSession())
+  ipcMain.on('agent:stt-chunk', (_e, samples: Float32Array | ArrayBuffer | Uint8Array, sampleRate = 16000) => {
+    if (!samples) return
+    let f32: Float32Array
+    if (samples instanceof Float32Array) {
+      f32 = samples
+    } else if (ArrayBuffer.isView(samples)) {
+      f32 = new Float32Array(samples.buffer, samples.byteOffset, Math.floor(samples.byteLength / 4))
+    } else if (samples instanceof ArrayBuffer) {
+      f32 = new Float32Array(samples)
+    } else {
+      return
+    }
+    pushSttAudioChunk(f32, Number(sampleRate) || 16000)
+  })
+  h('agent:stt-stop', () => {
+    stopSttSession()
+  })
+  h('agent:stt-cancel', () => {
+    cancelSttSession()
+  })
+  h('agent:stt-unload', () => {
+    unloadSttModels()
+    return getSttStatus()
+  })
+  h('agent:open-stt-folder', async () => {
+    const dir = ensureSttModelsDir()
+    await shell.openPath(dir)
+    return dir
+  })
   h('prefetch', async (t: Track) => {
     const safeTrack = sanitizeRendererTracks([t])[0]
     if (!safeTrack) return false
@@ -1338,6 +1438,14 @@ function registerIpc(): void {
     const next = updateSettings(patch)
     if (patch.discordRpcEnabled !== undefined) {
       void refreshDiscordRpcSettings()
+    }
+    if (patch.agentHotkey !== undefined) {
+      registerAgentHotkey(next.agentHotkey, () => {
+        sendToMain('agent:hotkey')
+      })
+    }
+    if (patch.agentSttIdleUnloadMin !== undefined) {
+      setSttIdleUnloadMinutes(next.agentSttIdleUnloadMin)
     }
     return next
   })
@@ -1806,6 +1914,20 @@ function registerIpc(): void {
     if (cleanId > 0) deleteTrackBookmark(cleanId)
   })
   h('mergeCloudBookmarks', (items: CloudBookmarkInput[]) => mergeCloudBookmarks(items))
+  h('listMoments', (trackKey: string) => listTrackMoments(String(trackKey ?? '').slice(0, 240)))
+  h('addMoment', (trackKey: string, startSec: number, endSec: number, label?: string, maxDuration?: number) =>
+    addTrackMoment(
+      String(trackKey ?? '').slice(0, 240),
+      Number(startSec),
+      Number(endSec),
+      typeof label === 'string' ? label.slice(0, 80) : undefined,
+      typeof maxDuration === 'number' && Number.isFinite(maxDuration) ? maxDuration : undefined
+    )
+  )
+  h('deleteMoment', (id: number) => {
+    const cleanId = Math.round(Number(id) || 0)
+    if (cleanId > 0) deleteTrackMoment(cleanId)
+  })
   h('setCompact', (enabled: boolean) => {
     if (enabled) openMiniPlayer()
     else closeMiniPlayer(true)
@@ -2141,6 +2263,14 @@ function registerHotkeys(): void {
       /* ignore */
     }
   }
+  const st = getSettings()
+  setSttIdleUnloadMinutes(st.agentSttIdleUnloadMin)
+  setSttEventEmitter((ev) => {
+    sendToMain('agent:stt-event', ev)
+  })
+  registerAgentHotkey(st.agentHotkey, () => {
+    sendToMain('agent:hotkey')
+  })
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -2199,6 +2329,8 @@ if (!app.requestSingleInstanceLock()) {
     stopAutoUpdater()
     stopSpotifyServer()
     void destroyDiscordRpc()
+    unloadSttModels()
+    unregisterAgentHotkey()
     tray?.destroy()
     tray = null
     globalShortcut.unregisterAll()

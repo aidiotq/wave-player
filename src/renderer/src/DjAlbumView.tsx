@@ -329,7 +329,7 @@ export function DjAlbumView() {
           <Loader2 size={30} className="animate-spin" />
         </span>
         <div className="max-w-md">
-          <h1 className="text-xl font-extrabold text-white">AI Диджей собирает ваш альбом…</h1>
+          <h1 className="text-xl font-extrabold text-white">Агент Волна собирает ваш альбом…</h1>
           <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
             {djAlbumPromptHint
               ? `Подбираю 12–20 реальных треков по теме «${djAlbumPromptHint}», проверяю наличие в каталоге и убираю повторы.`
@@ -346,7 +346,7 @@ export function DjAlbumView() {
         <Disc3 size={40} className="text-[#00F5D4]" />
         <div className="text-lg font-bold text-white">DJ-альбом пока не создан</div>
         <p className="text-xs max-w-sm">
-          Опишите настроение или жанр — AI Диджей соберёт готовый альбом из 12–20 реальных треков с обложкой и описанием.
+          Опишите настроение или жанр — Агент Волна соберёт готовый альбом из 12–20 реальных треков с обложкой и описанием.
         </p>
         <button
           type="button"
@@ -443,7 +443,7 @@ export function DjAlbumView() {
             <div className="min-w-0 flex-1 flex flex-col gap-2">
               <div className="inline-flex items-center gap-1.5 self-start px-2.5 py-1 rounded-full bg-black/35 backdrop-blur-md border border-white/15 text-[10.5px] font-extrabold uppercase tracking-[0.14em] text-[#00F5D4]">
                 <Sparkles size={12} />
-                <span>AI DJ Альбом</span>
+                <span>AI-альбом Волны</span>
               </div>
 
               <h1 className="text-3xl sm:text-5xl font-black tracking-tight text-white leading-[1.06] drop-shadow-[0_4px_18px_rgba(0,0,0,0.45)] break-words">
@@ -455,7 +455,7 @@ export function DjAlbumView() {
               )}
 
               <div className="flex items-center gap-2 flex-wrap text-xs text-zinc-300/90 font-medium mt-0.5 tabular-nums">
-                <span className="font-bold text-white">Wave AI DJ</span>
+                <span className="font-bold text-white">Агент Волна</span>
                 <span>•</span>
                 <span>{formatTrackCountRu(activeDjAlbum.tracks.length)}</span>
                 {activeDjAlbum.totalDurationSec > 0 && (
@@ -621,7 +621,7 @@ export function CreateDjAlbumModal() {
             <div>
               <h2 className="text-base font-bold text-white leading-tight">Создать DJ-альбом</h2>
               <div className="text-[11px] text-zinc-400">
-                AI Диджей соберёт готовый альбом из 12–20 реальных треков с обложкой и описанием
+                Агент Волна соберёт готовый альбом из 12–20 реальных треков с обложкой и описанием
               </div>
             </div>
           </div>

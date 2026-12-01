@@ -50,6 +50,18 @@ const api = {
   djGenerateAlbum: inv('dj:generate-album'),
   djSpeak: inv('dj:speak'),
   djTts: inv('dj:tts'),
+  agentTurn: inv('agent:turn'),
+  agentHotkeyStatus: inv('agent:hotkey-status'),
+  agentSetHotkey: inv('agent:set-hotkey'),
+  agentSttStatus: inv('agent:stt-status'),
+  agentSttStart: inv('agent:stt-start'),
+  agentSttChunk: (samples: Float32Array, sampleRate = 16000) => {
+    ipcRenderer.send('agent:stt-chunk', samples, sampleRate)
+  },
+  agentSttStop: inv('agent:stt-stop'),
+  agentSttCancel: inv('agent:stt-cancel'),
+  agentSttUnload: inv('agent:stt-unload'),
+  agentOpenSttFolder: inv('agent:open-stt-folder'),
   tts: {
     synthesize: inv('tts:synthesize')
   },
@@ -106,6 +118,9 @@ const api = {
   addBookmark: inv('addBookmark'),
   deleteBookmark: inv('deleteBookmark'),
   mergeCloudBookmarks: inv('mergeCloudBookmarks'),
+  listMoments: inv('listMoments'),
+  addMoment: inv('addMoment'),
+  deleteMoment: inv('deleteMoment'),
   setCompact: inv('setCompact'),
   openMiniPlayer: inv('openMiniPlayer'),
   closeMiniPlayer: inv('closeMiniPlayer'),
@@ -171,7 +186,15 @@ const api = {
   onMiniState: sub<MiniPlayerState>('mini:state'),
   onMiniProgress: sub<MiniProgressTick>('mini:progress'),
   onMiniCommand: sub<MiniPlayerCommand>('mini:command'),
-  onMiniOpen: sub<boolean>('mini:open')
+  onMiniOpen: sub<boolean>('mini:open'),
+  onAgentHotkey: (cb: () => void) => {
+    const fn = (): void => cb()
+    ipcRenderer.on('agent:hotkey', fn)
+    return () => {
+      ipcRenderer.removeListener('agent:hotkey', fn)
+    }
+  },
+  onAgentSttEvent: sub<import('../shared/agent/types').AgentSttSessionEvent>('agent:stt-event')
 } as unknown as Api
 
 contextBridge.exposeInMainWorld('api', api)

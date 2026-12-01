@@ -460,6 +460,24 @@ export default function MiniWidget({ initialState }: { initialState?: MiniPlayer
             className="no-drag flex-1 h-4 flex items-center cursor-pointer group/prog px-[5px] touch-none"
           >
             <div className="w-full h-1 bg-white/20 rounded-full relative">
+              {dur > 0 &&
+                state.moments &&
+                state.moments.length > 0 &&
+                state.moments.map((m, idx) => {
+                  const leftPct = Math.max(0, Math.min(100, (m.startSec / dur) * 100))
+                  const rightPct = Math.max(leftPct, Math.min(100, (m.endSec / dur) * 100))
+                  const widthPct = Math.max(0.8, rightPct - leftPct)
+                  const activeMoments = state.momentMode !== 'full'
+                  return (
+                    <div
+                      key={`mm-${idx}`}
+                      className={`absolute inset-y-0 rounded-full pointer-events-none ${
+                        activeMoments ? 'bg-[#00F5D4]/65' : 'bg-[#00F5D4]/25'
+                      }`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    />
+                  )
+                })}
               <div
                 className="absolute inset-y-0 left-0 bg-[#1ed760] rounded-full"
                 style={{ width: `${progPct}%` }}

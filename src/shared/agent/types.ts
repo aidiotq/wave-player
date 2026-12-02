@@ -1,5 +1,8 @@
 import type { DjGeneratedAlbum, Track } from '../types'
 import type { AgentAction } from './agentActions'
+import type { VoiceCueKey, VoicePackPreset } from './voicePackManifest'
+
+export type { VoiceCueKey, VoicePackPreset }
 
 export type AgentPersonaPreset = 'cute_anime' | 'tsundere' | 'chill_friend' | 'calm_dj'
 
@@ -25,6 +28,8 @@ export interface AgentReplyEvent {
   actions: AgentAction[]
   source: AgentResponseSource
   timestamp: number
+  /** Optional offline voice-pack cue key (e.g. 'game_mode_on') for 0 ms playback from resources/voice/pack/ */
+  voiceCueKey?: VoiceCueKey
 }
 
 export interface AgentChatHistoryTurn {
@@ -140,9 +145,78 @@ export type AgentSttSessionEvent =
   | { type: 'status'; loaded: boolean }
   | { type: 'error'; message: string }
 
+export interface AgentTtsStatus {
+  engineAvailable: boolean
+  /** Built-in offline anime voice pack status (`resources/voice/pack/<preset>/`) */
+  voicePackDir: string
+  voicePackFoundCount: number
+  voicePackTotalExpected: number
+  voicePackPresets: {
+    cute: number
+    tsundere: number
+  }
+  error?: string
+}
+
+export interface AgentTtsSynthesizeRequest {
+  voiceCueKey?: VoiceCueKey
+  emotion?: AgentEmotion
+  persona?: AgentPersonaPreset
+}
+
+export interface AgentTtsSynthesizeResult {
+  ok: boolean
+  skippedSilently?: boolean
+  cueKey?: VoiceCueKey
+  preset?: VoicePackPreset
+  filename?: string
+  audioBuffer?: ArrayBuffer
+  mimeType?: 'audio/mpeg' | 'audio/ogg'
+  durationMs?: number
+  error?: string
+}
+
+export type AgentAvatarHairPalette =
+  | 'neon_cyan'
+  | 'sakura_pink'
+  | 'silver_mist'
+  | 'cyber_violet'
+  | 'midnight_dark'
+
+export type AgentAvatarEyeColor = 'cyan' | 'emerald' | 'amber' | 'violet' | 'rose'
+
+export type AgentAvatarAccessory = 'headphones' | 'wave_clip' | 'cat_ears' | 'none'
+
 export const MAX_AGENT_CUSTOM_PROMPT_CHARS = 400
 export const MAX_AGENT_USER_NAME_CHARS = 40
 export const DEFAULT_AGENT_HOTKEY = 'Alt+Space'
+
+export function normalizeAgentAvatarHair(raw: unknown): AgentAvatarHairPalette {
+  if (
+    raw === 'neon_cyan' ||
+    raw === 'sakura_pink' ||
+    raw === 'silver_mist' ||
+    raw === 'cyber_violet' ||
+    raw === 'midnight_dark'
+  ) {
+    return raw
+  }
+  return 'neon_cyan'
+}
+
+export function normalizeAgentAvatarEyes(raw: unknown): AgentAvatarEyeColor {
+  if (raw === 'cyan' || raw === 'emerald' || raw === 'amber' || raw === 'violet' || raw === 'rose') {
+    return raw
+  }
+  return 'cyan'
+}
+
+export function normalizeAgentAvatarAccessory(raw: unknown): AgentAvatarAccessory {
+  if (raw === 'headphones' || raw === 'wave_clip' || raw === 'cat_ears' || raw === 'none') {
+    return raw
+  }
+  return 'headphones'
+}
 
 export function normalizeAgentPersona(raw: unknown): AgentPersonaPreset {
   if (raw === 'cute_anime' || raw === 'tsundere' || raw === 'chill_friend' || raw === 'calm_dj') {

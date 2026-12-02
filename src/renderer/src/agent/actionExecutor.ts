@@ -3,6 +3,8 @@ import {
   validateAgentAction,
   type AgentAction
 } from '../../../shared/agent/agentActions'
+import type { VoiceCueKey } from '../../../shared/agent/types'
+import { mapActionToVoiceCue } from '../../../shared/agent/voicePackManifest'
 import { getActiveAudio } from '../audio'
 import { EQ_PRESETS } from '../equalizer'
 import { launchNewYearPlaylist } from '../NewYearEvent'
@@ -12,6 +14,7 @@ export interface ActionExecutionSummary {
   executed: AgentAction[]
   rejected: number
   notes: string[]
+  voiceCueKey?: VoiceCueKey
 }
 
 /**
@@ -404,5 +407,6 @@ export async function executeAgentActions(rawActions: AgentAction[]): Promise<Ac
     useStore.getState().notify(`Агент Волна: ${formatAgentActionBadge(executed[0])}`)
   }
 
-  return { executed, rejected, notes }
+  const voiceCueKey = executed.length > 0 ? mapActionToVoiceCue(executed[0]) : undefined
+  return { executed, rejected, notes, ...(voiceCueKey ? { voiceCueKey } : {}) }
 }

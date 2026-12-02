@@ -14,7 +14,10 @@ import {
   Send,
   Settings,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X
 } from 'lucide-react'
 import { formatAgentActionBadge } from '../../../shared/agent/agentActions'
@@ -24,6 +27,7 @@ import { fmt } from '../audio'
 import { ArtistNameLinks, Cover, PlayingBars } from '../components'
 import { DjAlbumCover } from '../DjAlbumView'
 import { useStore } from '../store'
+import { AgentAvatar } from './AgentAvatar'
 import { getAgentStateSnapshot, subscribeAgentState } from './agentBus'
 
 const PERSONA_ICONS: Record<AgentPersonaPreset, typeof Sparkles> = {
@@ -76,6 +80,7 @@ export function AgentWaveDrawer() {
     sendAgentMessage,
     clearAgentChat,
     toggleAgentVoice,
+    stopAgentSpeaking,
     openDjAlbum,
     playDjAlbum,
     saveDjAlbumToLibrary,
@@ -84,6 +89,7 @@ export function AgentWaveDrawer() {
     updateSettings,
     current,
     playing,
+    windowHidden,
     setView
   } = useStore()
 
@@ -125,6 +131,7 @@ export function AgentWaveDrawer() {
   const activePersona =
     AGENT_PERSONA_LIST.find((p) => p.id === settings.agentPersona) ?? AGENT_PERSONA_LIST[0]
   const isListening = busState.state === 'listening'
+  const isSpeaking = busState.state === 'speaking'
   const stateBadge = STATE_LABELS[busState.state]
   const emotionBadge = EMOTION_LABELS[busState.emotion] ?? EMOTION_LABELS.happy
 
@@ -145,15 +152,17 @@ export function AgentWaveDrawer() {
       <div className="px-4 pt-3.5 pb-3 border-b border-white/10 flex flex-col gap-2.5 shrink-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <span
-              className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-all ${
-                isListening
-                  ? 'bg-rose-500/20 text-rose-300 border-rose-400/50 shadow-[0_0_16px_rgba(244,63,94,0.4)]'
-                  : 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/35'
-              }`}
-            >
-              {isListening ? <Mic size={17} /> : <Sparkles size={17} />}
-            </span>
+            <AgentAvatar
+              state={busState.state}
+              emotion={busState.emotion}
+              hairPalette={settings.agentAvatarHair}
+              eyeColor={settings.agentAvatarEyes}
+              accessory={settings.agentAvatarAccessory}
+              size={48}
+              active={djChatOpen}
+              windowHidden={windowHidden}
+              testId="agent-avatar-header"
+            />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-sm text-white whitespace-nowrap leading-tight">Агент Волна</span>
@@ -165,7 +174,9 @@ export function AgentWaveDrawer() {
                 </span>
               </div>
               <div className="text-[11px] text-zinc-400 truncate leading-tight mt-0.5 flex items-center gap-1.5">
-                <span className={stateBadge.cls}>{stateBadge.text}</span>
+                <span data-testid="agent-state-label" className={stateBadge.cls}>
+                  {stateBadge.text}
+                </span>
                 <span>·</span>
                 <span className="truncate">{activePersona.label}</span>
               </div>
@@ -175,12 +186,29 @@ export function AgentWaveDrawer() {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              data-testid="agent-voice-toggle"
+              onClick={() => {
+                const next = !settings.agentVoiceEnabled
+                if (!next) stopAgentSpeaking()
+                void updateSettings({ agentVoiceEnabled: next })
+              }}
+              className={`p-1.5 rounded-xl border shrink-0 active:scale-95 transition-all ${
+                settings.agentVoiceEnabled
+                  ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/35 hover:bg-[#00F5D4]/25'
+                  : 'text-zinc-400 border-transparent hover:text-white hover:bg-white/10'
+              }`}
+              title={settings.agentVoiceEnabled ? 'Озвучка голосом включена (нажмите, чтобы выключить)' : 'Озвучка голосом выключена (нажмите, чтобы включить)'}
+            >
+              {settings.agentVoiceEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setDjChatOpen(false)
                 setView('settings')
               }}
               className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 shrink-0 active:scale-95 transition-all"
-              title="Настройки Агента Волна (характер, хоткей, голос)"
+              title="Настройки Агента Волна (характер, аватар, хоткей, голос)"
             >
               <Settings size={14} />
             </button>
@@ -247,15 +275,42 @@ export function AgentWaveDrawer() {
             </button>
           </div>
         )}
+        {/* Active Speaking Indicator */}
+        {isSpeaking && !isListening && (
+          <div className="rounded-xl bg-[#00F5D4]/12 border border-[#00F5D4]/35 px-3 py-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <PlayingBars playing />
+              <span className="text-[11px] font-bold text-[#00F5D4] truncate">
+                Говорит Агент Волна (музыка приглушена)…
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="agent-stop-speaking-btn"
+              onClick={stopAgentSpeaking}
+              className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-rose-500/35 text-zinc-100 text-[10.5px] font-bold inline-flex items-center gap-1 shrink-0 active:scale-95 transition-all"
+            >
+              <Square size={9} className="fill-current" /> Стоп
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Chat Messages */}
       <div ref={listRef} className="flex-1 overflow-y-auto p-3.5 flex flex-col gap-3">
         {agentMessages.length === 0 ? (
           <div className="my-auto py-6 px-3 flex flex-col items-center text-center gap-3">
-            <span className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#1DB954]/20 to-[#00F5D4]/20 border border-[#00F5D4]/30 flex items-center justify-center text-[#00F5D4]">
-              <Sparkles size={22} />
-            </span>
+            <AgentAvatar
+              state={busState.state}
+              emotion={busState.emotion}
+              hairPalette={settings.agentAvatarHair}
+              eyeColor={settings.agentAvatarEyes}
+              accessory={settings.agentAvatarAccessory}
+              size={92}
+              active={djChatOpen}
+              windowHidden={windowHidden}
+              testId="agent-avatar-welcome"
+            />
             <div>
               <div className="text-sm font-bold text-white">
                 Агент Волна · {activePersona.label}

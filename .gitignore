@@ -5,6 +5,7 @@ node_modules/
 dist/
 out/
 release/
+promo-render/
 .cache/
 cache/
 offline_cache/
@@ -24,6 +25,7 @@ spotify-auth.bin
 yandex-auth.bin
 soundcloud-auth.bin
 ai-dj-key.bin
+anime-tts-key.bin
 supabase/.temp/
 supabase/.branches/
 
@@ -49,6 +51,11 @@ resources/voice/**/*.onnx
 resources/voice/**/*.tar.bz2
 resources/voice/**/*.tar.gz
 !resources/voice/README.md
+# Offline anime voice pack (.mp3/.ogg) is lightweight and ships with the app
+!resources/voice/pack/
+!resources/voice/pack/**
+# Temporary raw batch recordings before `npm run voicepack:slice`
+scripts/raw-voice/
 
 # Logs
 *.log

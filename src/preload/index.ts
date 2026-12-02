@@ -62,9 +62,8 @@ const api = {
   agentSttCancel: inv('agent:stt-cancel'),
   agentSttUnload: inv('agent:stt-unload'),
   agentOpenSttFolder: inv('agent:open-stt-folder'),
-  tts: {
-    synthesize: inv('tts:synthesize')
-  },
+  agentTtsStatus: inv('agent:tts-status'),
+  agentTtsSynthesize: inv('agent:tts-synthesize'),
   djRecordPlayed: inv('dj:record-played'),
   prefetch: inv('prefetch'),
   moodMix: inv('moodMix'),
@@ -198,4 +197,3 @@ const api = {
 } as unknown as Api
 
 contextBridge.exposeInMainWorld('api', api)
-contextBridge.exposeInMainWorld('tts', api.tts)

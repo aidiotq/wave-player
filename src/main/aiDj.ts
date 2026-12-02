@@ -40,7 +40,6 @@ import * as dz from './deezer'
 import { findOfflineTrackByMeta } from './offlineCache'
 import { getSoundCloudToken, searchSoundCloudTracks } from './soundcloudAuth'
 import { getSpotifyStatus, searchSpotifyTracks } from './spotifyAuth'
-import { getVoicePresetForSetting, synthesizeEdgeTts } from './tts'
 import { generateTrackRadio } from './trackRadio'
 import { getYandexToken, searchYandexTracks } from './yandexAuth'
 import * as yt from './ytdlp'
@@ -905,37 +904,11 @@ export async function listDjModels(req?: DjListModelsRequest): Promise<DjListMod
   }
 }
 
-/** Synthesizes lifelike Russian neural speech via free Microsoft Edge Neural TTS (provider-independent). */
-export async function synthesizeDjTts(text: string, persona?: DjPersona): Promise<DjTtsResponse> {
+/** Legacy AI DJ robotic Edge TTS has been removed in favor of the built-in offline anime voice pack. */
+export async function synthesizeDjTts(_text: string, persona?: DjPersona): Promise<DjTtsResponse> {
   const settings = getSettings()
   const activePersona: DjPersona = persona ?? settings.aiDjPersona
-  const preset = settings.aiDjVoiceEnabled ? getVoicePresetForSetting(settings.aiDjVoice) : null
-  
-  console.log(`[AI DJ TTS] synthesizeDjTts called: enabled=${settings.aiDjVoiceEnabled}, voice=${settings.aiDjVoice}, preset=${preset ? 'found' : 'null'}`)
-  
-  if (!preset) {
-    console.warn(`[AI DJ TTS] Voice disabled or voice setting is 'off' — returning no audio`)
-    return { audio: null, audioDataUrl: null, engine: 'none', persona: activePersona }
-  }
-
-  const res = await synthesizeEdgeTts({
-    text,
-    voice: preset.voice,
-    rate: preset.rate
-  })
-  
-  if (!res.ok || !res.audioDataUrl) {
-    console.warn(`[AI DJ TTS] synthesizeEdgeTts failed: ${res.error}`)
-    return { audio: null, audioDataUrl: null, engine: 'none', persona: activePersona }
-  }
-  
-  console.log(`[AI DJ TTS] synthesizeDjTts ✓ success`)
-  return {
-    audio: res.audio,
-    audioDataUrl: res.audioDataUrl,
-    engine: 'edge-tts',
-    persona: activePersona
-  }
+  return { audio: null, audioDataUrl: null, engine: 'none', persona: activePersona }
 }
 
 /** Normalizes a track title or artist name for strict anti-hallucination verification. */

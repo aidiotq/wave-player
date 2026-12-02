@@ -598,13 +598,18 @@ export interface AppSettings {
   aiDjHasKey: boolean
   /** Safe masked preview (e.g. "AIza••••3k9F") — raw API key never leaves Main Process */
   aiDjKeyMasked: string
-  /** Agent Wave personalization & voice settings */
+  /** Agent Wave personalization, voice & avatar settings */
   agentPersona: import('./agent/types').AgentPersonaPreset
   agentUserName: string
   agentTalkativeness: import('./agent/types').AgentTalkativeness
   agentCustomPrompt: string
   agentHotkey: string
   agentSttIdleUnloadMin: number
+  agentVoiceEnabled: boolean
+  agentVoiceVolume: number
+  agentAvatarHair: import('./agent/types').AgentAvatarHairPalette
+  agentAvatarEyes: import('./agent/types').AgentAvatarEyeColor
+  agentAvatarAccessory: import('./agent/types').AgentAvatarAccessory
   discordRpcEnabled: boolean
   autoGainEnabled: boolean
   autoGainLevel: AutoGainLevel
@@ -824,9 +829,10 @@ export interface Api {
   agentSttCancel(): Promise<void>
   agentSttUnload(): Promise<import('./agent/types').AgentSttStatus>
   agentOpenSttFolder(): Promise<string>
-  tts: {
-    synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>
-  }
+  agentTtsStatus(): Promise<import('./agent/types').AgentTtsStatus>
+  agentTtsSynthesize(
+    req: import('./agent/types').AgentTtsSynthesizeRequest
+  ): Promise<import('./agent/types').AgentTtsSynthesizeResult>
   djRecordPlayed(track: { artist: string; title: string }): Promise<void>
   prefetch(t: Track): Promise<boolean>
   moodMix(mood: MoodKind): Promise<Track[]>

@@ -7,7 +7,8 @@ import {
   type AgentNavigateTarget
 } from './agentActions'
 import { pickLocalReaction, type LocalReactionKey } from './personas'
-import type { AgentEmotion, AgentPersonaPreset } from './types'
+import type { AgentEmotion, AgentPersonaPreset, VoiceCueKey } from './types'
+import { mapLocalReactionToVoiceCue } from './voicePackManifest'
 
 export type LocalRouteResult =
   | {
@@ -16,6 +17,7 @@ export type LocalRouteResult =
       replyText: string
       emotion: AgentEmotion
       source: 'local'
+      voiceCueKey?: VoiceCueKey
     }
   | { matched: false }
 
@@ -40,12 +42,14 @@ function makeMatched(
   const checked = validateAgentAction(action)
   if (!checked.ok) return { matched: false }
   const { replyText, emotion } = pickLocalReaction(persona, reactionKey, { userName, value })
+  const voiceCueKey = mapLocalReactionToVoiceCue(reactionKey)
   return {
     matched: true,
     actions: [checked.action],
     replyText,
     emotion,
-    source: 'local'
+    source: 'local',
+    ...(voiceCueKey ? { voiceCueKey } : {})
   }
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Automatic offline voice models downloader for Wave («Агент Волна»).
+ * Automatic offline STT voice models downloader for Wave («Агент Волна»).
+ * Downloads ONLY microphone speech recognition models (Silero VAD + T-One / GigaAM).
  * Pure Node.js (zero Python, zero external npm dependencies).
  *
  * Usage:
@@ -28,7 +29,6 @@ const __dirname = dirname(__filename)
 const ROOT_DIR = resolve(__dirname, '..')
 const VOICE_DIR = join(ROOT_DIR, 'resources', 'voice')
 const STT_DIR = join(VOICE_DIR, 'stt')
-const TTS_DIR = join(VOICE_DIR, 'tts')
 const TMP_DIR = join(VOICE_DIR, '.tmp-download')
 
 const args = process.argv.slice(2)
@@ -60,15 +60,7 @@ const MODELS = {
           destDir: join(STT_DIR, 't-one'),
           checkFiles: ['model.onnx', 'tokens.txt'],
           copyFiles: ['model.onnx', 'tokens.txt']
-        },
-  tts: {
-    name: 'Piper Russian TTS (vits-piper-ru_RU-irina-medium)',
-    url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2',
-    archiveName: 'vits-piper-ru_RU-irina-medium.tar.bz2',
-    destDir: TTS_DIR,
-    checkFiles: ['ru_RU-irina-medium.onnx', 'tokens.txt', 'espeak-ng-data'],
-    copyFiles: ['ru_RU-irina-medium.onnx', 'ru_RU-irina-medium.onnx.json', 'tokens.txt', 'espeak-ng-data']
-  }
+        }
 }
 
 function fmtSize(bytes) {
@@ -180,8 +172,9 @@ async function downloadFile(url, destPath, label) {
 
 function extractTarArchive(archivePath, outDir) {
   mkdirSync(outDir, { recursive: true })
+  const isZip = archivePath.endsWith('.zip')
   const isBz2 = archivePath.endsWith('.tar.bz2') || archivePath.endsWith('.tbz2')
-  const flag = isBz2 ? '-xjf' : '-xzf'
+  const flag = isZip ? '-xf' : isBz2 ? '-xjf' : '-xzf'
   console.log(`  Extracting ${basename(archivePath)}...`)
   const proc = spawnSync('tar', [flag, archivePath, '-C', outDir], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -246,12 +239,11 @@ async function setupArchiveModel(cfg) {
 }
 
 async function main() {
-  console.log('=== Wave Voice Models Setup (Pure Node.js, no Python) ===')
-  console.log(`Target directory: ${VOICE_DIR}`)
+  console.log('=== Wave STT Voice Models Setup (Pure Node.js, no Python) ===')
+  console.log(`Target directory: ${STT_DIR}`)
   console.log(`STT model choice: ${MODELS.stt.name}${FORCE ? ' (--force)' : ''}`)
 
   mkdirSync(STT_DIR, { recursive: true })
-  mkdirSync(TTS_DIR, { recursive: true })
 
   // 1. Silero VAD
   if (!FORCE && isNonEmptyFile(MODELS.vad.destFile, MODELS.vad.minBytes)) {
@@ -263,9 +255,6 @@ async function main() {
   // 2. Russian STT (T-One or GigaAM)
   await setupArchiveModel(MODELS.stt)
 
-  // 3. Russian TTS (vits-piper-ru_RU-irina-medium for Stage 3B)
-  await setupArchiveModel(MODELS.tts)
-
   // Cleanup temp folder
   if (existsSync(TMP_DIR)) {
     rmSync(TMP_DIR, { recursive: true, force: true })
@@ -274,32 +263,26 @@ async function main() {
   // Final strict verification
   console.log('\n=== Verification ===')
   const checks = [
-    { label: 'VAD', path: MODELS.vad.destFile, isDir: false },
+    { label: 'VAD', path: MODELS.vad.destFile },
     ...MODELS.stt.checkFiles.map((f) => ({
       label: 'STT',
-      path: join(MODELS.stt.destDir, f),
-      isDir: false
-    })),
-    ...MODELS.tts.checkFiles.map((f) => ({
-      label: 'TTS',
-      path: join(MODELS.tts.destDir, f),
-      isDir: f === 'espeak-ng-data'
+      path: join(MODELS.stt.destDir, f)
     }))
   ]
 
   let allOk = true
   for (const item of checks) {
-    const ok = item.isDir ? isNonEmptyDir(item.path) : isNonEmptyFile(item.path)
-    const size = ok ? (item.isDir ? dirSizeBytes(item.path) : statSync(item.path).size) : 0
+    const ok = isNonEmptyFile(item.path)
+    const size = ok ? statSync(item.path).size : 0
     const rel = relative(ROOT_DIR, item.path)
     console.log(`  ${ok ? '✓' : '✗'} [${item.label}] ${rel} (${ok ? fmtSize(size) : 'MISSING'})`)
     if (!ok) allOk = false
   }
 
-  const totalVoiceBytes = dirSizeBytes(VOICE_DIR)
-  console.log(`\nTotal resources/voice size: ${fmtSize(totalVoiceBytes)}`)
+  const totalSttBytes = dirSizeBytes(STT_DIR)
+  console.log(`\nTotal resources/voice/stt size: ${fmtSize(totalSttBytes)}`)
   if (!allOk) {
-    console.error('FAILED: some voice model files are missing or empty.')
+    console.error('FAILED: some STT model files are missing or empty.')
     process.exit(1)
   }
   console.log('OK')

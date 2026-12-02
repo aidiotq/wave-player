@@ -11,7 +11,8 @@ npm run setup:voice
 Скрипт `scripts/setup-voice-models.mjs` автоматически скачает и распакует:
 - `resources/voice/stt/silero_vad.onnx` (детектор речи Silero VAD)
 - `resources/voice/stt/t-one/` (`model.onnx` + `tokens.txt` — русская модель **T-One**; либо передайте `-- --stt=gigaam` для **GigaAM v2**)
-- `resources/voice/tts/` (`ru_RU-irina-medium.onnx`, `tokens.txt`, `espeak-ng-data/` — для Захода 3Б)
+
+Озвучка «Агента Волна» работает офлайн из встроенного аниме войс-пака в `resources/voice/pack/cute/` (0% CPU в простое, без API-ключей и робо-TTS). Для генерации пака разработчиком используйте `npm run voicepack:api` или `npm run voicepack:export-batches` + `npm run voicepack:slice`.
 
 Для принудительной перезагрузки используйте `npm run setup:voice -- --force`.
 

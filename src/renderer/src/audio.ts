@@ -60,6 +60,7 @@ let masterVolume = 0.8
 let sleepMultiplier = 1
 let musicDucked = false
 let micDucked = false
+let agentTtsDucked = false
 let currentSinkId = 'default'
 let fadeCleanup: ReturnType<typeof setTimeout> | undefined
 let fallbackDuckTimer: ReturnType<typeof setInterval> | undefined
@@ -148,7 +149,7 @@ function computeDjVoiceGain(vol: number): number {
 
 function getEffectiveDuckTarget(): number {
   if (micDucked) return MIC_DUCK_TARGET_GAIN
-  if (musicDucked) return DUCK_TARGET_GAIN
+  if (agentTtsDucked || musicDucked) return DUCK_TARGET_GAIN
   return 1.0
 }
 
@@ -478,8 +479,18 @@ export function setMicDucking(ducked: boolean): void {
   applyDuckRamp()
 }
 
+/**
+ * Smooth Audio Ducking for Agent Wave TTS speech playback:
+ * - `true`: ramps music down to ~22% over 250 ms while Agent Wave speaks
+ * - `false`: ramps music smoothly back to 100% over 450 ms (without disturbing mic ducking).
+ */
+export function setAgentTtsDucking(ducked: boolean): void {
+  agentTtsDucked = ducked
+  applyDuckRamp()
+}
+
 export function isMusicDucked(): boolean {
-  return micDucked || musicDucked
+  return micDucked || agentTtsDucked || musicDucked
 }
 
 function stopActiveDjSourceOnly(): void {

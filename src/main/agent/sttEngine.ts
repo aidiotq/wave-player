@@ -1,8 +1,17 @@
-import { app } from 'electron'
-import { existsSync, mkdirSync, readdirSync } from 'fs'
+import { existsSync } from 'fs'
 import { join } from 'path'
 import { Worker } from 'worker_threads'
 import type { AgentSttModelKind, AgentSttSessionEvent, AgentSttStatus } from '../../shared/agent/types'
+import {
+  ensureSttModelsDir,
+  findFileRecursive,
+  getSttModelsDir,
+  getTtsModelsDir,
+  getVoiceRootDir,
+  isSherpaPackageResolvable
+} from './voicePaths'
+
+export { ensureSttModelsDir, getSttModelsDir, getTtsModelsDir, getVoiceRootDir }
 
 interface DetectedSttModel {
   modelKind: AgentSttModelKind
@@ -39,62 +48,6 @@ function emitEvent(ev: AgentSttSessionEvent): void {
   } catch {
     /* ignore */
   }
-}
-
-export function getVoiceRootDir(): string {
-  return app.isPackaged
-    ? join(process.resourcesPath, 'voice')
-    : join(app.getAppPath(), 'resources', 'voice')
-}
-
-export function getSttModelsDir(): string {
-  return join(getVoiceRootDir(), 'stt')
-}
-
-export function getTtsModelsDir(): string {
-  return join(getVoiceRootDir(), 'tts')
-}
-
-export function ensureSttModelsDir(): string {
-  const dir = getSttModelsDir()
-  try {
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  } catch {
-    /* ignore */
-  }
-  return dir
-}
-
-function isSherpaPackageResolvable(): boolean {
-  try {
-    require.resolve('sherpa-onnx-node')
-    return true
-  } catch {
-    return false
-  }
-}
-
-function findFileRecursive(rootDir: string, matcher: (lowerName: string, fullPath: string) => boolean, depth = 0): string {
-  if (depth > 2 || !existsSync(rootDir)) return ''
-  try {
-    const entries = readdirSync(rootDir, { withFileTypes: true })
-    // Prefer direct matches in current directory first
-    for (const e of entries) {
-      if (e.isFile()) {
-        const full = join(rootDir, e.name)
-        if (matcher(e.name.toLowerCase(), full)) return full
-      }
-    }
-    for (const e of entries) {
-      if (e.isDirectory()) {
-        const found = findFileRecursive(join(rootDir, e.name), matcher, depth + 1)
-        if (found) return found
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return ''
 }
 
 function detectSttModels(sttDir: string): DetectedSttModel {

@@ -135,8 +135,8 @@ import {
   stopSttSession,
   unloadSttModels
 } from './agent/sttEngine'
-import type { AgentTurnRequest } from '../shared/agent/types'
-import { synthesizeEdgeTts } from './tts'
+import { getVoicePackStatus, loadVoicePackCue } from './agent/voicePackManager'
+import type { AgentTtsSynthesizeRequest, AgentTurnRequest } from '../shared/agent/types'
 import {
   createSpotifyPlaylistWithTracks,
   fetchSpotifyLikedTracks,
@@ -1355,16 +1355,6 @@ function registerIpc(): void {
   })
   h('dj:speak', (req: DjSpeechRequest) => generateDjSpeech(req))
   h('dj:tts', (text: string, persona?: DjPersona) => synthesizeDjTts(typeof text === 'string' ? text : '', persona))
-  h('tts:synthesize', (req: TtsSynthesizeRequest) => {
-    if (!req || typeof req !== 'object') {
-      return { ok: false, audio: null, audioDataUrl: null, error: 'Некорректные параметры синтеза речи' }
-    }
-    return synthesizeEdgeTts({
-      text: typeof req.text === 'string' ? req.text.slice(0, 2000) : '',
-      voice: typeof req.voice === 'string' ? req.voice.slice(0, 64) : undefined,
-      rate: typeof req.rate === 'string' ? req.rate.slice(0, 16) : undefined
-    })
-  })
   h('dj:record-played', (track: { artist?: string; title?: string }) => {
     if (track && typeof track === 'object') {
       recordDjPlayedTrack(String(track.artist || ''), String(track.title || ''))
@@ -1413,6 +1403,8 @@ function registerIpc(): void {
     await shell.openPath(dir)
     return dir
   })
+  h('agent:tts-status', () => getVoicePackStatus())
+  h('agent:tts-synthesize', (req: AgentTtsSynthesizeRequest) => loadVoicePackCue(req))
   h('prefetch', async (t: Track) => {
     const safeTrack = sanitizeRendererTracks([t])[0]
     if (!safeTrack) return false

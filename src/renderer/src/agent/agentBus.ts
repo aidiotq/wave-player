@@ -4,11 +4,12 @@ import type {
   AgentReplyEvent,
   AgentStateSnapshot
 } from '../../../shared/agent/types'
+import { emotionToChatVoiceCue } from '../../../shared/agent/voicePackManifest'
 
 /**
- * Interceptor hook contract for Stage 3B (local `vits-piper` TTS & animated SVG lip-sync).
- * Registering an interceptor lets Stage 3B consume every replyText + emotion,
- * transition state -> 'speaking' -> 'idle', and stream audio/lip-sync frames
+ * Interceptor hook contract for built-in offline anime voice-pack playback & SVG lip-sync.
+ * Registering an interceptor lets the voice player consume every reply's voiceCueKey + emotion,
+ * transition state -> 'speaking' -> 'idle', and drive lip-sync frames
  * without modifying Agent Wave router, action executor, or drawer code.
  */
 export type AgentReplyInterceptor = (
@@ -118,11 +119,16 @@ export async function emitAgentReply(event: AgentReplyEvent): Promise<void> {
     }
   }
 
+  const resolvedEvent: AgentReplyEvent = {
+    ...event,
+    voiceCueKey: event.voiceCueKey ?? emotionToChatVoiceCue(event.emotion)
+  }
+
   for (const interceptor of replyInterceptors) {
     try {
-      await interceptor(event, controls)
+      await interceptor(resolvedEvent, controls)
     } catch {
-      /* never break reply delivery if a Stage 3B consumer fails */
+      /* never break reply delivery if a voice-pack consumer fails */
     }
   }
 }

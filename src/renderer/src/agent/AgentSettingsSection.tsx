@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import {
   Ban,
   CheckCircle2,
@@ -12,22 +12,36 @@ import {
   Loader2,
   Mic,
   Moon,
+  Palette,
+  Play,
   Radio,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
+  VolumeX,
   Zap
 } from 'lucide-react'
 import { AGENT_PERSONA_LIST } from '../../../shared/agent/personas'
 import {
   MAX_AGENT_CUSTOM_PROMPT_CHARS,
   MAX_AGENT_USER_NAME_CHARS,
+  type AgentAvatarEyeColor,
+  type AgentAvatarHairPalette,
   type AgentPersonaPreset,
   type AgentTalkativeness
 } from '../../../shared/agent/types'
 import type { DjKeyTestResult, DjLlmProvider, DjModelOption } from '../../../shared/types'
 import { useStore } from '../store'
+import {
+  AgentAvatar,
+  AVATAR_ACCESSORY_OPTIONS,
+  AVATAR_EYE_COLORS,
+  AVATAR_HAIR_PALETTES
+} from './AgentAvatar'
+import { getAgentStateSnapshot, subscribeAgentState } from './agentBus'
 
 const PERSONA_ICONS: Record<AgentPersonaPreset, typeof Sparkles> = {
   cute_anime: Heart,
@@ -132,17 +146,24 @@ export function AgentSettingsSection() {
     agentHotkeyStatus,
     refreshAgentSttStatus,
     unloadAgentStt,
-    setAgentHotkey
+    refreshAgentTtsStatus,
+    previewAgentVoice,
+    stopAgentSpeaking,
+    setAgentHotkey,
+    windowHidden
   } = useStore()
+
+  const agentBus = useSyncExternalStore(subscribeAgentState, getAgentStateSnapshot, getAgentStateSnapshot)
 
   // Personalization local form state (persisted on blur/save)
   const [userNameInput, setUserNameInput] = useState(settings.agentUserName)
   const [customCharInput, setCustomCharInput] = useState(settings.agentCustomPrompt)
   const [customCharSaved, setCustomCharSaved] = useState(false)
 
-  // Hotkey capture state
+  // Hotkey & voice preview state
   const [recordingHotkey, setRecordingHotkey] = useState(false)
   const [sttRefreshing, setSttRefreshing] = useState(false)
+  const [ttsPreviewBusy, setTtsPreviewBusy] = useState(false)
 
   // Cloud provider state
   const [apiKeyInput, setApiKeyInput] = useState('')
@@ -168,7 +189,8 @@ export function AgentSettingsSection() {
 
   useEffect(() => {
     void refreshAgentSttStatus()
-  }, [refreshAgentSttStatus])
+    void refreshAgentTtsStatus()
+  }, [refreshAgentSttStatus, refreshAgentTtsStatus])
 
   const currentProviderCfg = CLOUD_PROVIDERS.find((p) => p.id === settings.aiDjProvider) ?? CLOUD_PROVIDERS[0]
   const isBuiltin = settings.aiDjProvider === 'wave_builtin'
@@ -446,6 +468,223 @@ export function AgentSettingsSection() {
             >
               {customCharSaved ? 'Сохранено ✓' : 'Сохранить характер'}
             </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 1.5 Avatar Appearance Customization */}
+      <div className="border-t border-white/10 pt-4 flex flex-col gap-3.5">
+        <div className="flex items-center gap-2 font-semibold text-sm text-white">
+          <Palette size={16} className="text-[#00F5D4]" /> Внешность SVG-аватара «Волна»
+        </div>
+
+        <div className="rounded-2xl bg-black/35 border border-white/10 p-3.5 flex flex-col sm:flex-row items-center sm:items-start gap-4">
+          <div className="flex flex-col items-center gap-1.5 shrink-0">
+            <AgentAvatar
+              state={agentBus.state}
+              emotion={agentBus.emotion}
+              hairPalette={settings.agentAvatarHair}
+              eyeColor={settings.agentAvatarEyes}
+              accessory={settings.agentAvatarAccessory}
+              size={88}
+              active={!windowHidden}
+              windowHidden={windowHidden}
+              testId="agent-avatar-settings-preview"
+            />
+            <span className="text-[10px] text-zinc-400">
+              {agentBus.state === 'speaking' ? 'Липсинк активен' : '0% CPU в покое'}
+            </span>
+          </div>
+
+          <div className="flex-1 w-full flex flex-col gap-3">
+            {/* Hair Palette */}
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] font-semibold text-zinc-300">Палитра волос</div>
+              <div className="flex flex-wrap gap-1.5">
+                {(Object.keys(AVATAR_HAIR_PALETTES) as AgentAvatarHairPalette[]).map((id) => {
+                  const p = AVATAR_HAIR_PALETTES[id]
+                  const active = settings.agentAvatarHair === id
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`avatar-hair-${id}`}
+                      onClick={() => void updateSettings({ agentAvatarHair: id })}
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold border flex items-center gap-1.5 active:scale-95 transition-all ${
+                        active
+                          ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45'
+                          : 'bg-white/5 text-zinc-300 border-white/10 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/30 shrink-0"
+                        style={{ backgroundColor: p.swatch }}
+                      />
+                      <span>{p.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Eye Color */}
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] font-semibold text-zinc-300">Цвет глаз</div>
+              <div className="flex flex-wrap gap-1.5">
+                {(Object.keys(AVATAR_EYE_COLORS) as AgentAvatarEyeColor[]).map((id) => {
+                  const e = AVATAR_EYE_COLORS[id]
+                  const active = settings.agentAvatarEyes === id
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`avatar-eyes-${id}`}
+                      onClick={() => void updateSettings({ agentAvatarEyes: id })}
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold border flex items-center gap-1.5 active:scale-95 transition-all ${
+                        active
+                          ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45'
+                          : 'bg-white/5 text-zinc-300 border-white/10 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-white/30 shrink-0"
+                        style={{ backgroundColor: e.swatch }}
+                      />
+                      <span>{e.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Accessory Style */}
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] font-semibold text-zinc-300">Аксессуар</div>
+              <div className="flex flex-wrap gap-1.5">
+                {AVATAR_ACCESSORY_OPTIONS.map((acc) => {
+                  const active = settings.agentAvatarAccessory === acc.id
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      data-testid={`avatar-acc-${acc.id}`}
+                      onClick={() => void updateSettings({ agentAvatarAccessory: acc.id })}
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold border active:scale-95 transition-all ${
+                        active
+                          ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45'
+                          : 'bg-white/5 text-zinc-300 border-white/10 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      {acc.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 1.8 Built-in Offline Anime Voice Pack (Zero-config, 0% idle CPU) */}
+      <div
+        data-testid="agent-voice-section"
+        className="border-t border-white/10 pt-4 flex flex-col gap-3.5"
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 font-semibold text-sm text-white">
+            <Volume2 size={16} className="text-[#00F5D4]" /> Озвучка голосом
+          </div>
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold border inline-flex items-center gap-1 bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+            Встроенный офлайн-голос · 0% CPU
+          </span>
+        </div>
+
+        <div className="rounded-2xl bg-black/35 border border-white/10 p-3.5 flex flex-col gap-3.5">
+          {/* Master Voice Enable Toggle */}
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <div className="text-xs font-semibold text-white">Озвучка голосом</div>
+              <div className="text-[11px] text-zinc-400 mt-0.5">
+                Живые реплики Агента Волна для команд плеера и реакций в чате — работает офлайн из коробки
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.agentVoiceEnabled}
+              data-testid="agent-voice-enabled-toggle"
+              onClick={() => {
+                const next = !settings.agentVoiceEnabled
+                if (!next) stopAgentSpeaking()
+                void updateSettings({ agentVoiceEnabled: next })
+              }}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 active:scale-95 transition-all ${
+                settings.agentVoiceEnabled
+                  ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/45'
+                  : 'bg-white/5 text-zinc-400 border-white/15 hover:text-white'
+              }`}
+            >
+              {settings.agentVoiceEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+              {settings.agentVoiceEnabled ? 'Включена' : 'Выключена'}
+            </button>
+          </div>
+
+          {/* Voice Volume Slider + Preview Button */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-white/10">
+            <div className="flex-1 flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-zinc-300 font-semibold">Громкость голоса</span>
+                <span className="text-[#00F5D4] font-bold tabular-nums">
+                  {Math.round(settings.agentVoiceVolume * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                step={5}
+                data-testid="agent-voice-volume-slider"
+                value={Math.round(settings.agentVoiceVolume * 100)}
+                aria-label="Громкость голоса"
+                onChange={(e) => void updateSettings({ agentVoiceVolume: Number(e.target.value) / 100 })}
+                className="w-full accent-[#00F5D4] cursor-pointer"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {agentBus.state === 'speaking' ? (
+                <button
+                  type="button"
+                  data-testid="agent-tts-stop-btn"
+                  onClick={stopAgentSpeaking}
+                  className="px-3.5 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-200 text-[11px] font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                >
+                  <Square size={11} className="fill-current" /> Стоп
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={ttsPreviewBusy}
+                  data-testid="agent-tts-preview-btn"
+                  onClick={async () => {
+                    setTtsPreviewBusy(true)
+                    try {
+                      await previewAgentVoice()
+                    } finally {
+                      setTtsPreviewBusy(false)
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#00F5D4]/15 hover:bg-[#00F5D4]/25 border border-[#00F5D4]/35 text-[#00F5D4] text-[11px] font-bold disabled:opacity-40 flex items-center gap-1.5 active:scale-95 transition-all"
+                >
+                  {ttsPreviewBusy ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Play size={11} className="fill-current" />
+                  )}
+                  Проверить голос
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

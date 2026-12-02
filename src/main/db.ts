@@ -24,6 +24,9 @@ import type {
 import { sanitizeCustomCharacter, sanitizeUserName } from '../shared/agent/personas'
 import {
   DEFAULT_AGENT_HOTKEY,
+  normalizeAgentAvatarAccessory,
+  normalizeAgentAvatarEyes,
+  normalizeAgentAvatarHair,
   normalizeAgentPersona,
   normalizeAgentTalkativeness
 } from '../shared/agent/types'
@@ -1590,6 +1593,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   agentCustomPrompt: '',
   agentHotkey: DEFAULT_AGENT_HOTKEY,
   agentSttIdleUnloadMin: 4,
+  agentVoiceEnabled: true,
+  agentVoiceVolume: 0.9,
+  agentAvatarHair: 'neon_cyan',
+  agentAvatarEyes: 'cyan',
+  agentAvatarAccessory: 'headphones',
   discordRpcEnabled: true,
   autoGainEnabled: true,
   autoGainLevel: 'standard',
@@ -1717,6 +1725,14 @@ export function getSettings(): AppSettings {
         1,
         Math.min(10, Math.round(Number(parsed.agentSttIdleUnloadMin ?? DEFAULT_SETTINGS.agentSttIdleUnloadMin)))
       ),
+      agentVoiceEnabled: parsed.agentVoiceEnabled ?? DEFAULT_SETTINGS.agentVoiceEnabled,
+      agentVoiceVolume: Math.max(
+        0.05,
+        Math.min(1, Math.round(Number(parsed.agentVoiceVolume ?? DEFAULT_SETTINGS.agentVoiceVolume) * 100) / 100)
+      ),
+      agentAvatarHair: normalizeAgentAvatarHair(parsed.agentAvatarHair),
+      agentAvatarEyes: normalizeAgentAvatarEyes(parsed.agentAvatarEyes),
+      agentAvatarAccessory: normalizeAgentAvatarAccessory(parsed.agentAvatarAccessory),
       discordRpcEnabled: parsed.discordRpcEnabled ?? DEFAULT_SETTINGS.discordRpcEnabled,
       autoGainEnabled: parsed.autoGainEnabled ?? DEFAULT_SETTINGS.autoGainEnabled,
       autoGainLevel:
@@ -1820,6 +1836,19 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
       typeof patch.agentSttIdleUnloadMin === 'number' && Number.isFinite(patch.agentSttIdleUnloadMin)
         ? Math.max(1, Math.min(10, Math.round(patch.agentSttIdleUnloadMin)))
         : cur.agentSttIdleUnloadMin,
+    agentVoiceEnabled: patch.agentVoiceEnabled ?? cur.agentVoiceEnabled,
+    agentVoiceVolume:
+      typeof patch.agentVoiceVolume === 'number' && Number.isFinite(patch.agentVoiceVolume)
+        ? Math.max(0.05, Math.min(1, Math.round(patch.agentVoiceVolume * 100) / 100))
+        : cur.agentVoiceVolume,
+    agentAvatarHair:
+      patch.agentAvatarHair !== undefined ? normalizeAgentAvatarHair(patch.agentAvatarHair) : cur.agentAvatarHair,
+    agentAvatarEyes:
+      patch.agentAvatarEyes !== undefined ? normalizeAgentAvatarEyes(patch.agentAvatarEyes) : cur.agentAvatarEyes,
+    agentAvatarAccessory:
+      patch.agentAvatarAccessory !== undefined
+        ? normalizeAgentAvatarAccessory(patch.agentAvatarAccessory)
+        : cur.agentAvatarAccessory,
     discordRpcEnabled: patch.discordRpcEnabled ?? cur.discordRpcEnabled,
     autoGainEnabled: patch.autoGainEnabled ?? cur.autoGainEnabled,
     autoGainLevel: patch.autoGainLevel ?? cur.autoGainLevel,
@@ -1870,7 +1899,11 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     gameModeEnabled: patch.gameModeEnabled ?? cur.gameModeEnabled,
     suspendGraphicsInBackground: patch.suspendGraphicsInBackground ?? cur.suspendGraphicsInBackground
   }
-  const { aiDjHasKey: _has, aiDjKeyMasked: _mask, ...safeToStore } = next
+  const {
+    aiDjHasKey: _has,
+    aiDjKeyMasked: _mask,
+    ...safeToStore
+  } = next
   db()
     .prepare("INSERT INTO settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(JSON.stringify(safeToStore))

@@ -75,11 +75,25 @@ import {
   type AgentEmotion,
   type AgentHotkeyStatus,
   type AgentPlayerContext,
-  type AgentSttStatus
+  type AgentSttStatus,
+  type AgentTtsStatus
 } from '../../shared/agent/types'
 import { executeAgentActions } from './agent/actionExecutor'
 import { emitAgentReply, setAgentLifecycleState } from './agent/agentBus'
-import { bindVoiceCaptureEvents, startVoiceCapture, stopVoiceCapture, isVoiceListening } from './agent/voiceCapture'
+import {
+  initAgentTtsInterceptor,
+  isTtsSpeaking,
+  speakAgentCueNow,
+  stopSpeaking
+} from './agent/ttsPlayer'
+import {
+  bindVoiceCaptureEvents,
+  isVoiceListening,
+  isVoiceStarting,
+  startVoiceCapture,
+  stopVoiceCapture
+} from './agent/voiceCapture'
+import { NEW_YEAR_GREETING_EVENT } from './utils/newYearEvent'
 
 import {
   computeTasteCompatibility,
@@ -199,6 +213,7 @@ interface State {
   agentMessages: AgentChatMessage[]
   agentBusy: boolean
   agentSttStatus: AgentSttStatus | null
+  agentTtsStatus: AgentTtsStatus | null
   agentHotkeyStatus: AgentHotkeyStatus | null
   agentInterTrackBanner: { text: string; emotion: AgentEmotion } | null
   djSpeaking: boolean
@@ -369,8 +384,11 @@ interface State {
   sendAgentMessage(text: string, intent?: 'auto' | 'album'): Promise<void>
   clearAgentChat(): void
   toggleAgentVoice(): Promise<void>
+  stopAgentSpeaking(): void
+  previewAgentVoice(): Promise<void>
   refreshAgentSttStatus(): Promise<void>
   unloadAgentStt(): Promise<void>
+  refreshAgentTtsStatus(): Promise<void>
   setAgentHotkey(accelerator: string): Promise<AgentHotkeyStatus>
   applyAgentWaveTracks(tracks: Track[], mode: 'replace_next' | 'append'): void
   dismissAgentInterTrackBanner(): void
@@ -478,7 +496,9 @@ let artistPageAbort: AbortController | null = null
 let artistMoreAbort: AbortController | null = null
 let djTracksCounter = 0
 let agentInterTrackCounter = 0
+let agentInterTrackLastAt = 0
 let agentInterTrackTimer: ReturnType<typeof setTimeout> | undefined
+const AGENT_INTER_TRACK_COOLDOWN_MS = 20_000
 let djSpeechSeq = 0
 let pendingAfterDjSpeech: (() => void) | null = null
 let djIntroTimer: ReturnType<typeof setTimeout> | undefined
@@ -1139,12 +1159,22 @@ export const useStore = create<State>((set, get) => {
       }
     }
 
-    // Zero-CPU local text remark between tracks controlled by agentTalkativeness
+    // Zero-CPU local remark between tracks controlled by agentTalkativeness (voiced via TTS if enabled)
     const talkInterval = TALKATIVENESS_INTERVALS[s.settings.agentTalkativeness] ?? 0
-    if (talkInterval > 0 && prevTrack && prevTrack.id !== t.id) {
+    if (
+      talkInterval > 0 &&
+      prevTrack &&
+      prevTrack.id !== t.id &&
+      !isVoiceListening() &&
+      !isVoiceStarting() &&
+      !isTtsSpeaking()
+    ) {
       agentInterTrackCounter++
-      if (agentInterTrackCounter >= talkInterval) {
+      const now = Date.now()
+      const cooldownReady = now - agentInterTrackLastAt >= AGENT_INTER_TRACK_COOLDOWN_MS
+      if (agentInterTrackCounter >= talkInterval && cooldownReady) {
         agentInterTrackCounter = 0
+        agentInterTrackLastAt = now
         const quip = pickInterTrackQuip(s.settings.agentPersona, t, s.settings.agentUserName)
         clearTimeout(agentInterTrackTimer)
         set({ agentInterTrackBanner: { text: quip.replyText, emotion: quip.emotion } })
@@ -1153,11 +1183,12 @@ export const useStore = create<State>((set, get) => {
           emotion: quip.emotion,
           actions: [],
           source: 'inter_track',
-          timestamp: Date.now()
+          voiceCueKey: 'between_tracks',
+          timestamp: now
         })
         agentInterTrackTimer = setTimeout(() => {
           set({ agentInterTrackBanner: null })
-        }, 5500)
+        }, s.settings.agentVoiceEnabled ? 9500 : 5500)
       }
     }
   }
@@ -1559,6 +1590,7 @@ export const useStore = create<State>((set, get) => {
     agentMessages: [],
     agentBusy: false,
     agentSttStatus: null,
+    agentTtsStatus: null,
     agentHotkeyStatus: null,
     agentInterTrackBanner: null,
     djSpeaking: false,
@@ -1601,6 +1633,11 @@ export const useStore = create<State>((set, get) => {
       agentCustomPrompt: '',
       agentHotkey: DEFAULT_AGENT_HOTKEY,
       agentSttIdleUnloadMin: 4,
+      agentVoiceEnabled: true,
+      agentVoiceVolume: 0.9,
+      agentAvatarHair: 'neon_cyan',
+      agentAvatarEyes: 'cyan',
+      agentAvatarAccessory: 'headphones',
       discordRpcEnabled: true,
       autoGainEnabled: true,
       autoGainLevel: 'standard',
@@ -2561,6 +2598,35 @@ export const useStore = create<State>((set, get) => {
         window.api.onAgentHotkey(() => {
           void get().toggleAgentVoice()
         })
+        initAgentTtsInterceptor(() => get().settings)
+        window.addEventListener(NEW_YEAR_GREETING_EVENT, (ev: Event) => {
+          const detail = (ev as CustomEvent<{ text?: string; year?: number }>).detail
+          const greetingText = (detail?.text || '').trim()
+          if (!greetingText) return
+          const persona = get().settings.agentPersona
+          const msg: AgentChatMessage = {
+            id: `ny-${Date.now()}`,
+            role: 'agent',
+            text: greetingText,
+            persona,
+            emotion: 'happy',
+            source: 'local',
+            timestamp: Date.now()
+          }
+          set((st) => ({
+            djChatOpen: true,
+            djChatFocusSeq: st.djChatFocusSeq + 1,
+            agentMessages: [...st.agentMessages, msg]
+          }))
+          void emitAgentReply({
+            replyText: greetingText,
+            emotion: 'happy',
+            actions: [],
+            source: 'local',
+            voiceCueKey: 'new_year_greeting',
+            timestamp: Date.now()
+          })
+        })
         bindVoiceCaptureEvents({
           onTranscript: (text) => {
             void get().sendAgentMessage(text, 'auto')
@@ -2574,10 +2640,12 @@ export const useStore = create<State>((set, get) => {
         })
         void Promise.all([
           window.api.agentSttStatus().catch(() => null),
+          window.api.agentTtsStatus().catch(() => null),
           window.api.agentHotkeyStatus().catch(() => null)
-        ]).then(([sttSt, hkSt]) => {
+        ]).then(([sttSt, ttsSt, hkSt]) => {
           set({
             ...(sttSt ? { agentSttStatus: sttSt } : {}),
+            ...(ttsSt ? { agentTtsStatus: ttsSt } : {}),
             ...(hkSt ? { agentHotkeyStatus: hkSt } : {})
           })
         })
@@ -2961,45 +3029,14 @@ export const useStore = create<State>((set, get) => {
     previewDjVoice: async (voice) => {
       if (voice === 'off') {
         cancelDjSpeech(false)
+        stopSpeaking()
         return
       }
       if (get().djVoicePreviewBusy) return
       cancelDjSpeech(false)
-
-      const preset =
-        voice === 'svetlana'
-          ? {
-              edgeVoice: 'ru-RU-SvetlanaNeural',
-              rate: '+3%',
-              text: 'Привет! Ты в эфире Wave. Подобрала для тебя атмосферную музыку — приятного прослушивания.'
-            }
-          : {
-              edgeVoice: 'ru-RU-DmitryNeural',
-              rate: '+5%',
-              text: 'Привет! Это прямой эфир Wave. Настраиваю идеальную волну под твоё настроение — погнали!'
-            }
-
       set({ djVoicePreviewBusy: true })
       try {
-        const res = await window.api.tts.synthesize({
-          text: preset.text,
-          voice: preset.edgeVoice,
-          rate: preset.rate
-        })
-        if (!res.ok || (!res.audio && !res.audioDataUrl)) {
-          get().notify('Не удалось синтезировать голос (Edge Neural TTS недоступен или нет сети)')
-          return
-        }
-        speakWithDucking({
-          text: preset.text,
-          audio: res.audio,
-          audioDataUrl: res.audioDataUrl,
-          voice,
-          persona: get().settings.aiDjPersona,
-          engine: 'edge-tts'
-        })
-      } catch {
-        get().notify('Не удалось синтезировать голос — проверьте подключение к интернету')
+        await get().previewAgentVoice()
       } finally {
         set({ djVoicePreviewBusy: false })
       }
@@ -3193,9 +3230,33 @@ export const useStore = create<State>((set, get) => {
       try {
         const st = await window.api.agentSttUnload()
         set({ agentSttStatus: st })
-        get().notify('Голосовые модели выгружены из RAM (0% CPU)')
+        get().notify('Модели распознавания выгружены из RAM (0% CPU)')
       } catch {
         /* ignore */
+      }
+    },
+
+    refreshAgentTtsStatus: async () => {
+      try {
+        const st = await window.api.agentTtsStatus()
+        set({ agentTtsStatus: st })
+      } catch {
+        /* ignore */
+      }
+    },
+
+    stopAgentSpeaking: () => {
+      stopSpeaking()
+    },
+
+    previewAgentVoice: async () => {
+      const s = get()
+      const isTsundere = s.settings.agentPersona === 'tsundere'
+      const outcome = await speakAgentCueNow('greeting', isTsundere ? 'tsundere' : 'happy', {
+        force: true
+      })
+      if (!outcome.ok) {
+        get().notify(outcome.error || 'Файлы встроенного войс-пака ещё не сгенерированы')
       }
     },
 
@@ -3212,6 +3273,7 @@ export const useStore = create<State>((set, get) => {
     },
 
     toggleAgentVoice: async () => {
+      stopSpeaking()
       if (isVoiceListening()) {
         await stopVoiceCapture()
         return
@@ -3250,6 +3312,8 @@ export const useStore = create<State>((set, get) => {
     sendAgentMessage: async (rawText, intent = 'auto') => {
       const clean = (rawText || '').trim().slice(0, 400)
       if (!clean || get().agentBusy) return
+      // Cancel any currently playing voice reply so the new request responds cleanly
+      stopSpeaking()
       const s = get()
       const persona = s.settings.agentPersona
 
@@ -3282,11 +3346,13 @@ export const useStore = create<State>((set, get) => {
             timestamp: Date.now()
           }
           set((st) => ({ agentMessages: [...st.agentMessages, agentMsg] }))
+          const voiceCueKey = localHit.voiceCueKey ?? execRes.voiceCueKey
           await emitAgentReply({
             replyText,
             emotion: localHit.emotion,
             actions: execRes.executed,
             source: 'local',
+            ...(voiceCueKey ? { voiceCueKey } : {}),
             timestamp: Date.now()
           })
           return
@@ -3386,11 +3452,18 @@ export const useStore = create<State>((set, get) => {
           openSettingsCta: res.openSettingsCta
         }
         set((st) => ({ agentMessages: [...st.agentMessages, agentMsg] }))
+        const cloudVoiceCueKey =
+          res.source === 'offline_fallback'
+            ? ('error_generic' as const)
+            : execRes.executed.length === 1 && !res.tracks?.length && !res.album
+              ? execRes.voiceCueKey
+              : undefined
         await emitAgentReply({
           replyText: res.replyText,
           emotion: res.emotion,
           actions: execRes.executed,
           source: res.source,
+          ...(cloudVoiceCueKey ? { voiceCueKey: cloudVoiceCueKey } : {}),
           timestamp: Date.now()
         })
       } catch (err) {

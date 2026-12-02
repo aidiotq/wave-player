@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Ban, Mic, RotateCcw, SkipForward, Sparkles, X } from 'lucide-react'
+import { Ban, Mic, RotateCcw, SkipForward, Sparkles, Square, X } from 'lucide-react'
 import { extractAmbientColors } from './ambient'
+import { AgentAvatar } from './agent/AgentAvatar'
 import { AgentWaveDrawer } from './agent/AgentWaveDrawer'
 import { getAgentStateSnapshot, subscribeAgentState } from './agent/agentBus'
 import { CustomBackground, JamPanel, LyricsView, PlayerBar, PlayingBars, Sidebar, TitleBar } from './components'
@@ -26,6 +27,8 @@ export default function App() {
   const agentInterTrackBanner = useStore((s) => s.agentInterTrackBanner)
   const dismissAgentInterTrackBanner = useStore((s) => s.dismissAgentInterTrackBanner)
   const toggleAgentVoice = useStore((s) => s.toggleAgentVoice)
+  const stopAgentSpeaking = useStore((s) => s.stopAgentSpeaking)
+  const djChatOpen = useStore((s) => s.djChatOpen)
   const agentBusState = useSyncExternalStore(subscribeAgentState, getAgentStateSnapshot, getAgentStateSnapshot)
   const dislikePrompt = useStore((s) => s.dislikePrompt)
   const blacklistDislikedArtist = useStore((s) => s.blacklistDislikedArtist)
@@ -239,7 +242,46 @@ export default function App() {
         </div>
       )}
 
-      {agentBusState.state !== 'listening' && !djSpeaking && agentInterTrackBanner && (
+      {agentBusState.state === 'speaking' && !djChatOpen && !djSpeaking && (
+        <div
+          data-testid="agent-speaking-pill"
+          className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/95 backdrop-blur-2xl border border-[#00F5D4]/45 text-white px-3.5 py-2 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AgentAvatar
+              state={agentBusState.state}
+              emotion={agentBusState.emotion}
+              hairPalette={settings.agentAvatarHair}
+              eyeColor={settings.agentAvatarEyes}
+              accessory={settings.agentAvatarAccessory}
+              size={38}
+              active={!windowHidden}
+              windowHidden={windowHidden}
+              testId="agent-avatar-pill"
+            />
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[#00F5D4]">
+                Говорит Агент Волна
+              </div>
+              <div className="text-xs text-white/95 line-clamp-2">
+                {agentBusState.lastReplyText || agentInterTrackBanner?.text || 'Озвучиваю ответ…'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={stopAgentSpeaking}
+            className="px-2.5 py-1 rounded-xl bg-white/10 hover:bg-rose-500/35 text-zinc-100 border border-white/15 text-xs font-bold inline-flex items-center gap-1 shrink-0 active:scale-95 transition-all"
+          >
+            <Square size={10} className="fill-current" /> Стоп
+          </button>
+        </div>
+      )}
+
+      {agentBusState.state !== 'listening' &&
+        !(agentBusState.state === 'speaking' && !djChatOpen) &&
+        !djSpeaking &&
+        agentInterTrackBanner && (
         <div
           data-testid="agent-intertrack-banner"
           className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/92 backdrop-blur-2xl border border-[#00F5D4]/35 text-white px-4 py-2.5 rounded-2xl shadow-2xl z-40 flex items-center justify-between gap-3"

@@ -70,6 +70,8 @@ import {
   deleteLocalPlaylist,
   deleteTrackBookmark,
   deleteTrackMoment,
+  exportLocalPlaylistsForCloud,
+  exportWaveTasteProfile,
   followArtist,
   getLocalPlaylistById,
   getLocalPlaylistTracks,
@@ -79,13 +81,19 @@ import {
   hydrateTracks,
   likeTracksBatch,
   listAllTrackBookmarks,
+  listAllTrackMoments,
   listFollowedArtists,
+  listLikedTracks,
   listLocalPlaylists,
   listRecentRadios,
   listTrackBookmarks,
   listTrackMoments,
   listWaveBlacklist,
   mergeCloudBookmarks,
+  mergeCloudLikes,
+  mergeCloudMoments,
+  mergeCloudPlaylists,
+  mergeCloudTasteProfile,
   recordDjPlayedTrack,
   recordWaveRecentTrack,
   removeTrackFromLocalPlaylist,
@@ -100,6 +108,7 @@ import {
   upsertDaylistPlaylist,
   upsertTracks
 } from './db'
+import { authStorageGet, authStorageRemove, authStorageSet } from './authStorage'
 import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { scanFolder, coversDir } from './scanner'
@@ -1907,6 +1916,7 @@ function registerIpc(): void {
   })
   h('mergeCloudBookmarks', (items: CloudBookmarkInput[]) => mergeCloudBookmarks(items))
   h('listMoments', (trackKey: string) => listTrackMoments(String(trackKey ?? '').slice(0, 240)))
+  h('listAllMoments', () => listAllTrackMoments())
   h('addMoment', (trackKey: string, startSec: number, endSec: number, label?: string, maxDuration?: number) =>
     addTrackMoment(
       String(trackKey ?? '').slice(0, 240),
@@ -1920,6 +1930,22 @@ function registerIpc(): void {
     const cleanId = Math.round(Number(id) || 0)
     if (cleanId > 0) deleteTrackMoment(cleanId)
   })
+  h('mergeCloudMoments', (items: import('../shared/types').CloudMomentInput[]) =>
+    mergeCloudMoments(Array.isArray(items) ? items : [])
+  )
+  h('listLikedTracks', () => listLikedTracks())
+  h('mergeCloudLikes', (tracks: Track[]) => mergeCloudLikes(sanitizeRendererTracks(Array.isArray(tracks) ? tracks : [])))
+  h('exportPlaylistsForCloud', () => exportLocalPlaylistsForCloud())
+  h('mergeCloudPlaylists', (items: import('../shared/types').CloudPlaylistPayload[]) =>
+    mergeCloudPlaylists(Array.isArray(items) ? items : [])
+  )
+  h('exportTasteProfile', () => exportWaveTasteProfile())
+  h('mergeCloudTasteProfile', (profile: import('../shared/types').CloudTasteProfilePayload) =>
+    mergeCloudTasteProfile(profile)
+  )
+  h('authStorageGet', (key: string) => authStorageGet(key))
+  h('authStorageSet', (key: string, value: string) => authStorageSet(key, value))
+  h('authStorageRemove', (key: string) => authStorageRemove(key))
   h('setCompact', (enabled: boolean) => {
     if (enabled) openMiniPlayer()
     else closeMiniPlayer(true)

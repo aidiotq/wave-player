@@ -26,6 +26,7 @@ yandex-auth.bin
 soundcloud-auth.bin
 ai-dj-key.bin
 anime-tts-key.bin
+wave-auth-session.bin
 supabase/.temp/
 supabase/.branches/
 

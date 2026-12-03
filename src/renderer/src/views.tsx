@@ -56,6 +56,7 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  WifiOff,
   X,
   Zap
 } from 'lucide-react'
@@ -3475,9 +3476,11 @@ export function SettingsView() {
     loginSoundCloud,
     logoutSoundCloud,
     social,
+    cloudSync,
     setAuthModalOpen,
     setUnlockModalOpen,
     waveSignOut,
+    syncCloudNow,
     waveBlacklist,
     removeFromBlacklist,
     refreshBlacklist,
@@ -4352,34 +4355,89 @@ export function SettingsView() {
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-black/35 border border-[#00F5D4]/20">
-          <div>
-            <div className="font-semibold text-sm text-[#00F5D4]">Wave Player Cloud (Supabase)</div>
-            <div className="text-xs text-zinc-400">
-              {social.profile
-                ? `Вы вошли как @${social.profile.username}${social.email ? ` (${social.email})` : ''} · ${
-                    social.profile.tgSubscribed
-                      ? 'Подписка на @aidiotq подтверждена'
-                      : 'Требуется подтверждение подписки на @aidiotq'
-                  }`
-                : 'Обязателен для разблокировки Spotify / Яндекс / SoundCloud, облачной привязки, закладок, друзей и Jam'}
+        <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-black/35 border border-[#00F5D4]/20">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-sm text-[#00F5D4]">Wave Player Cloud (Supabase)</span>
+                {social.profile && social.emailConfirmed && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 text-[10px] font-semibold">
+                    <CheckCircle2 size={11} /> Почта подтверждена
+                  </span>
+                )}
+                {social.profile && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                      cloudSync.status === 'offline'
+                        ? 'bg-zinc-500/15 text-zinc-300 border-white/15'
+                        : cloudSync.status === 'error'
+                          ? 'bg-rose-500/15 text-rose-300 border-rose-400/30'
+                          : cloudSync.status === 'syncing'
+                            ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/30'
+                            : 'bg-accent/15 text-accent border-accent/30'
+                    }`}
+                  >
+                    {cloudSync.status === 'syncing' ? (
+                      <>
+                        <Loader2 size={10} className="animate-spin" /> Синхронизация…
+                      </>
+                    ) : cloudSync.status === 'offline' ? (
+                      <>
+                        <WifiOff size={10} /> Офлайн
+                      </>
+                    ) : cloudSync.status === 'error' ? (
+                      'Ошибка синхронизации'
+                    ) : (
+                      <>
+                        <Check size={10} /> Синхронизировано
+                        {cloudSync.lastSyncedAt
+                          ? ` · ${new Date(cloudSync.lastSyncedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+                          : ''}
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                {social.profile
+                  ? `Вы вошли как @${social.profile.username}${social.email ? ` (${social.email})` : ''} · ${
+                      social.profile.tgSubscribed
+                        ? 'Подписка на @aidiotq подтверждена'
+                        : 'Требуется подтверждение подписки на @aidiotq'
+                    }`
+                  : 'Облачная синхронизация лайков, плейлистов, моментов, сервисов, друзей и Jam. Работает и в гостевом режиме.'}
+              </div>
             </div>
+            {social.profile ? (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={cloudSync.status === 'syncing'}
+                  onClick={() => void syncCloudNow()}
+                  className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#00F5D4]/15 hover:bg-[#00F5D4]/25 text-[#00F5D4] border border-[#00F5D4]/30 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
+                  title="Принудительно синхронизировать лайки, плейлисты, моменты и настройки"
+                >
+                  <RefreshCw size={12} className={cloudSync.status === 'syncing' ? 'animate-spin' : ''} />
+                  Синхронизировать
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void waveSignOut()}
+                  className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
+                >
+                  Выйти
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="px-4 py-1.5 rounded-full text-xs font-bold bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black active:scale-95 transition-all shrink-0"
+              >
+                Войти
+              </button>
+            )}
           </div>
-          {social.profile ? (
-            <button
-              onClick={() => void waveSignOut()}
-              className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
-            >
-              Выйти
-            </button>
-          ) : (
-            <button
-              onClick={() => setAuthModalOpen(true)}
-              className="px-4 py-1.5 rounded-full text-xs font-bold bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black active:scale-95 transition-all shrink-0"
-            >
-              Войти
-            </button>
-          )}
         </div>
 
         <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-black/35 border border-white/10">

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  ArrowLeft,
   Check,
   CheckCircle2,
   Download,
@@ -73,27 +74,182 @@ export function UserAvatar({
 }
 
 export function WaveAuthModal() {
-  const { authModalOpen, setAuthModalOpen, social, waveSignIn, waveSignUp } = useStore()
+  const { authModalOpen, setAuthModalOpen, social, waveSignIn, waveSignUp, waveVerifyOtp, waveResendOtp } = useStore()
   const [tab, setTab] = useState<'login' | 'register'>('login')
+  const [step, setStep] = useState<'form' | 'otp'>('form')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [username, setUsername] = useState('')
+  const [pendingEmail, setPendingEmail] = useState('')
+  const [pendingUsername, setPendingUsername] = useState('')
+  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', ''])
+  const [resendCooldown, setResendCooldown] = useState(0)
+  const [infoMsg, setInfoMsg] = useState('')
   const [err, setErr] = useState('')
+  const otpRefs = useRef<(HTMLInputElement | null)[]>([])
+
+  // 1s resend countdown runs ONLY while modal is open on the OTP step with cooldown > 0 (0% CPU in idle)
+  useEffect(() => {
+    if (!authModalOpen || step !== 'otp' || resendCooldown <= 0) return
+    const id = setTimeout(() => {
+      setResendCooldown((prev) => Math.max(0, prev - 1))
+    }, 1000)
+    return () => clearTimeout(id)
+  }, [authModalOpen, step, resendCooldown])
+
+  useEffect(() => {
+    if (authModalOpen && step === 'otp') {
+      const id = setTimeout(() => otpRefs.current[0]?.focus(), 40)
+      return () => clearTimeout(id)
+    }
+    return undefined
+  }, [authModalOpen, step])
+
+  const closeModal = (): void => {
+    setAuthModalOpen(false)
+    setStep('form')
+    setErr('')
+    setInfoMsg('')
+    setOtpDigits(['', '', '', '', '', ''])
+    setResendCooldown(0)
+  }
 
   if (!authModalOpen) return null
 
-  const submit = async (e: React.FormEvent): Promise<void> => {
+  const submitForm = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
     setErr('')
+    setInfoMsg('')
     try {
       if (tab === 'login') {
-        await waveSignIn(email, password)
+        const res = await waveSignIn(email, password)
+        if (res.needsEmailConfirmation) {
+          setPendingEmail(res.email)
+          setPendingUsername('')
+          setOtpDigits(['', '', '', '', '', ''])
+          setStep('otp')
+          setResendCooldown(0)
+          setInfoMsg('Почта ещё не подтверждена. Введите 6-значный код из письма или запросите новый.')
+          return
+        }
       } else {
-        await waveSignUp(email, password, username)
+        const res = await waveSignUp(email, password, username)
+        if (res.needsEmailConfirmation) {
+          setPendingEmail(res.email)
+          setPendingUsername(res.username ?? username)
+          setOtpDigits(['', '', '', '', '', ''])
+          setStep('otp')
+          setResendCooldown(60)
+          setInfoMsg('Мы отправили 6-значный код подтверждения на вашу почту.')
+          return
+        }
       }
       setEmail('')
       setPassword('')
       setUsername('')
+      setStep('form')
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const verifyCode = async (codeOverride?: string): Promise<void> => {
+    const code = (codeOverride ?? otpDigits.join('')).replace(/\D/g, '').slice(0, 6)
+    if (code.length !== 6) {
+      setErr('Введите все 6 цифр кода из письма')
+      return
+    }
+    setErr('')
+    try {
+      await waveVerifyOtp(pendingEmail, code, pendingUsername || undefined)
+      setEmail('')
+      setPassword('')
+      setUsername('')
+      setPendingEmail('')
+      setPendingUsername('')
+      setOtpDigits(['', '', '', '', '', ''])
+      setStep('form')
+      setResendCooldown(0)
+      setInfoMsg('')
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const handleOtpChange = (idx: number, raw: string): void => {
+    setErr('')
+    const digits = raw.replace(/\D/g, '')
+    if (!digits) {
+      setOtpDigits((prev) => {
+        const next = [...prev]
+        next[idx] = ''
+        return next
+      })
+      return
+    }
+    if (digits.length > 1) {
+      // Handle full-code paste or autofill into any cell
+      const next = ['', '', '', '', '', '']
+      const slice = digits.slice(0, 6)
+      for (let i = 0; i < slice.length; i++) next[i] = slice[i]
+      setOtpDigits(next)
+      const focusIdx = Math.min(5, slice.length)
+      otpRefs.current[focusIdx]?.focus()
+      if (slice.length === 6) {
+        void verifyCode(slice)
+      }
+      return
+    }
+    setOtpDigits((prev) => {
+      const next = [...prev]
+      next[idx] = digits[0]
+      return next
+    })
+    if (idx < 5) {
+      otpRefs.current[idx + 1]?.focus()
+    }
+  }
+
+  const handleOtpKeyDown = (idx: number, e: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (e.key === 'Backspace' && !otpDigits[idx] && idx > 0) {
+      e.preventDefault()
+      setOtpDigits((prev) => {
+        const next = [...prev]
+        next[idx - 1] = ''
+        return next
+      })
+      otpRefs.current[idx - 1]?.focus()
+    } else if (e.key === 'ArrowLeft' && idx > 0) {
+      e.preventDefault()
+      otpRefs.current[idx - 1]?.focus()
+    } else if (e.key === 'ArrowRight' && idx < 5) {
+      e.preventDefault()
+      otpRefs.current[idx + 1]?.focus()
+    }
+  }
+
+  const handleOtpPaste = (e: React.ClipboardEvent<HTMLInputElement>): void => {
+    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6)
+    if (!pasted) return
+    e.preventDefault()
+    setErr('')
+    const next = ['', '', '', '', '', '']
+    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i]
+    setOtpDigits(next)
+    otpRefs.current[Math.min(5, pasted.length)]?.focus()
+    if (pasted.length === 6) {
+      void verifyCode(pasted)
+    }
+  }
+
+  const handleResend = async (): Promise<void> => {
+    if (resendCooldown > 0 || social.busy) return
+    setErr('')
+    setInfoMsg('')
+    try {
+      await waveResendOtp(pendingEmail)
+      setResendCooldown(60)
+      setInfoMsg('Новый 6-значный код отправлен на вашу почту.')
     } catch (error) {
       setErr(error instanceof Error ? error.message : String(error))
     }
@@ -101,7 +257,7 @@ export function WaveAuthModal() {
 
   return createPortal(
     <div
-      onClick={() => setAuthModalOpen(false)}
+      onClick={closeModal}
       className="fixed inset-0 z-[10000] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
     >
       <div
@@ -110,13 +266,18 @@ export function WaveAuthModal() {
       >
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-xl font-extrabold text-white">Аккаунт Wave Player</h2>
+            <h2 className="text-xl font-extrabold text-white">
+              {step === 'otp' ? 'Подтверждение почты' : 'Аккаунт Wave Player'}
+            </h2>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Облачная привязка Spotify / Яндекс / SoundCloud, закладки, друзья и Jam по разрешению. Вход добровольный.
+              {step === 'otp'
+                ? `Введите 6-значный код, отправленный на ${pendingEmail}`
+                : 'Облачная синхронизация лайков, плейлистов, моментов, сервисов и Jam. Вход добровольный.'}
             </p>
           </div>
           <button
-            onClick={() => setAuthModalOpen(false)}
+            type="button"
+            onClick={closeModal}
             className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white active:scale-95 transition-all"
             title="Закрыть"
           >
@@ -130,100 +291,183 @@ export function WaveAuthModal() {
             Укажите <code className="text-white">SUPABASE_URL</code> и{' '}
             <code className="text-white">SUPABASE_ANON_KEY</code> в{' '}
             <code className="text-white">src/config/supabase.ts</code> (или в <code className="text-white">.env</code>
-            ) и выполните <code className="text-white">supabase_schema.sql</code> в SQL Editor Supabase.
+            ) и выполните миграцию Supabase.
           </div>
         )}
 
-        <div className="flex p-1 rounded-xl bg-black/45 border border-white/10">
-          <button
-            type="button"
-            onClick={() => {
-              setTab('login')
-              setErr('')
+        {step === 'otp' ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void verifyCode()
             }}
-            className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
-              tab === 'login' ? 'bg-white text-black shadow' : 'text-zinc-400 hover:text-white'
-            }`}
+            className="flex flex-col gap-3.5"
           >
-            Вход
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('register')
-              setErr('')
-            }}
-            className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
-              tab === 'register' ? 'bg-white text-black shadow' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Регистрация
-          </button>
-        </div>
+            {infoMsg && (
+              <div className="rounded-xl bg-[#00F5D4]/10 border border-[#00F5D4]/30 px-3.5 py-2.5 text-xs text-[#9efcf0]">
+                {infoMsg}
+              </div>
+            )}
 
-        <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-3">
-          {tab === 'register' && (
             <div>
-              <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
-                Уникальный @username (латиница, цифры, _)
+              <label className="block text-[11px] font-semibold text-zinc-400 mb-2">
+                6-значный код из письма (можно вставить целиком)
               </label>
-              <div className="relative">
-                <span className="absolute left-3.5 top-2.5 text-xs font-bold text-[#00F5D4]">@</span>
-                <input
-                  type="text"
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
-                  placeholder="wave_lover"
-                  className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl pl-7 pr-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
-                />
+              <div className="grid grid-cols-6 gap-2" data-testid="otp-inputs">
+                {otpDigits.map((digit, idx) => (
+                  <input
+                    key={idx}
+                    ref={(el) => {
+                      otpRefs.current[idx] = el
+                    }}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete={idx === 0 ? 'one-time-code' : 'off'}
+                    maxLength={6}
+                    value={digit}
+                    aria-label={`Цифра ${idx + 1}`}
+                    onChange={(e) => handleOtpChange(idx, e.target.value)}
+                    onKeyDown={(e) => handleOtpKeyDown(idx, e)}
+                    onPaste={handleOtpPaste}
+                    className="h-12 w-full text-center text-lg font-extrabold tracking-widest bg-black/50 border border-white/15 focus:border-[#00F5D4] rounded-xl text-white outline-none transition-colors"
+                  />
+                ))}
               </div>
             </div>
-          )}
 
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Email</label>
-            <div className="relative">
-              <Mail size={14} className="absolute left-3.5 top-3 text-zinc-500" />
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl pl-9 pr-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
-              />
+            {err && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+                {err}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={social.busy || otpDigits.join('').length !== 6}
+              className="mt-1 w-full py-2.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-sm hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg"
+            >
+              {social.busy ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+              Подтвердить код
+            </button>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setStep('form')
+                  setErr('')
+                  setInfoMsg('')
+                }}
+                className="text-xs text-zinc-400 hover:text-white flex items-center gap-1 transition-colors"
+              >
+                <ArrowLeft size={13} /> Изменить email
+              </button>
+              <button
+                type="button"
+                disabled={resendCooldown > 0 || social.busy}
+                onClick={() => void handleResend()}
+                className="text-xs font-semibold text-[#00F5D4] hover:brightness-110 disabled:text-zinc-500 disabled:cursor-not-allowed transition-colors"
+              >
+                {resendCooldown > 0
+                  ? `Отправить повторно (${resendCooldown} с)`
+                  : 'Отправить код повторно'}
+              </button>
             </div>
-          </div>
-
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Пароль</label>
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Минимум 6 символов"
-              className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
-            />
-          </div>
-
-          {err && (
-            <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
-              {err}
+          </form>
+        ) : (
+          <>
+            <div className="flex p-1 rounded-xl bg-black/45 border border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('login')
+                  setErr('')
+                }}
+                className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
+                  tab === 'login' ? 'bg-white text-black shadow' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Вход
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('register')
+                  setErr('')
+                }}
+                className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
+                  tab === 'register' ? 'bg-white text-black shadow' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Регистрация
+              </button>
             </div>
-          )}
 
-          <button
-            type="submit"
-            disabled={social.busy || !social.configured}
-            className="mt-1 w-full py-2.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-sm hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg"
-          >
-            {social.busy ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}
-            {tab === 'login' ? 'Войти в аккаунт' : 'Создать аккаунт'}
-          </button>
-        </form>
+            <form onSubmit={(e) => void submitForm(e)} className="flex flex-col gap-3">
+              {tab === 'register' && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
+                    Уникальный @username (латиница, цифры, _)
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3.5 top-2.5 text-xs font-bold text-[#00F5D4]">@</span>
+                    <input
+                      type="text"
+                      required
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
+                      placeholder="wave_lover"
+                      className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl pl-7 pr-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Email</label>
+                <div className="relative">
+                  <Mail size={14} className="absolute left-3.5 top-3 text-zinc-500" />
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl pl-9 pr-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Пароль</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Минимум 6 символов"
+                  className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
+                />
+              </div>
+
+              {err && (
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+                  {err}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={social.busy || !social.configured}
+                className="mt-1 w-full py-2.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-sm hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg"
+              >
+                {social.busy ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}
+                {tab === 'login' ? 'Войти в аккаунт' : 'Создать аккаунт'}
+              </button>
+            </form>
+          </>
+        )}
       </div>
     </div>,
     document.body
@@ -585,8 +829,23 @@ export function FriendsDrawer() {
           </span>
           <div className="min-w-0">
             <div className="font-bold text-sm text-white">Друзья и живой статус</div>
-            <div className="text-[11px] text-zinc-400 truncate">
-              {social.profile ? `@${social.profile.username} · Realtime Presence` : 'Облачный профиль Wave Player'}
+            <div className="text-[11px] text-zinc-400 truncate flex items-center gap-1.5">
+              {social.profile ? (
+                <>
+                  <span>@{social.profile.username}</span>
+                  {social.emailConfirmed && (
+                    <span
+                      className="inline-flex items-center gap-0.5 text-emerald-400 font-semibold"
+                      title="Email подтверждён"
+                    >
+                      <CheckCircle2 size={11} />
+                    </span>
+                  )}
+                  <span>· Realtime Presence</span>
+                </>
+              ) : (
+                'Облачный профиль Wave Player'
+              )}
             </div>
           </div>
         </div>

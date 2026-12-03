@@ -1,5 +1,6 @@
-import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js'
+import { createClient, type RealtimeChannel, type SupabaseClient, type SupportedStorage } from '@supabase/supabase-js'
 import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '../../config/supabase'
+import { cloudSync } from './cloudSync'
 import type {
   CloudBookmarkInput,
   CloudIntegrationRecord,
@@ -20,6 +21,13 @@ export interface WaveProfile {
   tgSubscribed: boolean
   tgUserId?: number | null
   tgVerifiedAt?: string | null
+  plan: string
+}
+
+export interface AuthFlowResult {
+  needsEmailConfirmation: boolean
+  email: string
+  username?: string
 }
 
 export interface FriendPresence {
@@ -132,6 +140,7 @@ export interface SocialState {
   busy: boolean
   userId: string | null
   email: string | null
+  emailConfirmed: boolean
   profile: WaveProfile | null
   friends: FriendEntry[]
   incomingRequests: FriendEntry[]
@@ -244,6 +253,105 @@ function sanitizeHttpUrl(raw: unknown): string {
   return ''
 }
 
+export function translateAuthError(raw: unknown): string {
+  const msg = raw instanceof Error ? raw.message : String(raw ?? '').trim()
+  if (!msg) return 'Не удалось выполнить запрос. Попробуйте ещё раз.'
+  if (/invalid login credentials/i.test(msg)) return 'Неверный email или пароль'
+  if (/email not confirmed/i.test(msg)) return 'Почта ещё не подтверждена — введите 6-значный код из письма'
+  if (/token has expired|otp.*expired|expired/i.test(msg)) return 'Код подтверждения истёк — запросите новый код'
+  if (/invalid.*otp|invalid.*token|token.*invalid|otp.*invalid|unable to verify/i.test(msg)) {
+    return 'Неверный 6-значный код. Проверьте письмо и попробуйте ещё раз.'
+  }
+  if (/rate limit|over_email_send_rate_limit|for security purposes|too many requests|email rate limit/i.test(msg)) {
+    return 'Слишком частые запросы писем — подождите минуту перед повторной отправкой'
+  }
+  if (/user already registered|already been registered/i.test(msg)) {
+    return 'Аккаунт с этим email уже зарегистрирован — попробуйте войти'
+  }
+  if (/password should be at least|weak_password/i.test(msg)) {
+    return 'Пароль должен содержать минимум 6 символов'
+  }
+  if (/unable to validate email|invalid email|email_address_invalid/i.test(msg)) {
+    return 'Введите корректный адрес электронной почты'
+  }
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+    return 'Нет подключения к интернету. Плеер продолжает работать в офлайн-режиме.'
+  }
+  return msg
+}
+
+function createSafeAuthStorage(): SupportedStorage {
+  const hasIpc = (): boolean =>
+    typeof window !== 'undefined' &&
+    typeof window.api?.authStorageGet === 'function' &&
+    typeof window.api?.authStorageSet === 'function' &&
+    typeof window.api?.authStorageRemove === 'function'
+
+  return {
+    getItem: async (key: string): Promise<string | null> => {
+      if (hasIpc()) {
+        try {
+          const encrypted = await window.api.authStorageGet(key)
+          if (encrypted !== null) return encrypted
+          // Seamless one-time migration from legacy plaintext localStorage to Electron safeStorage
+          const legacy = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+          if (legacy !== null) {
+            await window.api.authStorageSet(key, legacy).catch(() => undefined)
+            try {
+              localStorage.removeItem(key)
+            } catch {
+              /* ignore */
+            }
+            return legacy
+          }
+          return null
+        } catch {
+          /* fallback below */
+        }
+      }
+      try {
+        return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+      } catch {
+        return null
+      }
+    },
+    setItem: async (key: string, value: string): Promise<void> => {
+      if (hasIpc()) {
+        try {
+          await window.api.authStorageSet(key, value)
+          try {
+            localStorage.removeItem(key)
+          } catch {
+            /* ignore */
+          }
+          return
+        } catch {
+          /* fallback below */
+        }
+      }
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem(key, value)
+      } catch {
+        /* ignore */
+      }
+    },
+    removeItem: async (key: string): Promise<void> => {
+      if (hasIpc()) {
+        try {
+          await window.api.authStorageRemove(key)
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.removeItem(key)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function mapProfileRow(row: any): WaveProfile {
   const privacy: JamPrivacy =
@@ -255,7 +363,8 @@ function mapProfileRow(row: any): WaveProfile {
     jamPrivacy: privacy,
     tgSubscribed: Boolean(row?.tg_subscribed),
     tgUserId: row?.tg_user_id != null ? Number(row.tg_user_id) : null,
-    tgVerifiedAt: row?.tg_verified_at ? String(row.tg_verified_at) : null
+    tgVerifiedAt: row?.tg_verified_at ? String(row.tg_verified_at) : null,
+    plan: row?.plan ? String(row.plan) : 'free'
   }
 }
 
@@ -267,6 +376,7 @@ class SupabaseSocialManager {
     busy: false,
     userId: null,
     email: null,
+    emailConfirmed: false,
     profile: null,
     friends: [],
     incomingRequests: [],
@@ -362,6 +472,7 @@ class SupabaseSocialManager {
     if (!this.client) {
       this.client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
         auth: {
+          storage: createSafeAuthStorage(),
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: false
@@ -384,6 +495,9 @@ class SupabaseSocialManager {
       this.authSubActive = true
       sb.auth.onAuthStateChange((_event, session) => {
         void window.api.setWaveAuthToken(session?.access_token ?? null).catch(() => undefined)
+        if (session?.user) {
+          this.emit({ emailConfirmed: Boolean(session.user.email_confirmed_at) })
+        }
       })
     }
     try {
@@ -391,7 +505,7 @@ class SupabaseSocialManager {
       void window.api.setWaveAuthToken(data.session?.access_token ?? null).catch(() => undefined)
       const user = data.session?.user
       if (user) {
-        await this.hydrateSignedInUser(user.id, user.email ?? null, false)
+        await this.hydrateSignedInUser(user.id, user.email ?? null, Boolean(user.email_confirmed_at), false)
       }
     } catch {
       /* offline or invalid config — local mode continues unaffected */
@@ -400,15 +514,16 @@ class SupabaseSocialManager {
     }
   }
 
-  async signUp(email: string, password: string, rawUsername: string): Promise<void> {
+  async signUp(email: string, password: string, rawUsername: string): Promise<AuthFlowResult> {
     const sb = this.ensureClient()
     if (!sb) throw new Error('Supabase не настроен (укажите ключи в src/config/supabase.ts)')
 
+    const cleanEmail = email.trim()
     const username = normalizeUsername(rawUsername)
     if (username.length < 3 || username.length > 24) {
       throw new Error('Username должен содержать от 3 до 24 латинских букв, цифр или _')
     }
-    if (!email.trim() || password.length < 6) {
+    if (!cleanEmail || password.length < 6) {
       throw new Error('Введите корректный email и пароль (минимум 6 символов)')
     }
 
@@ -421,17 +536,19 @@ class SupabaseSocialManager {
       }
 
       const { data, error } = await sb.auth.signUp({
-        email: email.trim(),
+        email: cleanEmail,
         password,
         options: { data: { username } }
       })
-      if (error) throw new Error(error.message)
+      if (error) throw new Error(translateAuthError(error))
 
       const user = data.user
       if (!user) throw new Error('Не удалось создать аккаунт')
+      if (Array.isArray(user.identities) && user.identities.length === 0) {
+        throw new Error('Аккаунт с этим email уже зарегистрирован — попробуйте войти')
+      }
       if (!data.session) {
-        this.notify('Аккаунт создан! Подтвердите email (или отключите Confirm email в Supabase Auth) и войдите.')
-        return
+        return { needsEmailConfirmation: true, email: cleanEmail, username }
       }
 
       void window.api.setWaveAuthToken(data.session.access_token).catch(() => undefined)
@@ -450,30 +567,96 @@ class SupabaseSocialManager {
         throw new Error(`Имя @${username} уже занято — выберите другое`)
       }
 
-      await this.hydrateSignedInUser(user.id, user.email ?? null, true)
+      await this.hydrateSignedInUser(user.id, user.email ?? cleanEmail, Boolean(user.email_confirmed_at), true)
       this.notify(`Добро пожаловать в Wave Player, @${username}!`)
+      return { needsEmailConfirmation: false, email: cleanEmail, username }
     } finally {
       this.emit({ busy: false })
     }
   }
 
-  async signIn(email: string, password: string): Promise<void> {
+  async signIn(email: string, password: string): Promise<AuthFlowResult> {
     const sb = this.ensureClient()
     if (!sb) throw new Error('Supabase не настроен (укажите ключи в src/config/supabase.ts)')
 
+    const cleanEmail = email.trim()
     this.emit({ busy: true })
     try {
       const { data, error } = await sb.auth.signInWithPassword({
-        email: email.trim(),
+        email: cleanEmail,
         password
       })
-      if (error) throw new Error(error.message)
+      if (error) {
+        if (/email not confirmed/i.test(error.message) || error.code === 'email_not_confirmed') {
+          return { needsEmailConfirmation: true, email: cleanEmail }
+        }
+        throw new Error(translateAuthError(error))
+      }
       const user = data.user
       if (!user) throw new Error('Не удалось выполнить вход')
       void window.api.setWaveAuthToken(data.session?.access_token ?? null).catch(() => undefined)
 
-      await this.hydrateSignedInUser(user.id, user.email ?? null, true)
+      await this.hydrateSignedInUser(user.id, user.email ?? cleanEmail, Boolean(user.email_confirmed_at), true)
       this.notify(`Вы вошли как @${this.state.profile?.username ?? 'Wave User'}`)
+      return { needsEmailConfirmation: false, email: cleanEmail }
+    } finally {
+      this.emit({ busy: false })
+    }
+  }
+
+  async verifySignupOtp(email: string, rawToken: string, pendingUsername?: string): Promise<void> {
+    const sb = this.ensureClient()
+    if (!sb) throw new Error('Supabase не настроен (укажите ключи в src/config/supabase.ts)')
+
+    const cleanEmail = email.trim()
+    const cleanToken = rawToken.replace(/\D/g, '').slice(0, 6)
+    if (cleanToken.length !== 6) {
+      throw new Error('Введите 6-значный код подтверждения из письма')
+    }
+
+    this.emit({ busy: true })
+    try {
+      const { data, error } = await sb.auth.verifyOtp({
+        email: cleanEmail,
+        token: cleanToken,
+        type: 'signup'
+      })
+      if (error) throw new Error(translateAuthError(error))
+      const user = data.user ?? data.session?.user
+      if (!user) throw new Error('Не удалось подтвердить почту — попробуйте ещё раз')
+      void window.api.setWaveAuthToken(data.session?.access_token ?? null).catch(() => undefined)
+
+      if (pendingUsername) {
+        const cleanU = normalizeUsername(pendingUsername)
+        if (cleanU.length >= 3 && cleanU.length <= 24) {
+          const { data: existing } = await sb.from('profiles').select('id').eq('id', user.id).maybeSingle()
+          if (!existing) {
+            await sb
+              .from('profiles')
+              .upsert({ id: user.id, username: cleanU, avatar_url: '', jam_privacy: 'ask' }, { onConflict: 'id' })
+              .then(() => undefined)
+          }
+        }
+      }
+
+      await this.hydrateSignedInUser(user.id, user.email ?? cleanEmail, true, true)
+      this.notify(`Почта подтверждена! Добро пожаловать, @${this.state.profile?.username ?? 'Wave User'}`)
+    } finally {
+      this.emit({ busy: false })
+    }
+  }
+
+  async resendSignupOtp(email: string): Promise<void> {
+    const sb = this.ensureClient()
+    if (!sb) throw new Error('Supabase не настроен (укажите ключи в src/config/supabase.ts)')
+    const cleanEmail = email.trim()
+    if (!cleanEmail) throw new Error('Укажите email для повторной отправки кода')
+
+    this.emit({ busy: true })
+    try {
+      const { error } = await sb.auth.resend({ type: 'signup', email: cleanEmail })
+      if (error) throw new Error(translateAuthError(error))
+      this.notify('Новый 6-значный код отправлен на почту')
     } finally {
       this.emit({ busy: false })
     }
@@ -481,6 +664,7 @@ class SupabaseSocialManager {
 
   async signOut(): Promise<void> {
     const sb = this.ensureClient()
+    cloudSync.detach()
     await this.teardownRealtime()
     if (sb) {
       await sb.auth.signOut().catch(() => undefined)
@@ -491,6 +675,7 @@ class SupabaseSocialManager {
     this.emit({
       userId: null,
       email: null,
+      emailConfirmed: false,
       profile: null,
       friends: [],
       incomingRequests: [],
@@ -506,7 +691,12 @@ class SupabaseSocialManager {
     this.notify('Вы вышли из аккаунта Wave Player — локальные сессии сервисов очищены')
   }
 
-  private async hydrateSignedInUser(userId: string, email: string | null, announceSync: boolean): Promise<void> {
+  private async hydrateSignedInUser(
+    userId: string,
+    email: string | null,
+    emailConfirmed: boolean,
+    announceSync: boolean
+  ): Promise<void> {
     const sb = this.ensureClient()
     if (!sb) return
 
@@ -523,17 +713,18 @@ class SupabaseSocialManager {
         .single()
       profile = created
         ? mapProfileRow(created)
-        : { id: userId, username: fallbackUsername, avatarUrl: '', jamPrivacy: 'ask', tgSubscribed: false }
+        : { id: userId, username: fallbackUsername, avatarUrl: '', jamPrivacy: 'ask', tgSubscribed: false, plan: 'free' }
     }
 
-    this.emit({ userId, email, profile })
+    this.emit({ userId, email, emailConfirmed, profile })
 
     await Promise.all([
       this.refreshFriendships(),
       this.syncIntegrationsAfterLogin(announceSync),
       this.syncBookmarksAfterLogin(),
       this.refreshSharedPlaylists(),
-      this.syncMyTasteSummary()
+      this.syncMyTasteSummary(),
+      cloudSync.syncOnSignIn(sb, userId)
     ])
     this.setupRealtimeChannels()
   }

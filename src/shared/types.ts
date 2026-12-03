@@ -63,6 +63,7 @@ export interface LocalPlaylist {
   sourceUrl: string
   count: number
   createdAt: number
+  cloudKey?: string
   isDaylist?: boolean
   daylistMeta?: {
     timeOfDay: 'morning' | 'afternoon' | 'evening' | 'night'
@@ -703,6 +704,39 @@ export interface CloudBookmarkInput {
   createdAt: number
 }
 
+export interface CloudMomentInput {
+  trackId: string
+  startSec: number
+  endSec: number
+  label: string
+  updatedAt?: string
+}
+
+export interface CloudPlaylistPayload {
+  clientKey: string
+  title: string
+  description: string
+  coverUrl: string
+  sourceUrl: string
+  tracks: Track[]
+  createdAt: number
+  updatedAt?: string
+}
+
+export interface CloudTasteEntry {
+  key: string
+  name: string
+  score: number
+}
+
+export interface CloudTasteProfilePayload {
+  artists: CloudTasteEntry[]
+  genres: CloudTasteEntry[]
+  tags: CloudTasteEntry[]
+  blacklist: { entityType: BlacklistEntityType; entityKey: string; displayName: string; createdAt: number }[]
+  listeningTod: Record<string, { artist: string; weight: number; eventCount: number }[]>
+}
+
 export interface SoundCloudProfile {
   id: number
   username: string
@@ -898,6 +932,7 @@ export interface Api {
   deleteBookmark(id: number): Promise<void>
   mergeCloudBookmarks(items: CloudBookmarkInput[]): Promise<void>
   listMoments(trackKey: string): Promise<TrackMoment[]>
+  listAllMoments(): Promise<TrackMoment[]>
   addMoment(
     trackKey: string,
     startSec: number,
@@ -906,6 +941,16 @@ export interface Api {
     maxDuration?: number
   ): Promise<AddMomentResult>
   deleteMoment(id: number): Promise<void>
+  mergeCloudMoments(items: CloudMomentInput[]): Promise<void>
+  listLikedTracks(): Promise<Track[]>
+  mergeCloudLikes(tracks: Track[]): Promise<string[]>
+  exportPlaylistsForCloud(): Promise<CloudPlaylistPayload[]>
+  mergeCloudPlaylists(items: CloudPlaylistPayload[]): Promise<LocalPlaylist[]>
+  exportTasteProfile(): Promise<CloudTasteProfilePayload>
+  mergeCloudTasteProfile(profile: CloudTasteProfilePayload): Promise<void>
+  authStorageGet(key: string): Promise<string | null>
+  authStorageSet(key: string, value: string): Promise<void>
+  authStorageRemove(key: string): Promise<void>
   setCompact(enabled: boolean): Promise<void>
   openMiniPlayer(initialState?: MiniPlayerState): Promise<void>
   closeMiniPlayer(restoreMain?: boolean): Promise<void>

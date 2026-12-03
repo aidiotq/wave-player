@@ -95,9 +95,11 @@ import {
 } from './agent/voiceCapture'
 import { NEW_YEAR_GREETING_EVENT } from './utils/newYearEvent'
 
+import { cloudSync, type CloudSyncState } from './cloudSync'
 import {
   computeTasteCompatibility,
   socialManager,
+  type AuthFlowResult,
   type CloudJamSyncPayload,
   type IncomingJamRequest,
   type JamReactionEvent,
@@ -255,6 +257,7 @@ interface State {
   soundcloudBusy: boolean
   soundcloudPlaylists: SoundCloudPlaylistItem[]
   social: SocialState
+  cloudSync: CloudSyncState
   friendsOpen: boolean
   authModalOpen: boolean
   unlockModalOpen: boolean
@@ -326,9 +329,12 @@ interface State {
   setAuthModalOpen(open: boolean): void
   setUnlockModalOpen(open: boolean): void
   refreshWaveProfile(): Promise<boolean>
-  waveSignIn(email: string, password: string): Promise<void>
-  waveSignUp(email: string, password: string, username: string): Promise<void>
+  waveSignIn(email: string, password: string): Promise<AuthFlowResult>
+  waveSignUp(email: string, password: string, username: string): Promise<AuthFlowResult>
+  waveVerifyOtp(email: string, token: string, pendingUsername?: string): Promise<void>
+  waveResendOtp(email: string): Promise<void>
   waveSignOut(): Promise<void>
+  syncCloudNow(): Promise<boolean>
   updateWaveProfile(patch: { username?: string; avatarUrl?: string; jamPrivacy?: JamPrivacy }): Promise<void>
   sendFriendRequest(userId: string): Promise<void>
   acceptFriendRequest(friendshipId: string): Promise<void>
@@ -691,6 +697,28 @@ export const useStore = create<State>((set, get) => {
       social,
       unlockModalOpen: !prevSubscribed && nowSubscribed ? false : st.unlockModalOpen
     }))
+  })
+  cloudSync.onStateChange((cloudSyncState) => {
+    set({ cloudSync: cloudSyncState })
+  })
+  cloudSync.onHydrated(() => {
+    void Promise.all([window.api.flags(), window.api.localPlaylists(), window.api.getSettings()]).then(
+      ([f, localPlaylists, settings]) => {
+        set({
+          liked: new Set(f.liked),
+          cached: new Set(f.cached),
+          offlineKeys: new Set(f.offlineKeys),
+          localPlaylists,
+          settings
+        })
+        setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
+        const cur = get().current
+        if (cur) {
+          const bKey = getTrackBookmarkKey(cur)
+          void window.api.listMoments(bKey).then((moments) => set({ moments: sortMoments(moments) })).catch(() => undefined)
+        }
+      }
+    )
   })
   socialManager.onNotify((msg) => get().notify(msg))
   socialManager.onJamReaction((ev) => {
@@ -1677,6 +1705,7 @@ export const useStore = create<State>((set, get) => {
     soundcloudBusy: false,
     soundcloudPlaylists: [],
     social: socialManager.getState(),
+    cloudSync: cloudSync.getState(),
     friendsOpen: false,
     authModalOpen: false,
     unlockModalOpen: false,
@@ -1807,13 +1836,16 @@ export const useStore = create<State>((set, get) => {
         set({ moments: sortMoments(res.moments) })
         syncMiniPlayer(true)
       }
+      if (res.moment) cloudSync.markMomentAdded(res.moment)
       const rangeText = `${formatTimecode(res.moment?.startSec ?? startSec)}–${formatTimecode(res.moment?.endSec ?? endSec)}`
       get().notify(res.moment?.label ? `Момент сохранён: «${res.moment.label}» (${rangeText})` : `Момент сохранён (${rangeText})`)
       return true
     },
 
     deleteMoment: async (id) => {
+      const victim = get().moments.find((m) => m.id === id)
       await window.api.deleteMoment(id)
+      if (victim) cloudSync.markMomentDeleted(victim)
       set((s) => {
         const nextMoments = s.moments.filter((m) => m.id !== id)
         const wasLoopingThis = s.abLoop && (s.abLoop.startId === -id || s.abLoop.endId === -id)
@@ -2062,6 +2094,7 @@ export const useStore = create<State>((set, get) => {
       if (patch.discordRpcEnabled) {
         setTimeout(() => syncDiscord(), 600)
       }
+      cloudSync.markPreferencesChanged()
     },
 
     selectCustomBg: async () => {
@@ -2413,16 +2446,38 @@ export const useStore = create<State>((set, get) => {
       return Boolean(prof?.tgSubscribed)
     },
     waveSignIn: async (email, password) => {
-      await socialManager.signIn(email, password)
-      set({ authModalOpen: false })
+      const res = await socialManager.signIn(email, password)
+      if (!res.needsEmailConfirmation) {
+        set({ authModalOpen: false })
+      }
+      return res
     },
     waveSignUp: async (email, password, username) => {
-      await socialManager.signUp(email, password, username)
+      const res = await socialManager.signUp(email, password, username)
+      if (!res.needsEmailConfirmation) {
+        set({ authModalOpen: false })
+      }
+      return res
+    },
+    waveVerifyOtp: async (email, token, pendingUsername) => {
+      await socialManager.verifySignupOtp(email, token, pendingUsername)
       set({ authModalOpen: false })
+    },
+    waveResendOtp: async (email) => {
+      await socialManager.resendSignupOtp(email)
     },
     waveSignOut: async () => {
       await socialManager.signOut()
       set({ friendsOpen: false })
+    },
+    syncCloudNow: async () => {
+      const ok = await cloudSync.syncNow()
+      if (ok) {
+        get().notify('Облачные данные синхронизированы')
+      } else if (cloudSync.getState().status === 'offline') {
+        get().notify('Нет подключения к сети — синхронизация выполнится автоматически при появлении интернета')
+      }
+      return ok
     },
     updateWaveProfile: async (patch) => {
       await socialManager.updateProfile(patch)
@@ -2925,6 +2980,7 @@ export const useStore = create<State>((set, get) => {
       await window.api.removeWaveBlacklist(id)
       const waveBlacklist = await window.api.listWaveBlacklist()
       set({ waveBlacklist })
+      cloudSync.markTasteChanged()
       get().notify('Удалено из чёрного списка волны')
     },
 
@@ -2937,6 +2993,7 @@ export const useStore = create<State>((set, get) => {
       await window.api.upsert([t])
       const entry = await window.api.addWaveBlacklist('track', t.id, `${t.artist} — ${t.title}`)
       await window.api.record(t.id, 0, t.duration || 0, 'dislike')
+      cloudSync.markTasteChanged()
       const waveBlacklist = await window.api.listWaveBlacklist()
       const s = get()
       const isCurrent = s.current?.id === t.id
@@ -3192,6 +3249,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const created = await window.api.createLocalPlaylist(cleanTitle, tracks, description)
         await get().refreshPlaylists()
+        cloudSync.markPlaylistsChanged()
         get().notify(`Плейлист «${created.title}» создан (${created.count} тр.)`)
         return created
       } catch (e) {
@@ -4497,6 +4555,7 @@ export const useStore = create<State>((set, get) => {
       set({ liked })
       syncMiniPlayer(true)
       socialManager.scheduleTasteSync()
+      cloudSync.markLikeChanged(t, on)
     },
 
     likeAll: async (tracks) => {
@@ -4504,6 +4563,7 @@ export const useStore = create<State>((set, get) => {
       const allLiked = await window.api.likeAll(tracks)
       set({ liked: new Set(allLiked) })
       socialManager.scheduleTasteSync()
+      cloudSync.markLikesBatchChanged()
       get().notify(`Добавлено в избранное: ${tracks.length} треков`)
     },
 
@@ -4538,6 +4598,7 @@ export const useStore = create<State>((set, get) => {
         const updated = await window.api.updatePlaylist(id, payload)
         const localPlaylists = await window.api.localPlaylists()
         set({ localPlaylists, editingPlaylist: null })
+        cloudSync.markPlaylistsChanged()
         get().notify(`Плейлист «${updated.title}» обновлён`)
         return updated
       } catch (e) {
@@ -4550,6 +4611,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const playlist = await window.api.saveRecommendedPlaylist(id)
         set((s) => ({ localPlaylists: [playlist, ...s.localPlaylists.filter((pl) => pl.id !== playlist.id)] }))
+        cloudSync.markPlaylistsChanged()
         get().notify(`«${playlist.title}» сохранён в медиатеке`)
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Не удалось сохранить плейлист')
@@ -4563,6 +4625,7 @@ export const useStore = create<State>((set, get) => {
           localPlaylists: s.localPlaylists.map((pl) => pl.id === id ? playlist ?? pl : pl),
           ...(s.openedLocalPlaylistId === id ? { openedLocalPlaylistTracks: tracks } : {})
         }))
+        if (added) cloudSync.markPlaylistsChanged()
         get().notify(added ? 'Трек добавлен в плейлист' : 'Трек уже есть в плейлисте')
         return true
       } catch (e) {
@@ -4579,6 +4642,7 @@ export const useStore = create<State>((set, get) => {
           localPlaylists,
           ...(s.openedLocalPlaylistId === playlistId ? { openedLocalPlaylistTracks: res.tracks } : {})
         }))
+        cloudSync.markPlaylistsChanged()
         get().notify('Трек удалён из плейлиста')
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Не удалось удалить трек из плейлиста')
@@ -4608,6 +4672,7 @@ export const useStore = create<State>((set, get) => {
               }
             : {})
         })
+        cloudSync.markPlaylistsChanged(target?.cloudKey)
         get().notify('Плейлист удалён')
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Не удалось удалить плейлист')

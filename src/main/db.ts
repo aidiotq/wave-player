@@ -9,6 +9,10 @@ import type {
   ArtistSummary,
   BlacklistEntityType,
   CloudBookmarkInput,
+  CloudMomentInput,
+  CloudPlaylistPayload,
+  CloudTasteEntry,
+  CloudTasteProfilePayload,
   DjLlmProvider,
   DjPersona,
   DjVoice,
@@ -320,6 +324,15 @@ export function db(): Database.Database {
     if (!playlistCols.some((c) => c.name === 'description')) {
       _db.exec("ALTER TABLE playlists ADD COLUMN description TEXT DEFAULT ''")
     }
+    if (!playlistCols.some((c) => c.name === 'cloud_key')) {
+      _db.exec("ALTER TABLE playlists ADD COLUMN cloud_key TEXT DEFAULT ''")
+    }
+    _db
+      .prepare(
+        "UPDATE playlists SET cloud_key = 'pl_' || COALESCE(created_at, 0) || '_' || id WHERE COALESCE(cloud_key, '') = '' AND COALESCE(source_url, '') NOT LIKE 'daylist:%'"
+      )
+      .run()
+    _db.exec('CREATE INDEX IF NOT EXISTS idx_playlists_cloud_key ON playlists(cloud_key)')
     const existingDevice = _db.prepare("SELECT value FROM settings WHERE key='device_id'").get() as
       | { value: string }
       | undefined
@@ -904,9 +917,10 @@ export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = ''
   const cover = stampedTracks.find((t) => t.cover)?.cover ?? ''
   const cleanTitle = title.trim().slice(0, 80) || 'Мой плейлист'
   const cleanDesc = description.trim().slice(0, 250)
+  const cloudKey = sourceUrl.startsWith('daylist:') ? '' : `pl_${now}_${randomUUID().slice(0, 8)}`
   const info = db()
-    .prepare('INSERT INTO playlists(title,description,cover,source_url,created_at) VALUES(?,?,?,?,?)')
-    .run(cleanTitle, cleanDesc, cover, sourceUrl, now)
+    .prepare('INSERT INTO playlists(title,description,cover,source_url,created_at,cloud_key) VALUES(?,?,?,?,?,?)')
+    .run(cleanTitle, cleanDesc, cover, sourceUrl, now, cloudKey)
   const id = Number(info.lastInsertRowid)
   const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position,added_at) VALUES(?,?,?,?)')
   db().transaction((list: Track[]) => {
@@ -916,7 +930,7 @@ export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = ''
     })
   })(stampedTracks)
   const count = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(id) as { c: number }).c
-  return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now }
+  return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now, cloudKey }
 }
 
 export function upsertDaylistPlaylist(title: string, tracks: Track[], description = '', daylistMeta?: { timeOfDay: string; lastUpdated: number; nextUpdateAt: number }): LocalPlaylist {
@@ -990,7 +1004,7 @@ export function getLocalPlaylistById(id: number): LocalPlaylist | null {
   if (cleanId <= 0) return null
   const r = db()
     .prepare(
-      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, COUNT(pt.track_id) count
+      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, p.cloud_key, COUNT(pt.track_id) count
        FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
        WHERE p.id=?
        GROUP BY p.id`
@@ -1005,7 +1019,8 @@ export function getLocalPlaylistById(id: number): LocalPlaylist | null {
     cover: r.cover ?? '',
     sourceUrl: r.source_url ?? '',
     count: r.count ?? 0,
-    createdAt: r.created_at
+    createdAt: r.created_at,
+    cloudKey: r.cloud_key ? String(r.cloud_key) : undefined
   }
   if (isDaylist) {
     result.isDaylist = true
@@ -1017,7 +1032,7 @@ export function getLocalPlaylistById(id: number): LocalPlaylist | null {
 export function listLocalPlaylists(): LocalPlaylist[] {
   return db()
     .prepare(
-      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, COUNT(pt.track_id) count
+      `SELECT p.id, p.title, p.description, p.cover, p.source_url, p.created_at, p.cloud_key, COUNT(pt.track_id) count
        FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
        GROUP BY p.id ORDER BY p.created_at DESC`
     )
@@ -1031,7 +1046,8 @@ export function listLocalPlaylists(): LocalPlaylist[] {
         cover: r.cover ?? '',
         sourceUrl: r.source_url ?? '',
         count: r.count ?? 0,
-        createdAt: r.created_at
+        createdAt: r.created_at,
+        cloudKey: r.cloud_key ? String(r.cloud_key) : undefined
       }
       if (isDaylist) {
         result.isDaylist = true
@@ -1908,4 +1924,324 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     .prepare("INSERT INTO settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(JSON.stringify(safeToStore))
   return next
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Sync Helpers (Likes, Playlists, Moments, Taste Profile)
+// ---------------------------------------------------------------------------
+
+function isRemoteHttpUrl(raw: string): boolean {
+  const s = (raw || '').trim()
+  return /^https?:\/\//i.test(s)
+}
+
+function sanitizeTrackForCloud(t: Track): Track {
+  return {
+    id: String(t.id || '').trim(),
+    title: String(t.title || '').trim().slice(0, 240),
+    artist: String(t.artist || '').trim().slice(0, 240),
+    ...(t.artistId ? { artistId: Number(t.artistId) } : {}),
+    album: String(t.album || '').trim().slice(0, 240),
+    ...(t.albumId ? { albumId: Number(t.albumId) } : {}),
+    duration: Number.isFinite(Number(t.duration)) ? Math.max(0, Number(t.duration)) : 0,
+    cover: isRemoteHttpUrl(t.cover) ? t.cover.trim() : '',
+    genre: String(t.genre || '').trim().slice(0, 80),
+    ...(t.bpm ? { bpm: Math.round(Number(t.bpm)) } : {}),
+    source: t.source,
+    ref: t.source === 'local' ? '' : String(t.ref || '').trim().slice(0, 300),
+    ...(t.spotifyId ? { spotifyId: String(t.spotifyId).trim().slice(0, 120) } : {}),
+    liked: true,
+    ...(t.addedAt && Number.isFinite(Number(t.addedAt)) ? { addedAt: Math.round(Number(t.addedAt)) } : {})
+  }
+}
+
+export function listLikedTracks(): Track[] {
+  return db()
+    .prepare('SELECT * FROM tracks WHERE liked=1 ORDER BY added_at DESC, title ASC')
+    .all()
+    .map(toTrack)
+    .map(sanitizeTrackForCloud)
+}
+
+export function mergeCloudLikes(tracks: Track[]): string[] {
+  if (tracks.length) {
+    const valid = tracks.filter(
+      (t) =>
+        t &&
+        typeof t.id === 'string' &&
+        t.id.trim().length > 0 &&
+        typeof t.title === 'string' &&
+        t.title.trim().length > 0 &&
+        t.source !== 'local'
+    )
+    if (valid.length) {
+      upsertTracks(valid)
+      const stmt = db().prepare(
+        'UPDATE tracks SET liked=1, added_at=CASE WHEN COALESCE(added_at, 0)=0 AND ?>0 THEN ? ELSE COALESCE(NULLIF(added_at, 0), ?) END WHERE id=?'
+      )
+      const now = Date.now()
+      db().transaction((list: Track[]) => {
+        for (const t of list) {
+          const ts = t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0 ? Math.round(Number(t.addedAt)) : now
+          stmt.run(ts, ts, now, t.id)
+        }
+      })(valid)
+    }
+  }
+  return (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
+}
+
+export function exportLocalPlaylistsForCloud(): CloudPlaylistPayload[] {
+  const all = listLocalPlaylists().filter((pl) => !pl.isDaylist && !pl.sourceUrl.startsWith('daylist:'))
+  return all.map((pl) => {
+    const clientKey = pl.cloudKey && pl.cloudKey.trim() ? pl.cloudKey.trim() : `pl_${pl.createdAt}_${pl.id}`
+    const tracks = getLocalPlaylistTracks(pl.id)
+      .filter((t) => t.source !== 'local')
+      .map((t) => ({ ...sanitizeTrackForCloud(t), liked: Boolean(t.liked) }))
+    return {
+      clientKey,
+      title: pl.title,
+      description: pl.description ?? '',
+      coverUrl: isRemoteHttpUrl(pl.cover) ? pl.cover.trim() : '',
+      sourceUrl: pl.sourceUrl && !pl.sourceUrl.startsWith('daylist:') ? pl.sourceUrl : '',
+      tracks,
+      createdAt: pl.createdAt
+    }
+  })
+}
+
+export function mergeCloudPlaylists(items: CloudPlaylistPayload[]): LocalPlaylist[] {
+  if (!items.length) return listLocalPlaylists()
+  db().transaction(() => {
+    for (const item of items) {
+      const key = String(item?.clientKey || '').trim().slice(0, 120)
+      const title = String(item?.title || '').trim().slice(0, 80)
+      if (!key || !title || item.sourceUrl?.startsWith('daylist:')) continue
+
+      const desc = String(item.description || '').trim().slice(0, 250)
+      const cover = isRemoteHttpUrl(item.coverUrl) ? item.coverUrl.trim() : ''
+      const srcUrl = String(item.sourceUrl || '').trim().slice(0, 300)
+      const createdAt = Number.isFinite(Number(item.createdAt)) && Number(item.createdAt) > 0 ? Math.round(Number(item.createdAt)) : Date.now()
+      const validTracks = (Array.isArray(item.tracks) ? item.tracks : []).filter(
+        (t) => t && typeof t.id === 'string' && t.id.trim() && typeof t.title === 'string' && t.title.trim() && t.source !== 'local'
+      )
+
+      let existing = db()
+        .prepare('SELECT id, cover FROM playlists WHERE cloud_key=? LIMIT 1')
+        .get(key) as { id: number; cover: string } | undefined
+
+      if (!existing) {
+        existing = db()
+          .prepare("SELECT id, cover FROM playlists WHERE title=? AND ABS(created_at - ?) < 3000 AND COALESCE(source_url, '') NOT LIKE 'daylist:%' LIMIT 1")
+          .get(title, createdAt) as { id: number; cover: string } | undefined
+        if (existing) {
+          db().prepare('UPDATE playlists SET cloud_key=? WHERE id=?').run(key, existing.id)
+        }
+      }
+
+      if (validTracks.length) {
+        upsertTracks(validTracks)
+      }
+
+      if (!existing) {
+        const effectiveCover = cover || validTracks.find((t) => isRemoteHttpUrl(t.cover))?.cover || ''
+        const info = db()
+          .prepare('INSERT INTO playlists(title, description, cover, source_url, created_at, cloud_key) VALUES(?,?,?,?,?,?)')
+          .run(title, desc, effectiveCover, srcUrl, createdAt, key)
+        const pid = Number(info.lastInsertRowid)
+        const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position, added_at) VALUES(?,?,?,?)')
+        validTracks.forEach((t, pos) => {
+          const ts = t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0 ? Math.round(Number(t.addedAt)) : createdAt
+          ins.run(pid, t.id, pos, ts)
+        })
+      } else {
+        const localCount = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(existing.id) as { c: number }).c
+        if (validTracks.length > 0 && localCount === 0) {
+          const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position, added_at) VALUES(?,?,?,?)')
+          validTracks.forEach((t, pos) => {
+            const ts = t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0 ? Math.round(Number(t.addedAt)) : createdAt
+            ins.run(existing!.id, t.id, pos, ts)
+          })
+        } else if (validTracks.length > 0) {
+          // Union-add any missing tracks from cloud without erasing local tracks
+          let nextPos = (db().prepare('SELECT COALESCE(MAX(position), -1) m FROM playlist_tracks WHERE playlist_id=?').get(existing.id) as { m: number }).m + 1
+          const existsStmt = db().prepare('SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?')
+          const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position, added_at) VALUES(?,?,?,?)')
+          for (const t of validTracks) {
+            if (!existsStmt.get(existing.id, t.id)) {
+              const ts = t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0 ? Math.round(Number(t.addedAt)) : createdAt
+              ins.run(existing.id, t.id, nextPos++, ts)
+            }
+          }
+        }
+        if (!existing.cover && cover) {
+          db().prepare('UPDATE playlists SET cover=? WHERE id=?').run(cover, existing.id)
+        }
+      }
+    }
+  })()
+  return listLocalPlaylists()
+}
+
+export function listAllTrackMoments(): TrackMoment[] {
+  return (
+    db()
+      .prepare('SELECT id, track_key, start_sec, end_sec, label, created_at FROM track_moments ORDER BY track_key, start_sec ASC, id ASC')
+      .all() as {
+      id: number
+      track_key: string
+      start_sec: number
+      end_sec: number
+      label: string
+      created_at: number
+    }[]
+  ).map((r) => ({
+    id: r.id,
+    trackKey: r.track_key,
+    startSec: Number(r.start_sec) || 0,
+    endSec: Number(r.end_sec) || 0,
+    label: r.label ? r.label : undefined,
+    createdAt: r.created_at
+  }))
+}
+
+export function mergeCloudMoments(items: CloudMomentInput[]): void {
+  if (!items.length) return
+  const ins = db().prepare('INSERT INTO track_moments(track_key, start_sec, end_sec, label, created_at) VALUES(?,?,?,?,?)')
+  db().transaction((list: CloudMomentInput[]) => {
+    for (const item of list) {
+      const cleanKey = String(item?.trackId || '').trim().slice(0, 240)
+      if (!cleanKey) continue
+      const start = Math.max(0, Math.round(Number(item.startSec) * 10) / 10)
+      const end = Math.round(Number(item.endSec) * 10) / 10
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start + 1) continue
+      const existing = listTrackMoments(cleanKey)
+      const overlaps = existing.some((m) => start < m.endSec && end > m.startSec)
+      if (overlaps) continue
+      const label = String(item.label || '').trim().slice(0, 80)
+      const ts = item.updatedAt ? Date.parse(item.updatedAt) || Date.now() : Date.now()
+      ins.run(cleanKey, start, end, label, ts)
+    }
+  })(items)
+}
+
+export function exportWaveTasteProfile(): CloudTasteProfilePayload {
+  const maps = getWaveTasteMaps()
+  const toSorted = (m: Map<string, { name: string; score: number }>, limit: number): CloudTasteEntry[] =>
+    [...m.entries()]
+      .map(([key, v]) => ({ key, name: v.name, score: Math.round(v.score * 10) / 10 }))
+      .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
+      .slice(0, limit)
+
+  const blacklist = listWaveBlacklist().map((b) => ({
+    entityType: b.entityType,
+    entityKey: b.entityKey,
+    displayName: b.displayName,
+    createdAt: b.createdAt
+  }))
+
+  const listeningTod: Record<string, { artist: string; weight: number; eventCount: number }[]> = {}
+  const todRows = db()
+    .prepare(
+      `SELECT tod, artist, weight_delta, event_count
+       FROM user_listening_profile
+       WHERE weight_delta <> 0
+       ORDER BY tod, ABS(weight_delta) DESC`
+    )
+    .all() as { tod: string; artist: string; weight_delta: number; event_count: number }[]
+  for (const r of todRows) {
+    const bucket = (listeningTod[r.tod] ??= [])
+    if (bucket.length < 30) {
+      bucket.push({
+        artist: r.artist,
+        weight: Math.round(Number(r.weight_delta) * 10) / 10,
+        eventCount: Math.max(1, Math.round(Number(r.event_count) || 1))
+      })
+    }
+  }
+
+  return {
+    artists: toSorted(maps.artists, 120),
+    genres: toSorted(maps.genres, 40),
+    tags: toSorted(maps.tags, 40),
+    blacklist,
+    listeningTod
+  }
+}
+
+export function mergeCloudTasteProfile(profile: CloudTasteProfilePayload): void {
+  if (!profile) return
+  const now = Date.now()
+  db().transaction(() => {
+    const upsertTaste = db().prepare(
+      `INSERT INTO wave_taste_profile(entity_type, entity_key, display_name, score, updated_at)
+       VALUES(?, ?, ?, MAX(-80, MIN(200, ?)), ?)
+       ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+         display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE display_name END,
+         score = CASE WHEN ABS(excluded.score) > ABS(score) THEN excluded.score ELSE score END,
+         updated_at = MAX(updated_at, excluded.updated_at)`
+    )
+    const upsertPref = db().prepare(
+      `INSERT INTO user_preferences(kind, key, weight, last_updated, genre)
+       VALUES(?, ?, MAX(-60, MIN(120, ?)), ?, '')
+       ON CONFLICT(kind, key) DO UPDATE SET
+         weight = CASE WHEN ABS(excluded.weight) > ABS(weight) THEN excluded.weight ELSE weight END,
+         last_updated = MAX(last_updated, excluded.last_updated)`
+    )
+
+    for (const a of (profile.artists ?? []).slice(0, 150)) {
+      const k = String(a?.key || a?.name || '').trim().toLowerCase()
+      const name = String(a?.name || a?.key || '').trim().slice(0, 160)
+      const score = Number(a?.score) || 0
+      if (!k || !score) continue
+      upsertTaste.run('artist', k, name, score, now)
+      if (score > 0) upsertPref.run('artist', name, score, now)
+    }
+    for (const g of (profile.genres ?? []).slice(0, 50)) {
+      const k = String(g?.key || g?.name || '').trim().toLowerCase()
+      const name = String(g?.name || g?.key || '').trim().slice(0, 160)
+      const score = Number(g?.score) || 0
+      if (!k || !score) continue
+      upsertTaste.run('genre', k, name, score, now)
+      if (score > 0) upsertPref.run('genre', name, score, now)
+    }
+    for (const tg of (profile.tags ?? []).slice(0, 50)) {
+      const k = String(tg?.key || tg?.name || '').trim().toLowerCase()
+      const name = String(tg?.name || tg?.key || '').trim().slice(0, 160)
+      const score = Number(tg?.score) || 0
+      if (!k || !score) continue
+      upsertTaste.run('tag', k, name, score, now)
+    }
+
+    const insBl = db().prepare(
+      `INSERT OR IGNORE INTO wave_blacklist(entity_type, entity_key, display_name, created_at) VALUES(?,?,?,?)`
+    )
+    for (const b of (profile.blacklist ?? []).slice(0, 200)) {
+      const et: BlacklistEntityType = b?.entityType === 'artist' ? 'artist' : 'track'
+      const ek = normalizeBlacklistKey(et, String(b?.entityKey || ''))
+      if (!ek) continue
+      insBl.run(et, ek, String(b?.displayName || ek).slice(0, 200), Number(b?.createdAt) || now)
+    }
+
+    const insTod = db().prepare(
+      `INSERT INTO user_listening_profile(artist, tod, event_count, weight_delta, last_updated)
+       VALUES(?, ?, ?, ?, ?)
+       ON CONFLICT(artist, tod) DO UPDATE SET
+         weight_delta = CASE WHEN ABS(excluded.weight_delta) > ABS(weight_delta) THEN excluded.weight_delta ELSE weight_delta END,
+         event_count = MAX(event_count, excluded.event_count),
+         last_updated = MAX(last_updated, excluded.last_updated)`
+    )
+    const validTods = new Set(['morning', 'day', 'evening', 'night'])
+    if (profile.listeningTod && typeof profile.listeningTod === 'object') {
+      for (const [tod, rows] of Object.entries(profile.listeningTod)) {
+        if (!validTods.has(tod) || !Array.isArray(rows)) continue
+        for (const r of rows.slice(0, 40)) {
+          const artist = String(r?.artist || '').trim().slice(0, 160)
+          const weight = Number(r?.weight) || 0
+          if (!artist || !weight) continue
+          insTod.run(artist, tod, Math.max(1, Math.round(Number(r?.eventCount) || 1)), weight, now)
+        }
+      }
+    }
+  })()
 }

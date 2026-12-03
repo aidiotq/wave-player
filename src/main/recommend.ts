@@ -990,7 +990,7 @@ export async function waveNext(
   const existingPosArtists = positive('artist')
   if (!existingPosArtists.length) {
     const likedRows = db()
-      .prepare('SELECT artist FROM tracks WHERE liked=1 AND artist!="" LIMIT 100')
+      .prepare("SELECT artist FROM tracks WHERE liked=1 AND artist != '' LIMIT 100")
       .all() as { artist: string }[]
     for (const row of likedRows) {
       for (const name of splitArtistNames(row.artist)) addWeight('artist', name, 5)

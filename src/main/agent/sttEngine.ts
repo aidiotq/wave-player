@@ -279,7 +279,7 @@ async function ensureWorkerLoaded(): Promise<void> {
       }
     })
 
-    w.on('exit', () => {
+    w.on('exit', (code) => {
       clearTimeout(onStartupTimeout)
       if (worker === w) {
         worker = null
@@ -287,6 +287,12 @@ async function ensureWorkerLoaded(): Promise<void> {
         activeSession = false
         workerLoadingPromise = null
         emitEvent({ type: 'status', loaded: false })
+      }
+      if (!settled) {
+        settled = true
+        const errMsg = lastError || `STT-воркер завершился до инициализации (код ${code})`
+        lastError = errMsg
+        reject(new Error(errMsg))
       }
     })
   })

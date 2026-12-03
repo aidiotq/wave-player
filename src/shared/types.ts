@@ -963,6 +963,7 @@ export interface Api {
   winClose(): Promise<void>
   winIsMaximized(): Promise<boolean>
   winIsHidden(): Promise<boolean>
+  winIsActive(): Promise<boolean>
   openExternal(url: string): Promise<void>
   setWaveAuthToken(token: string | null): Promise<void>
   spotifyStatus(): Promise<SpotifyStatus>
@@ -1011,6 +1012,7 @@ export interface Api {
   onSoundCloudAuth(cb: (s: SoundCloudStatus) => void): () => void
   onMaximized(cb: (v: boolean) => void): () => void
   onWindowHidden(cb: (hidden: boolean) => void): () => void
+  onWindowActive(cb: (active: boolean) => void): () => void
   onUpdateAvailable(cb: (ev: UpdateAvailableEvent) => void): () => void
   onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): () => void
   onUpdateDownloaded(cb: (ev: UpdateDownloadedEvent) => void): () => void

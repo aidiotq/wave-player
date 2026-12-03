@@ -124,11 +124,21 @@ export default function MiniWidget({ initialState }: { initialState?: MiniPlayer
       }))
     })
 
-    return () => {
+    let cleanedUp = false
+    const cleanup = (): void => {
+      if (cleanedUp) return
+      cleanedUp = true
       mounted = false
       unsubState()
       unsubProgress()
+      window.removeEventListener('pagehide', cleanup)
+      window.removeEventListener('beforeunload', cleanup)
     }
+
+    window.addEventListener('pagehide', cleanup)
+    window.addEventListener('beforeunload', cleanup)
+
+    return cleanup
   }, [initialState])
 
   const dur = state.duration > 0 ? state.duration : state.track?.duration || 0

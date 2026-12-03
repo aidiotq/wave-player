@@ -82,7 +82,12 @@ export function SnowfallOverlay({
   densityMultiplier = 1
 }: SnowfallOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const [docHidden, setDocHidden] = useState<boolean>(() => typeof document !== 'undefined' && document.hidden)
+  const flakesRef = useRef<Snowflake[]>([])
+  const spritesRef = useRef<HTMLCanvasElement[] | null>(null)
+  const elapsedRef = useRef(0)
+  const [docHidden, setDocHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState !== 'visible'
+  )
 
   const configRef = useRef({
     targetCount: Math.max(8, Math.round(intensity * densityMultiplier)),
@@ -96,10 +101,18 @@ export function SnowfallOverlay({
   }
 
   useEffect(() => {
-    const onVis = (): void => setDocHidden(document.hidden)
+    const onVis = (): void => setDocHidden(document.visibilityState !== 'visible')
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)
   }, [])
+
+  // Clear cached snow flakes when snowfall is completely disabled/unmounted
+  useEffect(() => {
+    if (!enabled) {
+      flakesRef.current = []
+      spritesRef.current = null
+    }
+  }, [enabled])
 
   const isPaused = paused || docHidden
 
@@ -110,41 +123,65 @@ export function SnowfallOverlay({
     const ctx = canvas.getContext('2d', { alpha: true })
     if (!ctx) return
 
-    const sprites = createSnowSprites()
+    if (!spritesRef.current) {
+      spritesRef.current = createSnowSprites()
+    }
+    const sprites = spritesRef.current
+    const flakes = flakesRef.current
+
     let width = 0
     let height = 0
-    let dpr = 1
-    const flakes: Snowflake[] = []
 
     const syncSize = (): void => {
       const rect = canvas.getBoundingClientRect()
-      width = Math.max(1, Math.round(rect.width))
-      height = Math.max(1, Math.round(rect.height))
-      dpr = Math.min(window.devicePixelRatio || 1, 2)
-      canvas.width = Math.max(1, Math.round(width * dpr))
-      canvas.height = Math.max(1, Math.round(height * dpr))
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      const nextW = Math.max(1, Math.round(rect.width))
+      const nextH = Math.max(1, Math.round(rect.height))
+      if (nextW === width && nextH === height && canvas.width === nextW && canvas.height === nextH) return
+      width = nextW
+      height = nextH
+      // Use 1x backing resolution for soft radial bokeh sprites — visually identical at 2-4x lower fill cost
+      canvas.width = width
+      canvas.height = height
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
     }
 
     syncSize()
 
     const initialCount = configRef.current.targetCount
-    for (let i = 0; i < initialCount; i++) {
-      flakes.push(makeFlake(width, height, false))
+    if (flakes.length === 0) {
+      for (let i = 0; i < initialCount; i++) {
+        flakes.push(makeFlake(width, height, false))
+      }
     }
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncSize) : null
     ro?.observe(canvas)
     window.addEventListener('resize', syncSize)
 
+    // Cap snowfall rendering to ~25–27 FPS (within 24–30 FPS budget) using timer + rAF
+    // so high-refresh displays (144/165Hz) don't wake the renderer 165 times/sec
+    const MIN_FRAME_MS = 38
     let rafId = 0
-    let lastTime = performance.now()
-    let elapsed = 0
+    let timerId: ReturnType<typeof setTimeout> | undefined
+    let alive = true
+    let lastDraw = performance.now() - MIN_FRAME_MS
+
+    const scheduleNext = (): void => {
+      if (!alive) return
+      timerId = setTimeout(() => {
+        timerId = undefined
+        if (!alive) return
+        rafId = window.requestAnimationFrame(tick)
+      }, MIN_FRAME_MS)
+    }
 
     const tick = (now: number): void => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000))
-      lastTime = now
-      elapsed += dt
+      if (!alive) return
+      const deltaMs = now - lastDraw
+      const dt = Math.min(0.1, Math.max(0.001, deltaMs / 1000))
+      lastDraw = now
+      elapsedRef.current += dt
+      const elapsed = elapsedRef.current
 
       const { targetCount, speed: spd, scale: scl } = configRef.current
 
@@ -183,13 +220,14 @@ export function SnowfallOverlay({
         ctx.drawImage(sprite, drawX - drawR, f.y - drawR, drawR * 2, drawR * 2)
       }
       ctx.globalAlpha = 1
-
-      rafId = window.requestAnimationFrame(tick)
+      scheduleNext()
     }
 
     rafId = window.requestAnimationFrame(tick)
 
     return () => {
+      alive = false
+      if (timerId !== undefined) clearTimeout(timerId)
       if (rafId) window.cancelAnimationFrame(rafId)
       ro?.disconnect()
       window.removeEventListener('resize', syncSize)
@@ -202,6 +240,7 @@ export function SnowfallOverlay({
     <canvas
       ref={canvasRef}
       aria-hidden="true"
+      style={{ contain: 'strict', transform: 'translateZ(0)' }}
       className={`${positioning === 'absolute' ? 'absolute' : 'fixed'} inset-0 pointer-events-none z-40 w-full h-full select-none`}
     />
   )
@@ -452,7 +491,7 @@ export function NewYearTreeBackground({
             </radialGradient>
           </defs>
 
-          {/* Subtle night stars */}
+          {/* Subtle night stars (static inside blurred SVG to avoid 60–165Hz full-screen blur & backdrop-filter repaints) */}
           {NIGHT_STARS.map((s, idx) => (
             <circle
               key={`st-${idx}`}
@@ -460,8 +499,7 @@ export function NewYearTreeBackground({
               cy={s.y}
               r={s.r}
               fill="#e0f2fe"
-              className="ny-twinkle"
-              style={{ animationDuration: `${s.dur}s`, animationDelay: `${s.delay}s` }}
+              opacity="0.82"
             />
           ))}
 
@@ -473,9 +511,7 @@ export function NewYearTreeBackground({
               cy={b.y}
               r={b.r}
               fill={b.color}
-              opacity="0.32"
-              className="ny-orb-drift"
-              style={{ animationDuration: `${b.dur}s`, animationDelay: `${b.delay}s` }}
+              opacity="0.44"
             />
           ))}
 
@@ -530,16 +566,12 @@ export function NewYearTreeBackground({
             <path d="M366 674 Q646 748 926 660" />
           </g>
 
-          {/* Twinkling bokeh fairy lights along the garlands */}
+          {/* Glowing bokeh fairy lights along the garlands */}
           <g>
             {GARLAND_LIGHTS.map((l, idx) => (
-              <g
-                key={`gl-${idx}`}
-                className="ny-twinkle"
-                style={{ animationDuration: `${l.dur}s`, animationDelay: `${l.delay}s` }}
-              >
-                <circle cx={l.x} cy={l.y} r={l.r * 3.8} fill={l.color} opacity="0.22" />
-                <circle cx={l.x} cy={l.y} r={l.r * 2.0} fill={l.color} opacity="0.45" />
+              <g key={`gl-${idx}`}>
+                <circle cx={l.x} cy={l.y} r={l.r * 3.8} fill={l.color} opacity="0.24" />
+                <circle cx={l.x} cy={l.y} r={l.r * 2.0} fill={l.color} opacity="0.5" />
                 <circle cx={l.x} cy={l.y} r={l.r} fill={l.color} opacity="0.96" />
               </g>
             ))}
@@ -563,7 +595,7 @@ export function NewYearTreeBackground({
           </g>
 
           {/* Radiant golden star on top of the tree */}
-          <g className="ny-star-pulse">
+          <g>
             <circle cx="640" cy="96" r="78" fill={`url(#${uid}-star-glow)`} />
             <path
               d="M640 54 L649 82 L678 86 L654 103 L662 132 L640 115 L618 132 L626 103 L602 86 L631 82 Z"

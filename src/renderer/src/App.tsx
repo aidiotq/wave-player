@@ -37,6 +37,8 @@ export default function App() {
   const toast = useStore((s) => s.toast)
   const windowHidden = useStore((s) => s.windowHidden)
   const setWindowHidden = useStore((s) => s.setWindowHidden)
+  const windowActive = useStore((s) => s.windowActive)
+  const setWindowActive = useStore((s) => s.setWindowActive)
   const [ambient, setAmbient] = useState<[string, string]>([
     'rgba(29, 185, 84, 0.45)',
     'rgba(0, 245, 212, 0.32)'
@@ -57,30 +59,40 @@ export default function App() {
     root.classList.toggle('has-custom-bg', glassBgActive)
   }, [glassBgActive, settings.customBgBlur, settings.customBgDim, settings.customBgGlassOpacity])
 
-  // Apply/remove GPU freeze classes when window is hidden/minimized
+  // Apply/remove GPU freeze & focus-pause classes when window is hidden/minimized or blurred
   useEffect(() => {
     document.documentElement.classList.toggle('window-hidden', windowHidden)
+    document.documentElement.classList.toggle('window-inactive', !windowActive)
     document.documentElement.classList.toggle('app-suspended', isSuspended)
     suspendedRef.current = isSuspended
-  }, [windowHidden, isSuspended])
+  }, [windowHidden, windowActive, isSuspended])
 
   // Apply/remove game-mode class
   useEffect(() => {
     document.documentElement.classList.toggle('game-mode', Boolean(settings.gameModeEnabled))
   }, [settings.gameModeEnabled])
 
-  // Track visibility from both IPC (main process minimize/hide/show) and document.hidden
+  // Track visibility & active focus state from IPC (main process blur/focus/minimize/restore/hide/show) + document.visibilityState
   useEffect(() => {
     let winHidden = false
-    let docHidden = document.hidden
-    const sync = (): void => setWindowHidden(winHidden || docHidden)
+    let winFocused = true
+    let docHidden = document.visibilityState !== 'visible'
+    const sync = (): void => {
+      const hidden = winHidden || docHidden
+      setWindowHidden(hidden)
+      setWindowActive(!hidden && winFocused)
+    }
     const onVis = (): void => {
-      docHidden = document.hidden
+      docHidden = document.visibilityState !== 'visible'
       sync()
     }
     document.addEventListener('visibilitychange', onVis)
     const unsubWin = window.api.onWindowHidden((isHidden) => {
       winHidden = isHidden
+      sync()
+    })
+    const unsubActive = window.api.onWindowActive((isActive) => {
+      winFocused = isActive
       sync()
     })
     void window.api
@@ -90,11 +102,19 @@ export default function App() {
         sync()
       })
       .catch(() => undefined)
+    void window.api
+      .winIsActive()
+      .then((isActive) => {
+        winFocused = isActive
+        sync()
+      })
+      .catch(() => undefined)
     return () => {
       document.removeEventListener('visibilitychange', onVis)
       unsubWin()
+      unsubActive()
     }
-  }, [setWindowHidden])
+  }, [setWindowHidden, setWindowActive])
 
   useEffect(() => {
     void useStore.getState().init()
@@ -135,7 +155,7 @@ export default function App() {
       {/* New Year Tree preset or Custom GIF / WebP / Image background behind Glassmorphism UI */}
       {!settings.gameModeEnabled &&
         (newYearActive ? (
-          <NewYearTreeBackground paused={windowHidden || settings.gameModeEnabled} />
+          <NewYearTreeBackground paused={windowHidden || !windowActive || settings.gameModeEnabled} />
         ) : (
           <CustomBackground />
         ))}
@@ -157,15 +177,6 @@ export default function App() {
           />
         </div>
       )}
-
-      {/* Smooth HTML5 Canvas snowfall overlay (non-blocking, hard-stops when hidden or in game mode) */}
-      <SnowfallOverlay
-        enabled={settings.snowEnabled && !settings.gameModeEnabled && !windowHidden}
-        intensity={settings.snowIntensity}
-        speed={settings.snowSpeed}
-        scale={settings.snowScale}
-        paused={windowHidden || settings.gameModeEnabled}
-      />
 
       <TitleBar />
       <JamPanel />
@@ -214,6 +225,15 @@ export default function App() {
 
       <PlayerBar ambient={ambient} />
 
+      {/* Smooth HTML5 Canvas snowfall overlay above glass panels (isolated GPU layer, pauses on blur/hide) */}
+      <SnowfallOverlay
+        enabled={settings.snowEnabled && !settings.gameModeEnabled && !windowHidden}
+        intensity={settings.snowIntensity}
+        speed={settings.snowSpeed}
+        scale={settings.snowScale}
+        paused={windowHidden || !windowActive || settings.gameModeEnabled}
+      />
+
       {agentBusState.state === 'listening' && (
         <div
           data-testid="agent-listening-pill"
@@ -255,8 +275,8 @@ export default function App() {
               eyeColor={settings.agentAvatarEyes}
               accessory={settings.agentAvatarAccessory}
               size={38}
-              active={!windowHidden}
-              windowHidden={windowHidden}
+              active={!windowHidden && windowActive}
+              windowHidden={windowHidden || !windowActive}
               testId="agent-avatar-pill"
             />
             <div className="min-w-0">

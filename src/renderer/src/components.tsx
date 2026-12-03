@@ -3274,9 +3274,10 @@ export function Visualizer() {
   const ref = useRef<HTMLCanvasElement>(null)
   const playing = useStore((s) => s.playing)
   const windowHidden = useStore((s) => s.windowHidden)
+  const windowActive = useStore((s) => s.windowActive)
   const gameModeEnabled = useStore((s) => s.settings.gameModeEnabled)
 
-  const active = playing && !windowHidden && !gameModeEnabled
+  const active = playing && !windowHidden && windowActive && !gameModeEnabled
 
   useEffect(() => {
     const c = ref.current

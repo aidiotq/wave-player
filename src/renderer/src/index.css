@@ -280,6 +280,13 @@ input[type='range'].eq-slider::-webkit-slider-thumb {
   animation-play-state: paused !important;
 }
 
+/* ===== CPU PAUSE: window-inactive applied by App.tsx when main window loses focus (blur) ===== */
+html.window-inactive *,
+html.window-inactive *::before,
+html.window-inactive *::after {
+  animation-play-state: paused !important;
+}
+
 /* ===== GPU / CPU FREEZE: window-hidden & app-suspended applied by App.tsx when minimized/hidden ===== */
 html.window-hidden *,
 html.window-hidden *::before,

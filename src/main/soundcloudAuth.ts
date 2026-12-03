@@ -1140,24 +1140,29 @@ export async function resolveSoundCloudStream(
 export async function fetchSoundCloudStreamResponse(
   trackId: string,
   rangeHeader: string,
-  forceFresh = false
+  forceFresh = false,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const { url, protocol } = await resolveSoundCloudStream(trackId, forceFresh)
 
   if (protocol === 'progressive') {
+    const signals: AbortSignal[] = [AbortSignal.timeout(20000)]
+    if (externalSignal) signals.push(externalSignal)
     return fetch(url, {
       headers: {
         Range: rangeHeader || 'bytes=0-',
         'User-Agent': SC_UA
       },
-      signal: AbortSignal.timeout(20000)
+      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
     })
   }
 
-  // HLS audio/mpeg: fetch M3U8 playlist and stream MP3 segments sequentially
+  // HLS audio/mpeg: fetch M3U8 playlist and stream MP3 segments on-demand with clean cancellation
+  const m3u8Signals: AbortSignal[] = [AbortSignal.timeout(15000)]
+  if (externalSignal) m3u8Signals.push(externalSignal)
   const m3u8Res = await fetch(url, {
     headers: { 'User-Agent': SC_UA },
-    signal: AbortSignal.timeout(15000)
+    signal: m3u8Signals.length > 1 ? AbortSignal.any(m3u8Signals) : m3u8Signals[0]
   })
   if (!m3u8Res.ok) throw new Error(`SoundCloud HLS HTTP ${m3u8Res.status}`)
   const m3u8 = await m3u8Res.text()
@@ -1169,23 +1174,109 @@ export async function fetchSoundCloudStreamResponse(
 
   if (!segUrls.length) throw new Error('Пустой HLS-плейлист SoundCloud')
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
+  let segIndex = 0
+  let cancelled = false
+  let activeAbort: AbortController | null = null
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+
+  const abortCurrent = (): void => {
+    cancelled = true
+    if (activeAbort) {
       try {
-        for (const segUrl of segUrls) {
-          const r = await fetch(segUrl, { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(15000) })
-          if (!r.ok || !r.body) continue
-          const reader = r.body.getReader()
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) break
-            if (value) controller.enqueue(value)
+        activeAbort.abort()
+      } catch {
+        /* ignore */
+      }
+      activeAbort = null
+    }
+    if (activeReader) {
+      const r = activeReader
+      activeReader = null
+      void r.cancel().catch(() => undefined)
+      try {
+        r.releaseLock()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const cleanupSignal = (): void => {
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', abortCurrent)
+    }
+  }
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      abortCurrent()
+    } else {
+      externalSignal.addEventListener('abort', abortCurrent, { once: true })
+    }
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (cancelled) {
+        cleanupSignal()
+        return
+      }
+      try {
+        while (!cancelled) {
+          if (activeReader) {
+            const { done, value } = await activeReader.read()
+            if (cancelled) return
+            if (!done) {
+              if (value && value.byteLength > 0) {
+                controller.enqueue(value)
+                return
+              }
+              continue
+            }
+            try {
+              activeReader.releaseLock()
+            } catch {
+              /* ignore */
+            }
+            activeReader = null
+            activeAbort = null
           }
+
+          if (segIndex >= segUrls.length) {
+            cleanupSignal()
+            controller.close()
+            return
+          }
+
+          const segUrl = segUrls[segIndex++]
+          const ac = new AbortController()
+          activeAbort = ac
+          const timeoutId = setTimeout(() => ac.abort(), 15000)
+          let r: Response
+          try {
+            r = await fetch(segUrl, { headers: { 'User-Agent': SC_UA }, signal: ac.signal })
+          } finally {
+            clearTimeout(timeoutId)
+          }
+          if (cancelled) {
+            void r.body?.cancel().catch(() => undefined)
+            return
+          }
+          if (!r.ok || !r.body) {
+            activeAbort = null
+            continue
+          }
+          activeReader = r.body.getReader()
         }
-        controller.close()
       } catch (e) {
+        cleanupSignal()
+        if (cancelled) return
         controller.error(e)
       }
+    },
+    cancel() {
+      cleanupSignal()
+      abortCurrent()
     }
   })
 

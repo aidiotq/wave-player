@@ -324,6 +324,8 @@ let lastMiniState: MiniPlayerState | null = null
 let miniBounds: { x: number; y: number } | null = null
 let waveSupabaseAccessToken: string | null = null
 let windowHideTimer: ReturnType<typeof setTimeout> | undefined
+let miniFallbackShowTimer: ReturnType<typeof setTimeout> | undefined
+let lastMainWindowActive: boolean | null = null
 const WINDOW_HIDDEN_THRESHOLD_MS = 5000 // Clean cache after 5 seconds in background
 
 const ALLOWED_EXTERNAL_HOSTS = [
@@ -495,23 +497,42 @@ function sendToMini(channel: string, ...args: unknown[]): void {
   }
 }
 
-function closeMiniPlayer(restoreMain = true): void {
+function computeMainWindowActive(): boolean {
+  return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused())
+}
+
+function syncMainWindowActive(explicitActive?: boolean): void {
+  const active = explicitActive !== undefined ? explicitActive : computeMainWindowActive()
+  if (lastMainWindowActive === active) return
+  lastMainWindowActive = active
+  sendToMain('win:active', active)
+}
+
+function destroyMiniWindow(): void {
+  if (miniFallbackShowTimer) {
+    clearTimeout(miniFallbackShowTimer)
+    miniFallbackShowTimer = undefined
+  }
   const mw = miniWin
   miniWin = null
   if (mw && !mw.isDestroyed()) {
     mw.removeAllListeners()
+    if (!mw.webContents.isDestroyed()) {
+      mw.webContents.removeAllListeners()
+    }
     mw.destroy()
   }
+}
+
+function closeMiniPlayer(restoreMain = true): void {
+  destroyMiniWindow()
   sendToMain('mini:open', false)
   if (restoreMain) showMainWindow()
 }
 
 function showMainWindow(): void {
   if (miniWin && !miniWin.isDestroyed()) {
-    const mw = miniWin
-    miniWin = null
-    mw.removeAllListeners()
-    mw.destroy()
+    destroyMiniWindow()
     sendToMain('mini:open', false)
   }
   if (!win || win.isDestroyed()) {
@@ -596,13 +617,18 @@ function openMiniPlayer(initialState?: MiniPlayerState): void {
 
   let shown = false
   const revealMini = (): void => {
+    if (miniFallbackShowTimer) {
+      clearTimeout(miniFallbackShowTimer)
+      miniFallbackShowTimer = undefined
+    }
     if (shown || mw.isDestroyed()) return
     shown = true
     mw.show()
     mw.focus()
   }
   mw.once('ready-to-show', revealMini)
-  const fallbackShowTimer = setTimeout(revealMini, 700)
+  if (miniFallbackShowTimer) clearTimeout(miniFallbackShowTimer)
+  miniFallbackShowTimer = setTimeout(revealMini, 700)
 
   mw.on('move', () => {
     if (!mw.isDestroyed()) {
@@ -610,14 +636,17 @@ function openMiniPlayer(initialState?: MiniPlayerState): void {
       miniBounds = { x: b.x, y: b.y }
     }
   })
-  mw.webContents.on('did-finish-load', () => {
+  mw.webContents.once('did-finish-load', () => {
     if (lastMiniState) {
       sendToMini('mini:state', lastMiniState)
     }
     sendToMain('mini:open', true)
   })
   mw.on('closed', () => {
-    clearTimeout(fallbackShowTimer)
+    if (miniFallbackShowTimer) {
+      clearTimeout(miniFallbackShowTimer)
+      miniFallbackShowTimer = undefined
+    }
     if (miniWin === mw) miniWin = null
     sendToMain('mini:open', false)
     if (!isQuitting && win && !win.isDestroyed() && !win.isVisible()) {
@@ -685,19 +714,28 @@ function createWindow(): void {
   })
   win.setMenuBarVisibility(false)
   lockWindowNavigation(win)
-  
-  // Track window hidden state for cache cleanup and graphics optimization
+  lastMainWindowActive = null
+
+  // Track window hidden & focus state for cache cleanup and CPU/GPU render auto-pause
+  win.on('focus', () => {
+    syncMainWindowActive(Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()))
+  })
+  win.on('blur', () => {
+    syncMainWindowActive(false)
+  })
   win.on('maximize', () => {
     clearTimeout(windowHideTimer)
     windowHideTimer = undefined
     win?.webContents.send('win:maximized', true)
     win?.webContents.send('win:hidden', false)
+    syncMainWindowActive()
   })
   win.on('unmaximize', () => {
     clearTimeout(windowHideTimer)
     windowHideTimer = undefined
     win?.webContents.send('win:maximized', false)
     win?.webContents.send('win:hidden', false)
+    syncMainWindowActive()
   })
   win.on('minimize', () => {
     clearTimeout(windowHideTimer)
@@ -713,6 +751,7 @@ function createWindow(): void {
       }
     }, WINDOW_HIDDEN_THRESHOLD_MS)
     win?.webContents.send('win:hidden', true)
+    syncMainWindowActive(false)
   })
   win.on('hide', () => {
     clearTimeout(windowHideTimer)
@@ -727,16 +766,19 @@ function createWindow(): void {
       }
     }, WINDOW_HIDDEN_THRESHOLD_MS)
     win?.webContents.send('win:hidden', true)
+    syncMainWindowActive(false)
   })
   win.on('restore', () => {
     clearTimeout(windowHideTimer)
     windowHideTimer = undefined
     win?.webContents.send('win:hidden', false)
+    syncMainWindowActive()
   })
   win.on('show', () => {
     clearTimeout(windowHideTimer)
     windowHideTimer = undefined
     win?.webContents.send('win:hidden', false)
+    syncMainWindowActive()
   })
   win.on('close', (e) => {
     clearTimeout(windowHideTimer)
@@ -1079,7 +1121,7 @@ function registerProtocol(): void {
           for (const scAlt of matched.slice(0, 2)) {
             const resp = await tryProviderStream(
               forceFresh,
-              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh),
+              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal),
               () => {
                 invalidateSoundCloudUrl(scAlt.ref)
                 invalidatePrefetch(id)
@@ -1120,7 +1162,7 @@ function registerProtocol(): void {
       if (t.source === 'soundcloud') {
         const scRes = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh),
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal),
           () => {
             invalidateSoundCloudUrl(t.ref)
             invalidatePrefetch(id)
@@ -2003,6 +2045,7 @@ function registerIpc(): void {
   h('winClose', () => win?.close())
   h('winIsMaximized', () => Boolean(win?.isMaximized()))
   h('winIsHidden', () => Boolean(!win || win.isDestroyed() || win.isMinimized() || !win.isVisible()))
+  h('winIsActive', () => computeMainWindowActive())
   h('download', async (t: Track) => {
     const safeTrack = sanitizeRendererTracks([t])[0]
     if (!safeTrack) return false
@@ -2297,11 +2340,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => showMainWindow())
   app.on('before-quit', () => {
     isQuitting = true
-    if (miniWin && !miniWin.isDestroyed()) {
-      miniWin.removeAllListeners('closed')
-      miniWin.destroy()
-      miniWin = null
-    }
+    destroyMiniWindow()
+    lastMiniState = null
   })
   app.on('web-contents-created', (_event, contents) => {
     contents.on('will-attach-webview', (event) => {

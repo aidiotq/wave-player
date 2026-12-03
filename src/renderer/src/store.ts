@@ -230,6 +230,7 @@ interface State {
   compact: boolean
   miniOpen: boolean
   windowHidden: boolean
+  windowActive: boolean
   ambient: [string, string]
   liked: Set<string>
   cached: Set<string>
@@ -313,6 +314,7 @@ interface State {
   clearOfflineCache(): Promise<void>
   setAmbient(colors: [string, string]): void
   setWindowHidden(hidden: boolean): void
+  setWindowActive(active: boolean): void
   openMiniPlayer(): Promise<void>
   closeMiniPlayer(): Promise<void>
   transferPlaylistTo(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<void>
@@ -1633,6 +1635,7 @@ export const useStore = create<State>((set, get) => {
     compact: false,
     miniOpen: false,
     windowHidden: false,
+    windowActive: true,
     ambient: ['rgba(29, 185, 84, 0.45)', 'rgba(0, 245, 212, 0.32)'],
     liked: new Set(),
     cached: new Set(),
@@ -2261,6 +2264,11 @@ export const useStore = create<State>((set, get) => {
       } else {
         set({ windowHidden: true })
       }
+    },
+
+    setWindowActive: (windowActive) => {
+      if (get().windowActive === windowActive) return
+      set({ windowActive })
     },
 
     openMiniPlayer: async () => {

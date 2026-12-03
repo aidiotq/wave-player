@@ -121,6 +121,9 @@ function itemsFromJsonLd(docs: any[]): { title?: string; items: RawItem[] } {
 }
 
 async function fetchText(url: string, headers: Record<string, string> = {}): Promise<string> {
+  if (!isSafeHttpUrl(url)) {
+    throw new Error('Некорректный или небезопасный URL')
+  }
   const r = await fetch(url, {
     headers: { 'User-Agent': UA, 'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8', ...headers },
     signal: AbortSignal.timeout(20000)

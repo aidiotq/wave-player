@@ -298,7 +298,9 @@ async function resolveViaBrowserWindow(
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
-        webSecurity: true
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        devTools: false
       }
     })
     win.setMenuBarVisibility(false)

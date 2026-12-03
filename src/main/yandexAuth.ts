@@ -18,7 +18,7 @@ import type {
 import { db, getTrack, hydrateTracks, upsertTracks } from './db'
 import { getAppIconPath } from './icon'
 import { coversDir } from './scanner'
-import { resolveSafeChildPath, sanitizeFileBase } from './security'
+import { hasValidImageMagicBytes, isSafeHttpUrl, resolveSafeChildPath, sanitizeFileBase } from './security'
 
 const YM_CLIENT_ID =
   (import.meta.env.MAIN_VITE_YANDEX_CLIENT_ID as string | undefined) ||
@@ -282,7 +282,9 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
-        webSecurity: true
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        devTools: false
       }
     })
     win.setMenuBarVisibility(false)
@@ -606,6 +608,7 @@ export async function resolveYandexStreamUrl(
 
 async function cacheTrackCover(t: Track): Promise<string> {
   if (!t.cover || t.cover.startsWith('wave://')) return t.cover
+  if (!isSafeHttpUrl(t.cover)) return t.cover
   try {
     const safe = sanitizeFileBase(t.id, 'cover')
     const name = `${safe}.jpg`
@@ -616,6 +619,14 @@ async function cacheTrackCover(t: Track): Promise<string> {
       if (r.ok && r.body) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         await pipeline(Readable.fromWeb(r.body as any), createWriteStream(dest))
+        if (!hasValidImageMagicBytes(dest, false)) {
+          try {
+            if (existsSync(dest)) unlinkSync(dest)
+          } catch {
+            /* ignore */
+          }
+          return t.cover
+        }
       }
     }
     if (existsSync(dest)) return `wave://cover/${name}`
@@ -633,6 +644,7 @@ export async function downloadYandexTrackToFile(
 ): Promise<string | null> {
   if (!auth) return null
   const url = await resolveYandexStreamUrl(trackRef, quality)
+  if (!isSafeHttpUrl(url, { httpsOnly: true })) return null
   if (!existsSync(destDir)) mkdirSync(destDir, { recursive: true })
   const ext = url.includes('/get-aac/') ? 'm4a' : 'mp3'
   const dest = resolveSafeChildPath(destDir, `${sanitizeFileBase(safeBase, 'ym_track')}.${ext}`)
@@ -662,6 +674,9 @@ export async function fetchYandexStreamResponse(
   forceFresh = false
 ): Promise<Response> {
   const url = await resolveYandexStreamUrl(trackId, quality, forceFresh)
+  if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+    throw new Error('Blocked unsafe Yandex stream URL')
+  }
   return ymSession().fetch(url, { headers: { Range: rangeHeader } })
 }
 

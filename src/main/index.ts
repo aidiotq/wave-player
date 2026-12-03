@@ -206,6 +206,7 @@ import {
   isAllowedBgFile,
   isAllowedImageFile,
   isPathInsideDir,
+  isSafeHttpUrl,
   openSafeExternalUrl,
   resolveSafeChildPath
 } from './security'
@@ -343,25 +344,63 @@ const ALLOWED_EXTERNAL_HOSTS = [
   'openrouter.ai'
 ] as const
 
-function lockWindowNavigation(bw: BrowserWindow): void {
-  const allowedDevOrigin = process.env['ELECTRON_RENDERER_URL']
-    ? new URL(process.env['ELECTRON_RENDERER_URL']).origin
-    : null
-  const allowedProdUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+function getTrustedRendererTargets(): { devOrigin: string | null; prodUrl: string } {
+  let devOrigin: string | null = null
+  if (process.env['ELECTRON_RENDERER_URL']) {
+    try {
+      devOrigin = new URL(process.env['ELECTRON_RENDERER_URL']).origin
+    } catch {
+      devOrigin = null
+    }
+  }
+  const prodUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  return { devOrigin, prodUrl }
+}
 
+function isTrustedRendererUrl(targetUrl: string): boolean {
+  if (!targetUrl) return false
+  const { devOrigin, prodUrl } = getTrustedRendererTargets()
+  try {
+    if (devOrigin) {
+      return new URL(targetUrl).origin === devOrigin
+    }
+    return targetUrl === prodUrl || targetUrl.startsWith(`${prodUrl}?`) || targetUrl.startsWith(`${prodUrl}#`)
+  } catch {
+    return false
+  }
+}
+
+function isTrustedIpcSender(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
+  const wc = event.sender
+  if (!wc || wc.isDestroyed()) return false
+  const isMainOrMini =
+    (win !== null && !win.isDestroyed() && wc === win.webContents) ||
+    (miniWin !== null && !miniWin.isDestroyed() && wc === miniWin.webContents)
+  if (!isMainOrMini) return false
+  const frame = event.senderFrame
+  if (!frame || frame !== wc.mainFrame) return false
+  return isTrustedRendererUrl(frame.url)
+}
+
+function lockWindowNavigation(bw: BrowserWindow): void {
   bw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   bw.webContents.on('will-navigate', (event, targetUrl) => {
-    try {
-      if (allowedDevOrigin) {
-        if (new URL(targetUrl).origin === allowedDevOrigin) return
-      } else if (targetUrl === allowedProdUrl || targetUrl.startsWith(`${allowedProdUrl}?`) || targetUrl.startsWith(`${allowedProdUrl}#`)) {
-        return
-      }
-    } catch {
-      /* block malformed URL */
-    }
+    if (isTrustedRendererUrl(targetUrl)) return
     event.preventDefault()
   })
+  if (app.isPackaged) {
+    bw.webContents.on('devtools-opened', () => {
+      if (!bw.isDestroyed()) bw.webContents.closeDevTools()
+    })
+    bw.webContents.on('before-input-event', (event, input) => {
+      if (
+        input.key === 'F12' ||
+        ((input.control || input.meta) && input.shift && ['i', 'j', 'c'].includes(input.key.toLowerCase()))
+      ) {
+        event.preventDefault()
+      }
+    })
+  }
 }
 
 /**
@@ -601,6 +640,8 @@ function openMiniPlayer(initialState?: MiniPlayerState): void {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
+      allowRunningInsecureContent: false,
+      devTools: !app.isPackaged,
       backgroundThrottling: true
     }
   })
@@ -709,6 +750,8 @@ function createWindow(): void {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
+      allowRunningInsecureContent: false,
+      devTools: !app.isPackaged,
       backgroundThrottling: false
     }
   })
@@ -1050,6 +1093,9 @@ function registerProtocol(): void {
         if (!safeCover || !isAllowedImageFile(safeCover)) return new Response('forbidden', { status: 403 })
         return serveFile(safeCover, req)
       }
+      if (u.hostname !== 'stream') {
+        return new Response('not found', { status: 404 })
+      }
       const id = decodeURIComponent(u.pathname.slice(1))
       const forceFresh = u.searchParams.get('fresh') === '1'
       if (forceFresh) {
@@ -1192,6 +1238,9 @@ function registerProtocol(): void {
         forceFresh,
         async (fresh) => {
           const url = await yt.resolveStreamUrl(t, { forceFresh: fresh })
+          if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+            throw new Error('Blocked unsafe stream URL')
+          }
           return net.fetch(url, { headers: { Range: rangeHdr } })
         },
         () => {
@@ -1225,7 +1274,12 @@ function registerProtocol(): void {
 
 function registerIpc(): void {
   const h = (name: string, fn: (...a: any[]) => unknown): void => {
-    ipcMain.handle(name, (_e, ...a) => fn(...a))
+    ipcMain.handle(name, (e, ...a) => {
+      if (!isTrustedIpcSender(e)) {
+        throw new Error('Forbidden IPC sender')
+      }
+      return fn(...a)
+    })
   }
 
   h('search', async (q: string, opts?: { limit?: number; offset?: number }) => {
@@ -1425,7 +1479,8 @@ function registerIpc(): void {
   })
   h('agent:stt-status', () => getSttStatus())
   h('agent:stt-start', () => startSttSession())
-  ipcMain.on('agent:stt-chunk', (_e, samples: Float32Array | ArrayBuffer | Uint8Array, sampleRate = 16000) => {
+  ipcMain.on('agent:stt-chunk', (e, samples: Float32Array | ArrayBuffer | Uint8Array, sampleRate = 16000) => {
+    if (!isTrustedIpcSender(e)) return
     if (!samples) return
     let f32: Float32Array
     if (samples instanceof Float32Array) {
@@ -1998,14 +2053,16 @@ function registerIpc(): void {
     sendToMain('mini:open', true)
     return lastMiniState
   })
-  ipcMain.on('mini:state', (_e, state: MiniPlayerState) => {
+  ipcMain.on('mini:state', (e, state: MiniPlayerState) => {
+    if (!isTrustedIpcSender(e)) return
     lastMiniState = {
       ...state,
       alwaysOnTop: miniWin && !miniWin.isDestroyed() ? miniWin.isAlwaysOnTop() : (state.alwaysOnTop ?? true)
     }
     sendToMini('mini:state', lastMiniState)
   })
-  ipcMain.on('mini:progress', (_e, tick: MiniProgressTick) => {
+  ipcMain.on('mini:progress', (e, tick: MiniProgressTick) => {
+    if (!isTrustedIpcSender(e)) return
     if (!tick || typeof tick !== 'object') return
     if (lastMiniState) {
       lastMiniState = {

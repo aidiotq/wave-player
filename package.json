@@ -60,14 +60,25 @@
     },
     "files": [
       "out/**/*",
-      "package.json"
+      "package.json",
+      "!**/*.map",
+      "!**/*.bak",
+      "!**/.env*",
+      "!**/*.db",
+      "!**/*.db-wal",
+      "!**/*.db-shm",
+      "!**/*.sqlite*",
+      "!**/wave-auth-session.bin",
+      "!promo-render/**",
+      "!scripts/**"
     ],
     "extraResources": [
       {
         "from": "resources/bin",
         "to": "bin",
         "filter": [
-          "**/*"
+          "**/*",
+          "!**/.gitkeep"
         ]
       },
       {
@@ -76,7 +87,11 @@
         "filter": [
           "**/*",
           "!.tmp-download/**",
-          "!**/*.part"
+          "!**/*.part",
+          "!**/*.tmp",
+          "!**/*.bak",
+          "!**/.gitkeep",
+          "!README.md"
         ]
       },
       {

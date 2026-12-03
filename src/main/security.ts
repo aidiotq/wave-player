@@ -114,13 +114,74 @@ export function hasValidImageMagicBytes(filePath: string, allowGif = false): boo
   }
 }
 
+function isPrivateIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true // Link-local / cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true // RFC1918 172.16.0.0/12
+  if (a === 192 && b === 168) return true // RFC1918 192.168.0.0/16
+  if (a >= 224) return true // Multicast / reserved
+  return false
+}
+
+/**
+ * Returns true if `rawHostname` points to localhost, loopback, link-local (169.254.x.x),
+ * RFC1918 private networks, or private/link-local IPv6 ranges (SSRF protection).
+ */
+export function isPrivateOrLoopbackHost(rawHostname: string): boolean {
+  const host = String(rawHostname || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+  if (!host) return true
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true
+  }
+
+  // Standard dotted IPv4 (Node's URL parser normalizes decimal/octal/hex IPv4 to dotted quad)
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (ipv4) {
+    const octets = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])]
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+    return isPrivateIpv4Octets(octets[0], octets[1])
+  }
+
+  // IPv6 literals
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1' || /^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(host)) return true
+    // IPv4-mapped IPv6 in hex form (e.g. ::ffff:7f00:1) or dotted form (::ffff:127.0.0.1)
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16)
+      const a = (hi >> 8) & 0xff
+      const b = hi & 0xff
+      return isPrivateIpv4Octets(a, b)
+    }
+    const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+    if (mappedDotted) {
+      return isPrivateIpv4Octets(Number(mappedDotted[1]), Number(mappedDotted[2]))
+    }
+    // Unique-local fc00::/7 (fc.. / fd..) and link-local fe80::/10 (fe80..febf)
+    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return true
+  }
+
+  return false
+}
+
 /**
  * Validates that a URL uses strictly `https:` or `http:`, has no embedded credentials (`user@host`),
+ * blocks loopback/private/link-local hosts by default (SSRF protection),
  * and (when `allowedHosts` is given) matches an allowlisted hostname or subdomain.
  */
 export function parseSafeHttpUrl(
   rawUrl: string,
-  opts?: { allowedHosts?: readonly string[]; httpsOnly?: boolean }
+  opts?: { allowedHosts?: readonly string[]; httpsOnly?: boolean; allowPrivateNetwork?: boolean }
 ): URL | null {
   if (typeof rawUrl !== 'string') return null
   const trimmed = rawUrl.trim()
@@ -136,6 +197,9 @@ export function parseSafeHttpUrl(
     return null
   }
   if (u.username || u.password) return null
+  if (!opts?.allowPrivateNetwork && isPrivateOrLoopbackHost(u.hostname)) {
+    return null
+  }
   if (opts?.allowedHosts?.length) {
     const host = u.hostname.toLowerCase()
     const ok = opts.allowedHosts.some((allowed) => {
@@ -149,7 +213,7 @@ export function parseSafeHttpUrl(
 
 export function isSafeHttpUrl(
   rawUrl: string,
-  opts?: { allowedHosts?: readonly string[]; httpsOnly?: boolean }
+  opts?: { allowedHosts?: readonly string[]; httpsOnly?: boolean; allowPrivateNetwork?: boolean }
 ): boolean {
   return parseSafeHttpUrl(rawUrl, opts) !== null
 }

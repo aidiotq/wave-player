@@ -406,6 +406,7 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
         contextIsolation: true,
         sandbox: true,
         webSecurity: true,
+        allowRunningInsecureContent: false,
         devTools: false,
         preload: existsSync(stealthPreload) ? stealthPreload : undefined
       }
@@ -431,6 +432,7 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
             contextIsolation: true,
             sandbox: true,
             webSecurity: true,
+            allowRunningInsecureContent: false,
             devTools: false
           }
         }
@@ -1144,6 +1146,9 @@ export async function fetchSoundCloudStreamResponse(
   externalSignal?: AbortSignal
 ): Promise<Response> {
   const { url, protocol } = await resolveSoundCloudStream(trackId, forceFresh)
+  if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+    throw new Error('Blocked unsafe SoundCloud stream URL')
+  }
 
   if (protocol === 'progressive') {
     const signals: AbortSignal[] = [AbortSignal.timeout(20000)]
@@ -1170,7 +1175,14 @@ export async function fetchSoundCloudStreamResponse(
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'))
-    .map((l) => (l.startsWith('http') ? l : new URL(l, url).toString()))
+    .map((l) => {
+      try {
+        return l.startsWith('http') ? l : new URL(l, url).toString()
+      } catch {
+        return ''
+      }
+    })
+    .filter((segUrl) => isSafeHttpUrl(segUrl, { httpsOnly: true }))
 
   if (!segUrls.length) throw new Error('Пустой HLS-плейлист SoundCloud')
 

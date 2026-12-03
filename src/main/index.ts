@@ -26,7 +26,7 @@ import {
 } from 'fs'
 import { basename, extname, join, resolve } from 'path'
 import { Readable } from 'stream'
-import { pathToFileURL } from 'url'
+import { fileURLToPath, pathToFileURL } from 'url'
 import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '../config/supabase'
 import type {
   AppSettings,
@@ -344,7 +344,7 @@ const ALLOWED_EXTERNAL_HOSTS = [
   'openrouter.ai'
 ] as const
 
-function getTrustedRendererTargets(): { devOrigin: string | null; prodUrl: string } {
+function getTrustedRendererTargets(): { devOrigin: string | null; prodPath: string } {
   let devOrigin: string | null = null
   if (process.env['ELECTRON_RENDERER_URL']) {
     try {
@@ -353,18 +353,28 @@ function getTrustedRendererTargets(): { devOrigin: string | null; prodUrl: strin
       devOrigin = null
     }
   }
-  const prodUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
-  return { devOrigin, prodUrl }
+  const prodPath = resolve(join(__dirname, '../renderer/index.html'))
+  return { devOrigin, prodPath }
+}
+
+function normalizeFsPathForCompare(p: string): string {
+  const abs = resolve(p)
+  return process.platform === 'win32' ? abs.toLowerCase() : abs
 }
 
 function isTrustedRendererUrl(targetUrl: string): boolean {
   if (!targetUrl) return false
-  const { devOrigin, prodUrl } = getTrustedRendererTargets()
+  const { devOrigin, prodPath } = getTrustedRendererTargets()
   try {
+    const parsed = new URL(targetUrl)
     if (devOrigin) {
-      return new URL(targetUrl).origin === devOrigin
+      return parsed.origin === devOrigin
     }
-    return targetUrl === prodUrl || targetUrl.startsWith(`${prodUrl}?`) || targetUrl.startsWith(`${prodUrl}#`)
+    if (parsed.protocol !== 'file:') return false
+    // Strip search/hash before converting to filesystem path (handles Windows drive case, spaces, Cyrillic, and app.asar)
+    const cleanFileUrl = new URL(`${parsed.protocol}//${parsed.host}${parsed.pathname}`)
+    const targetPath = fileURLToPath(cleanFileUrl)
+    return normalizeFsPathForCompare(targetPath) === normalizeFsPathForCompare(prodPath)
   } catch {
     return false
   }

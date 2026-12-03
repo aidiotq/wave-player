@@ -51,6 +51,7 @@
   "build": {
     "appId": "com.wave.player",
     "icon": "build/icon.ico",
+    "npmRebuild": false,
     "electronDist": "node_modules/electron/dist",
     "electronVersion": "33.4.11",
     "productName": "Wave",

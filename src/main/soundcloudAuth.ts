@@ -56,7 +56,7 @@ let clientIdRefreshInFlight: Promise<string> | null = null
 let statusListener: ((s: SoundCloudStatus) => void) | null = null
 let loginWin: BrowserWindow | null = null
 
-const streamCache = new Map<string, { url: string; protocol: 'progressive' | 'hls'; exp: number }>()
+const streamCache = new Map<string, { url: string; protocol: 'progressive' | 'hls'; mimeType: string; exp: number }>()
 
 function tokenFilePath(): string {
   return join(app.getPath('userData'), 'soundcloud-auth.bin')
@@ -974,20 +974,52 @@ export async function searchSoundCloudTrack(artist: string, title: string): Prom
   }
 }
 
-/** Searches SoundCloud and returns top N tracks with real provider metadata (title, artist, cover, duration). */
-export async function searchSoundCloudTracks(artist: string, title: string, limit = 5): Promise<Track[]> {
-  if (!auth) return []
+function isPlayableSoundCloudTranscoding(tr: any): boolean {
+  if (!tr || tr.snipped || typeof tr.url !== 'string') return false
+  const proto = String(tr?.format?.protocol || '').toLowerCase()
+  const mime = String(tr?.format?.mime_type || '').toLowerCase()
+  if (proto === 'progressive') return true
+  if (proto === 'hls' && (/audio\/mp4/i.test(mime) || /audio\/mpeg\b/i.test(mime) || /audio\/ogg/i.test(mime))) {
+    return true
+  }
+  return false
+}
+
+function isSoundCloudPreviewOnly(raw: any, expectedDurationSec = 0): boolean {
+  if (!raw || typeof raw !== 'object') return true
+  const policy = String(raw.policy || '').toUpperCase()
+  if (policy === 'SNIP' || policy === 'BLOCK') return true
+  const durMs = Number(raw.duration ?? 0)
+  const fullDurMs = Number(raw.full_duration ?? 0)
+  if (fullDurMs > 45_000 && durMs > 0 && durMs <= 32_000) return true
+  if (expectedDurationSec > 45 && durMs > 0 && durMs <= 32_000) return true
+  const transcodings: any[] = Array.isArray(raw?.media?.transcodings) ? raw.media.transcodings : []
+  // Reject tracks that only offer snipped 30s previews or DRM-encrypted HLS (cbc/ctr-encrypted-hls)
+  if (transcodings.length > 0 && !transcodings.some(isPlayableSoundCloudTranscoding)) return true
+  return false
+}
+
+/** Searches SoundCloud (works with or without login via web client_id) and excludes 30s Go+ previews and DRM-only tracks. */
+export async function searchSoundCloudTracks(
+  artist: string,
+  title: string,
+  limit = 5,
+  expectedDurationSec = 0
+): Promise<Track[]> {
   const q = `${artist} ${title}`.trim()
   if (!q) return []
-  const safeLimit = Math.max(1, Math.min(10, limit))
+  const safeLimit = Math.max(1, Math.min(15, limit))
   try {
+    const oauthToken = auth?.oauthToken ?? ''
+    const clientId = auth?.clientId || cachedClientId || (await discoverClientId(false))
     const data = await scJson(
-      `/search/tracks?q=${encodeURIComponent(q)}&limit=${safeLimit}`,
-      auth.oauthToken,
-      auth.clientId
+      `/search/tracks?q=${encodeURIComponent(q)}&limit=${Math.min(30, Math.max(20, safeLimit * 3))}`,
+      oauthToken,
+      clientId
     )
     const items: any[] = Array.isArray(data?.collection) ? data.collection : []
     return items
+      .filter((item) => !isSoundCloudPreviewOnly(item, expectedDurationSec))
       .slice(0, safeLimit)
       .map((item) => mapSoundCloudTrack(item))
       .filter((t): t is Track => Boolean(t))
@@ -1093,11 +1125,14 @@ export async function fetchSoundCloudWaveTracks(count: number, excludeIds: strin
 
 export async function resolveSoundCloudStream(
   trackId: string,
-  forceFresh = false
-): Promise<{ url: string; protocol: 'progressive' | 'hls' }> {
+  forceFresh = false,
+  expectedDurationSec = 0
+): Promise<{ url: string; protocol: 'progressive' | 'hls'; mimeType: string; durationSec: number }> {
   if (!forceFresh) {
     const hit = streamCache.get(trackId)
-    if (hit && hit.exp > Date.now()) return { url: hit.url, protocol: hit.protocol }
+    if (hit && hit.exp > Date.now()) {
+      return { url: hit.url, protocol: hit.protocol, mimeType: hit.mimeType, durationSec: 0 }
+    }
   } else {
     streamCache.delete(trackId)
   }
@@ -1106,23 +1141,58 @@ export async function resolveSoundCloudStream(
   const clientId = auth?.clientId || cachedClientId || (await discoverClientId(false))
 
   const data = await scJson(`/tracks/${encodeURIComponent(trackId)}`, oauthToken, clientId)
+  if (isSoundCloudPreviewOnly(data, expectedDurationSec)) {
+    throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+  }
   const transcodings: any[] = Array.isArray(data?.media?.transcodings) ? data.media.transcodings : []
   if (!transcodings.length) throw new Error('UNAVAILABLE')
 
-  // Prefer progressive MP3/AAC direct HTTP stream (supports byte-range seeking natively)
+  // 1. Prefer progressive MP3/AAC direct HTTP stream (supports byte-range seeking natively)
   const progressive = transcodings.find(
     (tr) => tr?.format?.protocol === 'progressive' && !tr?.snipped && typeof tr?.url === 'string'
   )
-  // Fallback: HLS MPEG (audio/mpeg MP3 segments)
+  // 2. Fallback: HLS fMP4 AAC (160k preferred, then 96k)
+  const hlsAac =
+    transcodings.find(
+      (tr) =>
+        tr?.format?.protocol === 'hls' &&
+        !tr?.snipped &&
+        typeof tr?.url === 'string' &&
+        /audio\/mp4/i.test(String(tr?.format?.mime_type || '')) &&
+        /160/i.test(String(tr?.preset || ''))
+    ) ??
+    transcodings.find(
+      (tr) =>
+        tr?.format?.protocol === 'hls' &&
+        !tr?.snipped &&
+        typeof tr?.url === 'string' &&
+        /audio\/mp4/i.test(String(tr?.format?.mime_type || ''))
+    )
+  // 3. Fallback: HLS MPEG (audio/mpeg MP3 segments)
   const hlsMp3 = transcodings.find(
     (tr) =>
       tr?.format?.protocol === 'hls' &&
       !tr?.snipped &&
       typeof tr?.url === 'string' &&
-      /mpeg/i.test(String(tr?.format?.mime_type || ''))
+      /audio\/mpeg\b/i.test(String(tr?.format?.mime_type || ''))
   )
-  const chosen = progressive ?? hlsMp3
-  if (!chosen) throw new Error('UNAVAILABLE')
+  // 4. Fallback: HLS Ogg Opus
+  const hlsOgg = transcodings.find(
+    (tr) =>
+      tr?.format?.protocol === 'hls' &&
+      !tr?.snipped &&
+      typeof tr?.url === 'string' &&
+      /audio\/ogg/i.test(String(tr?.format?.mime_type || ''))
+  )
+  const chosen = progressive ?? hlsAac ?? hlsMp3 ?? hlsOgg
+  if (!chosen) throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+
+  const rawMime = String(chosen?.format?.mime_type || '').toLowerCase()
+  const mimeType = rawMime.includes('audio/mp4')
+    ? 'audio/mp4'
+    : rawMime.includes('audio/ogg')
+      ? 'audio/ogg'
+      : 'audio/mpeg'
 
   const trackAuth = typeof data?.track_authorization === 'string' ? data.track_authorization : ''
   const transUrl = new URL(chosen.url)
@@ -1130,22 +1200,25 @@ export async function resolveSoundCloudStream(
   const streamMeta = await scJson(transUrl.toString(), oauthToken, clientId)
   if (!streamMeta?.url) throw new Error('UNAVAILABLE')
 
+  const durationSec = Math.round(Number(data?.duration ?? 0) / 1000)
   const entry = {
     url: String(streamMeta.url),
     protocol: (chosen.format.protocol === 'progressive' ? 'progressive' : 'hls') as 'progressive' | 'hls',
+    mimeType,
     exp: Date.now() + 14 * 60 * 1000
   }
   streamCache.set(trackId, entry)
-  return { url: entry.url, protocol: entry.protocol }
+  return { url: entry.url, protocol: entry.protocol, mimeType: entry.mimeType, durationSec }
 }
 
 export async function fetchSoundCloudStreamResponse(
   trackId: string,
   rangeHeader: string,
   forceFresh = false,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  expectedDurationSec = 0
 ): Promise<Response> {
-  const { url, protocol } = await resolveSoundCloudStream(trackId, forceFresh)
+  const { url, protocol, mimeType } = await resolveSoundCloudStream(trackId, forceFresh, expectedDurationSec)
   if (!isSafeHttpUrl(url, { httpsOnly: true })) {
     throw new Error('Blocked unsafe SoundCloud stream URL')
   }
@@ -1171,18 +1244,45 @@ export async function fetchSoundCloudStreamResponse(
   })
   if (!m3u8Res.ok) throw new Error(`SoundCloud HLS HTTP ${m3u8Res.status}`)
   const m3u8 = await m3u8Res.text()
-  const segUrls = m3u8
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#'))
-    .map((l) => {
-      try {
-        return l.startsWith('http') ? l : new URL(l, url).toString()
-      } catch {
-        return ''
+  // Reject 30-second Go+ HLS preview playlists when a full track is expected
+  if (expectedDurationSec > 45) {
+    let totalExtInf = 0
+    for (const m of m3u8.matchAll(/#EXTINF:([0-9.]+)/g)) {
+      totalExtInf += Number(m[1]) || 0
+    }
+    if (totalExtInf > 0 && totalExtInf <= 33) {
+      streamCache.delete(trackId)
+      throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+    }
+  }
+  // Prepend fMP4 init segment (#EXT-X-MAP:URI="...") if present (required for audio/mp4 AAC HLS playback)
+  const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/i)
+  const initUrls: string[] = []
+  if (mapMatch?.[1]) {
+    try {
+      const resolvedInit = mapMatch[1].startsWith('http') ? mapMatch[1] : new URL(mapMatch[1], url).toString()
+      if (isSafeHttpUrl(resolvedInit, { httpsOnly: true })) {
+        initUrls.push(resolvedInit)
       }
-    })
-    .filter((segUrl) => isSafeHttpUrl(segUrl, { httpsOnly: true }))
+    } catch {
+      /* ignore */
+    }
+  }
+  const segUrls = [
+    ...initUrls,
+    ...m3u8
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((l) => {
+        try {
+          return l.startsWith('http') ? l : new URL(l, url).toString()
+        } catch {
+          return ''
+        }
+      })
+      .filter((segUrl) => isSafeHttpUrl(segUrl, { httpsOnly: true }))
+  ]
 
   if (!segUrls.length) throw new Error('Пустой HLS-плейлист SoundCloud')
 
@@ -1295,7 +1395,7 @@ export async function fetchSoundCloudStreamResponse(
   return new Response(stream, {
     status: 200,
     headers: {
-      'Content-Type': 'audio/mpeg',
+      'Content-Type': mimeType || 'audio/mpeg',
       'Access-Control-Allow-Origin': '*'
     }
   })

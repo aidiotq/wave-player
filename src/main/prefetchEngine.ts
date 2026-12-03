@@ -69,9 +69,9 @@ export async function prefetchNextTrackUrl(
         }
       }
 
-      // 2. Primary SoundCloud
+      // 2. Primary SoundCloud (rejects 30s Go+ previews)
       if (track.source === 'soundcloud') {
-        const result = await resolveSoundCloudStream(track.ref, forceFresh).catch(() => null)
+        const result = await resolveSoundCloudStream(track.ref, forceFresh, track.duration).catch(() => null)
         if (result?.url) {
           entry.resolvedUrl = result.url
           entry.source = 'soundcloud'
@@ -96,10 +96,10 @@ export async function prefetchNextTrackUrl(
           }
         }
         if (getSoundCloudToken()) {
-          const scList = await searchSoundCloudTracks(track.artist, track.title, 5).catch(() => [])
+          const scList = await searchSoundCloudTracks(track.artist, track.title, 5, track.duration).catch(() => [])
           const bestSc = matchTracks(scList, track, false)[0]
           if (bestSc) {
-            const result = await resolveSoundCloudStream(bestSc.ref, forceFresh).catch(() => null)
+            const result = await resolveSoundCloudStream(bestSc.ref, forceFresh, track.duration).catch(() => null)
             if (result?.url) {
               entry.resolvedUrl = result.url
               entry.source = 'soundcloud'
@@ -110,8 +110,8 @@ export async function prefetchNextTrackUrl(
         }
       }
 
-      // 4. Fallback to yt-dlp
-      const url = await yt.resolveStreamUrl(track, { forceFresh }).catch(() => null)
+      // 4. Fallback to yt-dlp (global studio audio)
+      const url = await yt.resolveStreamUrl(track, { forceFresh, preferOriginal: true }).catch(() => null)
       if (url) {
         entry.resolvedUrl = url
         entry.source = 'youtube'

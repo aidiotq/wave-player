@@ -4025,6 +4025,29 @@ export function SettingsView() {
             />
           </button>
         </label>
+        <label className="flex items-center justify-between gap-4 cursor-pointer border-t border-white/10 pt-3">
+          <div>
+            <div className="font-semibold text-sm text-white">Оригинал (без цензуры / глобальный поиск)</div>
+            <div className="text-xs text-zinc-400 mt-0.5">
+              Отдаёт приоритет оригинальным Explicit-версиям со всего мира через YouTube Music (Topic) и SoundCloud без 30-секундных превью, автоматически заменяя цензурированные или недоступные в регионе релизы.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.preferGlobalUncensored}
+            onClick={() => void updateSettings({ preferGlobalUncensored: !settings.preferGlobalUncensored })}
+            className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 active:scale-95 ${
+              settings.preferGlobalUncensored ? 'bg-accent' : 'bg-white/20'
+            }`}
+          >
+            <span
+              className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                settings.preferGlobalUncensored ? 'translate-x-6' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </label>
         <div className="text-xs text-zinc-400 border-t border-white/10 pt-3">
           Умный Анти-блок (Fallback) активен всегда: если трек недоступен по региону в одном сервисе, плеер автоматически находит его во втором подключённом сервисе или через yt-dlp и отмечает иконкой замены.
         </div>

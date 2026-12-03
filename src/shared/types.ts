@@ -585,6 +585,7 @@ export interface JamTrackMeta {
 
 export interface AppSettings {
   crossSyncLikes: boolean
+  preferGlobalUncensored: boolean
   yandexQuality: AudioQuality
   superWaveMix: SuperWaveMix
   minimizeToTray: boolean
@@ -997,6 +998,20 @@ export interface Api {
   clearAllServiceSessions(): Promise<void>
   discordUpdatePresence(payload: DiscordPresencePayload | null): Promise<void>
   discordStatus(): Promise<DiscordRpcStatus>
+  discordLastActivity(): Promise<{
+    type: number
+    details: string
+    state: string
+    assets: {
+      large_image: string
+      large_text?: string
+      small_image: string
+      small_text: string
+    }
+    timestamps?: { start: number; end: number }
+    buttons: Array<{ label: string; url: string }>
+    instance: boolean
+  } | null>
   checkUpdates(): Promise<UpdateStatus>
   installUpdate(): Promise<void>
   getUpdateStatus(): Promise<UpdateStatus>

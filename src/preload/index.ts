@@ -173,6 +173,7 @@ const api = {
   clearAllServiceSessions: inv('clearAllServiceSessions'),
   discordUpdatePresence: inv('discordUpdatePresence'),
   discordStatus: inv('discordStatus'),
+  discordLastActivity: inv('discordLastActivity'),
   checkUpdates: inv('update:check'),
   installUpdate: inv('update:install'),
   getUpdateStatus: inv('update:get-status'),

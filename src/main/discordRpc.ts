@@ -3,7 +3,8 @@ import type { DiscordPresencePayload, DiscordRpcStatus } from '../shared/types'
 import { getSettings } from './db'
 
 const GITHUB_URL = 'https://github.com/aidiotq/wave-player'
-const FALLBACK_ASSET_KEY = 'wave_logo'
+export const WAVE_LOGO_ASSET_KEY = 'wave_logo_v2'
+export const WAVE_LOGO_FALLBACK_URL = 'https://raw.githubusercontent.com/aidiotq/wave-player/main/build/icon.png'
 const DEFAULT_DISCORD_CLIENT_ID = '1575584653207674991'
 const DISCORD_CLIENT_ID =
   (import.meta.env.MAIN_VITE_DISCORD_CLIENT_ID as string | undefined)?.trim() ||
@@ -11,11 +12,30 @@ const DISCORD_CLIENT_ID =
   process.env.DISCORD_CLIENT_ID?.trim() ||
   DEFAULT_DISCORD_CLIENT_ID
 
+export interface DiscordActivitySnapshot {
+  type: number
+  details: string
+  state: string
+  assets: {
+    large_image: string
+    large_text?: string
+    small_image: string
+    small_text: string
+  }
+  timestamps?: {
+    start: number
+    end: number
+  }
+  buttons: Array<{ label: string; url: string }>
+  instance: boolean
+}
+
 let client: RPC.Client | null = null
 let ready = false
 let connecting = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let lastPayload: DiscordPresencePayload | null = null
+let lastActivity: DiscordActivitySnapshot | null = null
 let statusListener: ((s: DiscordRpcStatus) => void) | null = null
 
 function clampText(raw: string | undefined, fallback: string): string {
@@ -66,25 +86,22 @@ async function teardownClient(): Promise<void> {
   emitStatus()
 }
 
-async function pushActivity(payload: DiscordPresencePayload | null): Promise<void> {
-  if (!client || !ready) return
-  if (!payload || !payload.title) {
-    try {
-      await client.clearActivity()
-    } catch {
-      /* silent */
-    }
-    return
-  }
-
-  const hasHttpCover = Boolean(payload.cover && /^https?:\/\//i.test(payload.cover))
+export function buildDiscordActivityPayload(
+  payload: DiscordPresencePayload,
+  nowMs = Date.now()
+): DiscordActivitySnapshot {
+  const coverClean = (payload.cover || '').trim()
+  const hasHttpCover = Boolean(coverClean && /^https?:\/\//i.test(coverClean))
   // Discord IPC SET_ACTIVITY expects Unix timestamps in SECONDS (10 digits), not milliseconds!
-  const nowSec = Math.floor(Date.now() / 1000)
+  const nowSec = Math.floor(nowMs / 1000)
   let timestamps: { start: number; end: number } | undefined
-  if (payload.playing && payload.duration > 0) {
-    const prog = Math.max(0, Math.min(payload.progress, payload.duration))
+  const rawDuration = Number(payload.duration)
+  if (payload.playing && Number.isFinite(rawDuration) && rawDuration > 0) {
+    const safeDuration = Math.floor(rawDuration)
+    const rawProgress = Number(payload.progress)
+    const prog = Math.max(0, Math.min(Number.isFinite(rawProgress) ? rawProgress : 0, safeDuration))
     const start = Math.floor(nowSec - prog)
-    const end = Math.floor(start + payload.duration)
+    const end = Math.floor(start + safeDuration)
     if (end > start) {
       timestamps = { start, end }
     }
@@ -92,19 +109,17 @@ async function pushActivity(payload: DiscordPresencePayload | null): Promise<voi
 
   const albumClean = (payload.album || '').trim()
   const titleClean = (payload.title || '').trim()
-  const assets: Record<string, string> = {
-    large_image: hasHttpCover ? payload.cover! : FALLBACK_ASSET_KEY
+  const assets: DiscordActivitySnapshot['assets'] = {
+    large_image: hasHttpCover ? coverClean : WAVE_LOGO_FALLBACK_URL,
+    small_image: WAVE_LOGO_ASSET_KEY,
+    small_text: payload.playing ? 'Wave' : 'На паузе'
   }
   // In Discord Listening cards, large_text renders as line 3 — only include when distinct from title
   if (albumClean && albumClean.toLowerCase() !== titleClean.toLowerCase()) {
     assets.large_text = clampText(albumClean, 'Wave')
   }
-  if (!payload.playing) {
-    assets.small_image = FALLBACK_ASSET_KEY
-    assets.small_text = 'На паузе'
-  }
 
-  const activity: Record<string, unknown> = {
+  const activity: DiscordActivitySnapshot = {
     type: 2, // ActivityType.Listening -> renders "Слушает Wave" + Spotify-style live progress bar!
     details: clampText(payload.title, 'Wave'),
     state: clampText(payload.artist ? `${payload.artist}` : 'Слушает музыку', 'Wave'),
@@ -115,6 +130,29 @@ async function pushActivity(payload: DiscordPresencePayload | null): Promise<voi
   if (timestamps) {
     activity.timestamps = timestamps
   }
+  return activity
+}
+
+export function getLastDiscordActivity(): DiscordActivitySnapshot | null {
+  return lastActivity
+}
+
+async function pushActivity(payload: DiscordPresencePayload | null): Promise<void> {
+  if (!payload || !payload.title) {
+    lastActivity = null
+    if (!client || !ready) return
+    try {
+      await client.clearActivity()
+    } catch {
+      /* silent */
+    }
+    return
+  }
+
+  const activity = buildDiscordActivityPayload(payload)
+  lastActivity = activity
+
+  if (!client || !ready) return
 
   try {
     await client.request('SET_ACTIVITY', {
@@ -197,6 +235,7 @@ export async function refreshDiscordRpcSettings(): Promise<DiscordRpcStatus> {
 
 export async function updateDiscordPresence(payload: DiscordPresencePayload | null): Promise<void> {
   lastPayload = payload
+  lastActivity = payload && payload.title ? buildDiscordActivityPayload(payload) : null
   const settings = getSettings()
   if (!settings.discordRpcEnabled) {
     if (ready) await teardownClient()
@@ -211,5 +250,6 @@ export async function updateDiscordPresence(payload: DiscordPresencePayload | nu
 
 export async function destroyDiscordRpc(): Promise<void> {
   lastPayload = null
+  lastActivity = null
   await teardownClient()
 }

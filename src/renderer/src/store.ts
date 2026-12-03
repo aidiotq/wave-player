@@ -348,6 +348,7 @@ interface State {
   closeCloudJam(): Promise<void>
   leaveCloudJam(): Promise<void>
   playList(tracks: Track[], i: number, wave?: boolean): void
+  playOriginalUncensored(track: Track): Promise<void>
   jumpInQueue(targetIndex: number): void
   startWave(source?: WaveSource): Promise<void>
   setWaveSource(source: WaveSource): void
@@ -485,6 +486,7 @@ let djRefillCount = 0
 let playSeq = 0
 let consecutivePlayErrors = 0
 let retriedFreshForSeq = -1
+let retriedOriginalForSeq = -1
 let errorSkipTimer: ReturnType<typeof setTimeout> | undefined
 let lastPreEndPrefetchKey = ''
 
@@ -1050,13 +1052,15 @@ export const useStore = create<State>((set, get) => {
     i: number,
     t: Track,
     prevTrack: Track | null,
-    useCrossfade: boolean
+    useCrossfade: boolean,
+    forceOriginal = false
   ): void => {
     recorded = false
     crossfading = false
     playSeq++
     const thisPlaySeq = playSeq
     retriedFreshForSeq = -1
+    retriedOriginalForSeq = forceOriginal ? thisPlaySeq : -1
     lastPreEndPrefetchKey = ''
     pendingMomentStart = null
     momentJumpLockUntil = 0
@@ -1065,10 +1069,13 @@ export const useStore = create<State>((set, get) => {
     cancelMicroFade()
     clearTimeout(errorSkipTimer)
     errorSkipTimer = undefined
-    const playableUrl = prefetchManager.getPlayableUrl(t)
+    const playableUrl = forceOriginal
+      ? streamUrl(t, true, true)
+      : prefetchManager.getPlayableUrl(t)
     const isOfflineDisk =
-      t.source === 'local' || get().cached.has(t.id) || get().offlineKeys.has(getOfflineTrackKey(t))
-    const isInstant = prefetchManager.isBuffered(t.id) || isOfflineDisk
+      !forceOriginal &&
+      (t.source === 'local' || get().cached.has(t.id) || get().offlineKeys.has(getOfflineTrackKey(t)))
+    const isInstant = (!forceOriginal && prefetchManager.isBuffered(t.id)) || isOfflineDisk
     const nextMomentMode: MomentPlaybackMode = get().momentMode === 'abLoop' ? 'moments' : get().momentMode
     set({
       queue,
@@ -1137,7 +1144,8 @@ export const useStore = create<State>((set, get) => {
     void ensureDjWave()
     void ensureWave()
     void window.api.djRecordPlayed({ artist: t.artist, title: t.title }).catch(() => undefined)
-    syncDiscord(true, 0)
+    // Immediately update Discord cover/title; timestamps anchor cleanly once audio starts playing (or immediately if instant)
+    syncDiscord(isInstant, 0)
     broadcastHostJam(true, 0, 'track_change')
   }
 
@@ -1449,6 +1457,17 @@ export const useStore = create<State>((set, get) => {
         return
       }
 
+      // Step 1b: perform 1 automatic global uncensored fallback re-resolve before skipping
+      if (retriedOriginalForSeq !== seqAtError && curTrack.source !== 'local') {
+        retriedOriginalForSeq = seqAtError
+        prefetchManager.invalidateTrack(curTrack.id)
+        set({ loading: true })
+        el.src = streamUrl(curTrack, true, true)
+        el.currentTime = 0
+        void el.play().catch(() => undefined)
+        return
+      }
+
       // Step 2: guard against infinite skip loops when network/provider is down
       consecutivePlayErrors++
       recorded = true
@@ -1646,6 +1665,7 @@ export const useStore = create<State>((set, get) => {
     fallbacks: {},
     settings: {
       crossSyncLikes: false,
+      preferGlobalUncensored: true,
       yandexQuality: '320',
       superWaveMix: { yandex: 35, spotify: 30, soundcloud: 20, local: 15 },
       minimizeToTray: true,
@@ -2814,6 +2834,22 @@ export const useStore = create<State>((set, get) => {
       waveGenSeq++
       set({ waveMode: wave, playingRadio: null, playingArtistId: null, playingDjAlbumId: null })
       playAt(tracks, i, false)
+    },
+
+    playOriginalUncensored: async (track) => {
+      if (!track?.id || track.source === 'local') return
+      void report(false)
+      consecutivePlayErrors = 0
+      prefetchManager.invalidateTrack(track.id)
+      await window.api.upsert([track]).catch(() => undefined)
+      const s = get()
+      const prevTrack = s.current
+      const existingIdx = s.queue.findIndex((q) => q.id === track.id)
+      const nextQueue = existingIdx >= 0 ? s.queue : [track]
+      const nextIdx = existingIdx >= 0 ? existingIdx : 0
+      cancelDjSpeech(false)
+      startTrackPlayback(nextQueue, nextIdx, track, prevTrack, false, true)
+      get().notify('Включён оригинал (без цензуры / глобальный поиск)')
     },
 
     jumpInQueue: (targetIndex) => {

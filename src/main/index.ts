@@ -116,7 +116,7 @@ import { applyBlacklistPenalty, applyEvent, moodMix, waveNext } from './recommen
 import { generateArtistRadio, generateTrackRadio } from './trackRadio'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
 import { fetchLyrics, searchByLyrics } from './lyrics'
-import { matchTracks } from './trackResolver'
+import { isCensoredVariant, matchTracks, rankGlobalSearchTracks, stripCensoredTagsForSearch } from './trackResolver'
 import { invalidatePrefetch, prefetchNextTrackUrl } from './prefetchEngine'
 import {
   generateDjAlbum,
@@ -213,6 +213,7 @@ import {
 import {
   destroyDiscordRpc,
   getDiscordRpcStatus,
+  getLastDiscordActivity,
   initDiscordRpc,
   onDiscordRpcStatusChange,
   refreshDiscordRpcSettings,
@@ -988,7 +989,14 @@ function registerSecurityHeaders(): void {
     'https://e-cdns-images.dzcdn.net/',
     'https://cdn.last.fm/',
     'https://lastfm.freetls.fastly.net/',
-    'https://i.scdn.co/'
+    'https://i.scdn.co/',
+    'https://i.ytimg.com/',
+    'https://lh3.googleusercontent.com/',
+    'https://is1-ssl.mzstatic.com/',
+    'https://is2-ssl.mzstatic.com/',
+    'https://is3-ssl.mzstatic.com/',
+    'https://is4-ssl.mzstatic.com/',
+    'https://is5-ssl.mzstatic.com/'
   ]
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
@@ -1108,25 +1116,29 @@ function registerProtocol(): void {
       }
       const id = decodeURIComponent(u.pathname.slice(1))
       const forceFresh = u.searchParams.get('fresh') === '1'
-      if (forceFresh) {
+      const forceOriginal = u.searchParams.get('original') === '1'
+      if (forceFresh || forceOriginal) {
         invalidatePrefetch(id)
         yt.invalidateUrl(id)
       }
 
-      // Instant offline playback priority: check offline_tracks on disk BEFORE any network call!
-      const offlineHit = findOfflineTrack(id)
-      if (
-        offlineHit &&
-        isAllowedAudioFile(offlineHit.filePath) &&
-        (isPathInsideDir(offlineHit.filePath, offlineCacheDir()) ||
-          isPathInsideDir(offlineHit.filePath, legacyCacheDir())) &&
-        existsSync(offlineHit.filePath)
-      ) {
-        return serveFile(offlineHit.filePath, req)
+      // Instant offline playback priority (skipped when user explicitly requests global uncensored original)
+      if (!forceOriginal) {
+        const offlineHit = findOfflineTrack(id)
+        if (
+          offlineHit &&
+          isAllowedAudioFile(offlineHit.filePath) &&
+          (isPathInsideDir(offlineHit.filePath, offlineCacheDir()) ||
+            isPathInsideDir(offlineHit.filePath, legacyCacheDir())) &&
+          existsSync(offlineHit.filePath)
+        ) {
+          return serveFile(offlineHit.filePath, req)
+        }
       }
       const t = getTrack(id)
       if (!t) return new Response('not found', { status: 404 })
       if (
+        !forceOriginal &&
         t.cachedPath &&
         isAllowedAudioFile(t.cachedPath) &&
         (isPathInsideDir(t.cachedPath, offlineCacheDir()) || isPathInsideDir(t.cachedPath, legacyCacheDir())) &&
@@ -1140,13 +1152,20 @@ function registerProtocol(): void {
       }
 
       const rangeHdr = req.headers.get('range') ?? 'bytes=0-'
-      const quality = getSettings().yandexQuality
+      const appSettings = getSettings()
+      const quality = appSettings.yandexQuality
+      const preferGlobalUncensored = forceOriginal || Boolean(appSettings.preferGlobalUncensored)
+      const searchTitle = preferGlobalUncensored ? stripCensoredTagsForSearch(t.title) || t.title : t.title
 
-      const tryYandexMatchedFallback = async (fromSource: 'spotify' | 'soundcloud' | 'yandex'): Promise<Response | null> => {
-        if (!getYandexToken()) return null
+      const tryYandexMatchedFallback = async (
+        fromSource: 'spotify' | 'soundcloud' | 'yandex' | 'deezer'
+      ): Promise<Response | null> => {
+        if (forceOriginal || !getYandexToken()) return null
         try {
-          const candidates = await searchYandexTracks(t.artist, t.title, 5)
-          const matched = matchTracks(candidates, t, false)
+          const candidates = await searchYandexTracks(t.artist, searchTitle, 5)
+          const matched = matchTracks(candidates, { ...t, title: searchTitle }, false, {
+            preferUncensored: preferGlobalUncensored
+          })
           for (const alt of matched.slice(0, 2)) {
             const resp = await tryProviderStream(
               forceFresh,
@@ -1169,15 +1188,19 @@ function registerProtocol(): void {
         return null
       }
 
-      const trySoundCloudMatchedFallback = async (fromSource: 'spotify' | 'yandex' | 'soundcloud'): Promise<Response | null> => {
-        if (!getSoundCloudToken()) return null
+      const trySoundCloudMatchedFallback = async (
+        fromSource: 'spotify' | 'yandex' | 'soundcloud' | 'deezer'
+      ): Promise<Response | null> => {
         try {
-          const candidates = await searchSoundCloudTracks(t.artist, t.title, 5)
-          const matched = matchTracks(candidates, t, false)
-          for (const scAlt of matched.slice(0, 2)) {
+          // Works with or without SoundCloud login (via web client_id) and rejects 30s Go+ previews & DRM-only tracks
+          const candidates = await searchSoundCloudTracks(t.artist, searchTitle, 10, t.duration)
+          const matched = matchTracks(candidates, { ...t, title: searchTitle }, true, {
+            preferUncensored: preferGlobalUncensored
+          })
+          for (const scAlt of matched.slice(0, 3)) {
             const resp = await tryProviderStream(
               forceFresh,
-              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal),
+              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal, t.duration),
               () => {
                 invalidateSoundCloudUrl(scAlt.ref)
                 invalidatePrefetch(id)
@@ -1196,8 +1219,33 @@ function registerProtocol(): void {
         return null
       }
 
-      // 1. Primary Yandex Music stream (with 1x forceFresh retry -> SoundCloud -> yt-dlp)
-      if (t.source === 'yandex' && getYandexToken()) {
+      // 0. Explicit "Original (Uncensored / Global)" override OR censored regional track with global uncensored preference:
+      //    Resolve straight from global YouTube Music / Topic -> SoundCloud (non-preview)
+      const routeGlobalOriginalFirst =
+        forceOriginal || (t.source === 'yandex' && preferGlobalUncensored && isCensoredVariant(t.title))
+      if (routeGlobalOriginalFirst) {
+        const ytOrigRes = await tryProviderStream(
+          forceFresh,
+          async (fresh) => {
+            const url = await yt.resolveStreamUrl(t, { forceFresh: fresh, preferOriginal: true })
+            if (!isSafeHttpUrl(url, { httpsOnly: true })) {
+              throw new Error('Blocked unsafe stream URL')
+            }
+            return net.fetch(url, { headers: { Range: rangeHdr } })
+          },
+          () => {
+            yt.invalidateUrl(t.id)
+            invalidatePrefetch(id)
+          }
+        )
+        if (ytOrigRes) return withCors(ytOrigRes)
+
+        const scOrigRes = await trySoundCloudMatchedFallback(t.source === 'yandex' ? 'yandex' : 'deezer')
+        if (scOrigRes) return scOrigRes
+      }
+
+      // 1. Primary Yandex Music stream (with 1x forceFresh retry -> yt-dlp global -> SoundCloud)
+      if (!forceOriginal && t.source === 'yandex' && getYandexToken()) {
         const ymRes = await tryProviderStream(
           forceFresh,
           (fresh) => fetchYandexStreamResponse(t.ref, rangeHdr, quality, fresh),
@@ -1214,11 +1262,11 @@ function registerProtocol(): void {
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
       }
 
-      // 1b. Primary SoundCloud stream (with 1x forceFresh retry -> Yandex -> yt-dlp)
-      if (t.source === 'soundcloud') {
+      // 1b. Primary SoundCloud stream (strictly rejects 30s Go+ previews -> falls back to yt-dlp / Yandex)
+      if (!forceOriginal && t.source === 'soundcloud') {
         const scRes = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal),
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration),
           () => {
             invalidateSoundCloudUrl(t.ref)
             invalidatePrefetch(id)
@@ -1232,8 +1280,8 @@ function registerProtocol(): void {
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
       }
 
-      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud (top 5 ranked) -> yt-dlp
-      if (t.source === 'spotify') {
+      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud (non-preview) -> yt-dlp
+      if (!forceOriginal && t.source === 'spotify') {
         const ymFallback = await tryYandexMatchedFallback('spotify')
         if (ymFallback) return ymFallback
 
@@ -1243,11 +1291,14 @@ function registerProtocol(): void {
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'ytdlp' })
       }
 
-      // 3. yt-dlp stream (with 1x automatic forceFresh retry on 403/404/network error)
+      // 3. Global studio audio via yt-dlp (YouTube Music / Topic primary for Deezer & worldwide catalog, 1x forceFresh retry on 403/410/error)
       const ytRes = await tryProviderStream(
         forceFresh,
         async (fresh) => {
-          const url = await yt.resolveStreamUrl(t, { forceFresh: fresh })
+          const url = await yt.resolveStreamUrl(t, {
+            forceFresh: fresh,
+            preferOriginal: preferGlobalUncensored
+          })
           if (!isSafeHttpUrl(url, { httpsOnly: true })) {
             throw new Error('Blocked unsafe stream URL')
           }
@@ -1260,12 +1311,13 @@ function registerProtocol(): void {
       )
       if (ytRes) return withCors(ytRes)
 
-      // 4. Final fallback for Deezer tracks if yt-dlp fails: try connected Yandex / SoundCloud
-      if (t.source === 'deezer') {
-        const ymFallback = await tryYandexMatchedFallback('yandex')
-        if (ymFallback) return ymFallback
-        const scFallback = await trySoundCloudMatchedFallback('soundcloud')
+      // 4. Secondary cascade for Deezer & YouTube tracks if yt-dlp fails:
+      //    SoundCloud (works keyless, rejects 30s Go+ previews) -> connected Yandex Music
+      if (t.source === 'deezer' || t.source === 'youtube') {
+        const scFallback = await trySoundCloudMatchedFallback('deezer')
         if (scFallback) return scFallback
+        const ymFallback = await tryYandexMatchedFallback('deezer')
+        if (ymFallback) return ymFallback
       }
 
       return new Response('upstream error', { status: 502 })
@@ -1302,7 +1354,7 @@ function registerIpc(): void {
       const page = await dz.searchTracksPage(cleanQ, safeLimit, safeOffset)
       return {
         artists: [],
-        deezer: hydrateTracks(page.tracks),
+        deezer: hydrateTracks(rankGlobalSearchTracks(page.tracks, cleanQ)),
         youtube: [],
         hasMore: page.hasMore,
         nextOffset: page.nextOffset,
@@ -1310,18 +1362,21 @@ function registerIpc(): void {
       }
     }
 
-    const [artists, page, youtube] = await Promise.all([
+    const [artists, page, itunesTracks, youtube] = await Promise.all([
       dz.searchArtists(cleanQ, 8).catch(() => []),
       dz.searchTracksPage(cleanQ, safeLimit, 0),
+      dz.searchItunesGlobal(cleanQ, 20).catch(() => []),
       yt.searchYoutube(cleanQ)
     ])
+    // Merge global Deezer + iTunes catalogs, deduplicating and prioritizing Explicit / uncensored studio originals
+    const mergedGlobal = rankGlobalSearchTracks([...page.tracks, ...itunesTracks], cleanQ)
     return {
       artists,
-      deezer: hydrateTracks(page.tracks),
+      deezer: hydrateTracks(mergedGlobal),
       youtube: hydrateTracks(youtube),
       hasMore: page.hasMore,
       nextOffset: page.nextOffset,
-      total: page.total
+      total: Math.max(page.total, mergedGlobal.length)
     }
   })
   h('chart', async () => hydrateTracks(await dz.chart()))
@@ -2247,6 +2302,7 @@ function registerIpc(): void {
   })
   h('discordUpdatePresence', (payload: DiscordPresencePayload | null) => updateDiscordPresence(payload))
   h('discordStatus', () => getDiscordRpcStatus())
+  h('discordLastActivity', () => getLastDiscordActivity())
   h('update:check', () => checkForUpdates(true))
   h('update:install', () => installUpdate())
   h('update:get-status', () => getUpdateStatus())

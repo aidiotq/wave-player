@@ -133,6 +133,45 @@ export async function search(q: string): Promise<Track[]> {
   return page.tracks
 }
 
+/**
+ * Global keyless iTunes Search API catalog lookup (US/global storefront, explicit=Yes)
+ * to complement Deezer with worldwide studio releases and accurate explicit flags.
+ */
+export async function searchItunesGlobal(q: string, limit = 20, signal?: AbortSignal): Promise<Track[]> {
+  const clean = q.trim()
+  if (!clean || signal?.aborted) return []
+  const safeLimit = Math.max(1, Math.min(35, Math.round(limit) || 20))
+  try {
+    const fetchSignal = signal ? AbortSignal.any([AbortSignal.timeout(7500), signal]) : AbortSignal.timeout(7500)
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&media=music&entity=song&limit=${safeLimit}&explicit=Yes`
+    const r = await fetch(url, { signal: fetchSignal })
+    if (!r.ok) return []
+    const json = (await r.json()) as any
+    const results: any[] = Array.isArray(json?.results) ? json.results : []
+    return results
+      .filter((item) => item && item.trackId && item.trackName && item.artistName)
+      .map(
+        (item): Track => ({
+          id: `dz:itunes_${item.trackId}`,
+          title: String(item.trackName || '').trim(),
+          artist: String(item.artistName || '').trim(),
+          album: String(item.collectionName || '').trim(),
+          duration: Math.round((Number(item.trackTimeMillis) || 0) / 1000),
+          cover: String(item.artworkUrl100 || item.artworkUrl60 || '')
+            .replace(/100x100bb/i, '600x600bb')
+            .replace(/60x60bb/i, '600x600bb')
+            .replace(/^http:\/\//i, 'https://'),
+          genre: String(item.primaryGenreName || ''),
+          source: 'deezer',
+          ref: `itunes:${item.trackId}`,
+          explicit: String(item.trackExplicitness || '').toLowerCase() === 'explicit'
+        })
+      )
+  } catch {
+    return []
+  }
+}
+
 export async function searchArtists(q: string, limit = 8): Promise<ArtistSummary[]> {
   const clean = q.trim()
   if (!clean) return []

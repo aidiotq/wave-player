@@ -1018,9 +1018,13 @@ export function getAnalyser(): AnalyserNode | null {
   return analyser
 }
 
-export function streamUrl(t: Track, forceFresh = false): string {
+export function streamUrl(t: Track, forceFresh = false, forceOriginal = false): string {
   const base = `wave://stream/${encodeURIComponent(t.id)}`
-  return forceFresh ? `${base}?fresh=1&t=${Date.now()}` : base
+  const params: string[] = []
+  if (forceFresh) params.push('fresh=1')
+  if (forceOriginal) params.push('original=1')
+  if (params.length > 0) params.push(`t=${Date.now()}`)
+  return params.length > 0 ? `${base}?${params.join('&')}` : base
 }
 
 export function fmt(s: number): string {

@@ -1591,6 +1591,7 @@ function maskApiKey(key: string): string {
 
 const DEFAULT_SETTINGS: AppSettings = {
   crossSyncLikes: false,
+  preferGlobalUncensored: true,
   yandexQuality: '320',
   superWaveMix: { yandex: 35, spotify: 30, soundcloud: 20, local: 15 },
   minimizeToTray: true,
@@ -1712,6 +1713,7 @@ export function getSettings(): AppSettings {
     const aiDjVoiceEnabled = aiDjVoice !== 'off'
     return {
       crossSyncLikes: Boolean(parsed.crossSyncLikes),
+      preferGlobalUncensored: parsed.preferGlobalUncensored ?? DEFAULT_SETTINGS.preferGlobalUncensored,
       yandexQuality: parsed.yandexQuality === '192' ? '192' : '320',
       superWaveMix: {
         yandex: Number(parsed.superWaveMix?.yandex ?? DEFAULT_SETTINGS.superWaveMix.yandex),
@@ -1820,6 +1822,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   }
   const next: AppSettings = {
     crossSyncLikes: patch.crossSyncLikes ?? cur.crossSyncLikes,
+    preferGlobalUncensored: patch.preferGlobalUncensored ?? cur.preferGlobalUncensored,
     yandexQuality: patch.yandexQuality ?? cur.yandexQuality,
     superWaveMix: patch.superWaveMix ? { ...cur.superWaveMix, ...patch.superWaveMix } : cur.superWaveMix,
     minimizeToTray: patch.minimizeToTray ?? cur.minimizeToTray,

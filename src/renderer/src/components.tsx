@@ -2812,6 +2812,7 @@ export function TrackContextMenu({
     social,
     addToWaveFlow,
     tuneWaveByTrack,
+    playOriginalUncensored,
     openTrackRadio,
     openArtistPage,
     toggleLike,
@@ -2972,6 +2973,18 @@ export function TrackContextMenu({
         <Sparkles size={15} className="text-accent shrink-0" />
         <span>Настроить волну по этому треку</span>
       </button>
+      {track.source !== 'local' && (
+        <button
+          onClick={() => {
+            void playOriginalUncensored(track)
+            onClose()
+          }}
+          className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#00F5D4]/15 text-xs font-semibold text-white flex items-center gap-2.5 active:scale-95 transition-all"
+        >
+          <Sparkles size={15} className="text-[#00F5D4] shrink-0" />
+          <span>Оригинал (без цензуры)</span>
+        </button>
+      )}
       <div className="my-1 border-t border-white/10" />
       <button
         onClick={() => {

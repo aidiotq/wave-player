@@ -1327,6 +1327,45 @@ export function LikedTracksView() {
   )
 }
 
+function normalizeTrackDedupePart(value: string): string {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function scoreLibraryTrackReliability(t: Track, cachedSet: Set<string>): number {
+  let score = 0
+  if (t.source === 'local') score += 1000
+  if (t.cached || cachedSet.has(t.id)) score += 500
+  if (t.source === 'yandex' || t.source === 'soundcloud' || t.source === 'deezer') score += 200
+  else if (t.source === 'youtube') score += 150
+  else if (t.source === 'spotify') score += 100
+  if (t.cover) score += 20
+  if (t.duration > 0) score += 15
+  if (t.album) score += 10
+  if (t.genre) score += 5
+  if (t.ref) score += 5
+  return score
+}
+
+function deduplicateAllTabTracks(tracks: Track[], cachedSet: Set<string>): Track[] {
+  const byKey = new Map<string, { track: Track; score: number }>()
+  for (const t of tracks) {
+    const artistNorm = normalizeTrackDedupePart(t.artist)
+    const titleNorm = normalizeTrackDedupePart(t.title)
+    const key = artistNorm || titleNorm ? `${artistNorm}::${titleNorm}` : t.id
+    const score = scoreLibraryTrackReliability(t, cachedSet)
+    const existing = byKey.get(key)
+    if (!existing || score > existing.score) {
+      byKey.set(key, { track: t, score })
+    }
+  }
+  return Array.from(byKey.values(), (v) => v.track)
+}
+
 export function LibraryView() {
   const setView = useStore((s) => s.setView)
   const [plSubTab, setPlSubTab] = useState<'personal' | 'shared'>('personal')
@@ -1433,19 +1472,12 @@ export function LibraryView() {
     [openedLocalPlaylistId, localPlaylists]
   )
 
-  const list = useMemo(
-    () =>
-      all.filter((t) =>
-        tab === 'yandex'
-          ? t.source === 'yandex'
-          : tab === 'soundcloud'
-            ? t.source === 'soundcloud'
-            : tab === 'local'
-              ? t.source === 'local'
-              : true
-      ),
-    [all, tab]
-  )
+  const list = useMemo(() => {
+    if (tab === 'yandex') return all.filter((t) => t.source === 'yandex')
+    if (tab === 'soundcloud') return all.filter((t) => t.source === 'soundcloud')
+    if (tab === 'local') return all.filter((t) => t.source === 'local')
+    return deduplicateAllTabTracks(all, cached)
+  }, [all, tab, cached])
 
   const filteredList = useMemo(() => {
     const clean = localQuery.trim().toLowerCase()

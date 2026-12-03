@@ -120,7 +120,64 @@ export function routeLocalCommand(
   const clean = normalizeCommand(rawText)
   if (!clean) return { matched: false }
 
-  // 1. Game Mode (Игровой режим)
+  // 1. Audio Effects & Reset (highest priority — before search/play/navigation)
+  if (
+    /^(?:сбрось|выключи|отключи|отруби|убери|очисти|reset|clear|disable|turn\s+off|switch\s+off)\s+(?:все\s+)?(?:аудио[\s-]?)?(?:эффекты|fx|effects)(?:\s+и\s+эквалайзер)?$/i.test(
+      clean
+    ) ||
+    /^(?:без\s+эффектов|чистый\s+звук|обычный\s+звук|нормальный\s+звук|стандартный\s+звук|верни\s+обычный\s+звук|normal\s+sound|clean\s+sound|no\s+effects)$/i.test(
+      clean
+    )
+  ) {
+    return makeMatched(persona, userName, { type: 'reset_effects' }, 'reset_effects')
+  }
+
+  const fxMatch =
+    /^(?:(включи|вруби|выключи|отключи|отруби|убери|сбрось|активируй|поставь|запусти|сделай|добавь|накинь|переключи|enable|disable|turn\s+on|turn\s+off|switch\s+on|switch\s+off|activate|deactivate|toggle)\s+)?(?:(?:эффект|режим|звук|аудио)\s+)?(8d\s*(?:audio|sound|звук|аудио)?|8д\s*(?:аудио|звук)?|8\s*d(?:\s*(?:audio|sound|звук|аудио))?|объемный\s+звук|объемное\s+аудио|slowed\s*(?:\+|и|and|&|\/)?\s*reverb|slowed|reverb|слоуд\s*(?:\+|и|and|&|\/)?\s*реверб|слоу\s*(?:\+|и|and|&|\/)?\s*реверб|слоуд|слоу|реверб|замедление|замедли(?:\s+(?:трек|песню|музыку|звук))?|медленнее|nightcore|найт\s*кор|ускорь(?:\s+(?:трек|песню|музыку|звук))?|ускорение|быстрее|басс?\s*буст|bass\s*boost|басы|вокал|vocal)(?:\s+(?:эффект|режим|звук))?$/i.exec(
+      clean
+    )
+  if (fxMatch) {
+    const verb = (fxMatch[1] || '').toLowerCase()
+    const target = fxMatch[2].toLowerCase()
+    const isSpeedAction = /^(?:ускорь|быстрее|замедли|медленнее)/.test(target)
+    const enable =
+      /^(?:включи|вруби|активируй|поставь|запусти|сделай|добавь|накинь|enable|turn\s+on|switch\s+on|activate)$/.test(
+        verb
+      ) || (!verb && isSpeedAction)
+    const disable = /^(?:выключи|отключи|отруби|убери|сбрось|disable|turn\s+off|switch\s+off|deactivate)$/.test(verb)
+    let effect: AgentAudioEffectKey
+    let label: string
+    if (target.includes('8') || target.includes('объемн')) {
+      effect = 'audio8d'
+      label = '8D Audio'
+    } else if (
+      target.includes('night') ||
+      target.includes('найт') ||
+      target.includes('ускор') ||
+      target.includes('быстр')
+    ) {
+      effect = 'nightcore'
+      label = 'Nightcore'
+    } else if (target.includes('bass') || target.includes('бас')) {
+      effect = 'bassBoost'
+      label = 'Bass Boost'
+    } else if (target.includes('vocal') || target.includes('вокал')) {
+      effect = 'vocal'
+      label = 'Вокал EQ'
+    } else {
+      effect = 'slowedReverb'
+      label = 'Slowed+Reverb'
+    }
+    return makeMatched(
+      persona,
+      userName,
+      { type: 'toggle_effect', effect, ...(enable ? { enabled: true } : disable ? { enabled: false } : {}) },
+      disable ? 'effect_off' : 'effect_on',
+      label
+    )
+  }
+
+  // 2. Game Mode (Игровой режим)
   if (
     /^(?:включи|активируй|запусти|enable|turn\s+on)\s+(?:игровой\s+режим|режим\s+игры|game\s*mode)$/i.test(clean) ||
     /^(?:игровой\s+режим|game\s*mode)\s+(?:вкл|on)$/i.test(clean)
@@ -365,53 +422,6 @@ export function routeLocalCommand(
   }
   if (/^(?:громче|погромче|сделай\s+погромче|сделай\s+громче|прибавь(?:\s+звук|\s+громкость)?|louder|volume\s+up)$/i.test(clean)) {
     return makeMatched(persona, userName, { type: 'adjust_volume', delta: 0.15 }, 'volume_up')
-  }
-
-  // 12. Reset ALL Effects & EQ
-  if (
-    /^(?:сбрось|выключи|отключи|убери|очисти|reset|clear|disable)\s+(?:все\s+)?(?:аудио[\s-]?)?(?:эффекты|fx|effects)(?:\s+и\s+эквалайзер)?$/i.test(
-      clean
-    ) ||
-    /^(?:чистый\s+звук|обычный\s+звук|верни\s+обычный\s+звук)$/i.test(clean)
-  ) {
-    return makeMatched(persona, userName, { type: 'reset_effects' }, 'reset_effects')
-  }
-
-  // 13. Audio Effects (8D, Slowed+Reverb, Nightcore, Bass Boost, Vocal)
-  const fxMatch =
-    /^(включи|выключи|отключи|убери|активируй|поставь|enable|disable|turn\s+on|turn\s+off|toggle)\s+(?:эффект\s+|режим\s+)?(8d|8д|8\s*d|8d\s*audio|8д\s*аудио|реверб|слоуд\s*реверб|слоуд\s*\+\s*реверб|slowed|slowed\s*\+?\s*reverb|слоу|замедление|найткор|nightcore|басс?\s*буст|bass\s*boost|басы|вокал|vocal)$/i.exec(
-      clean
-    )
-  if (fxMatch) {
-    const verb = fxMatch[1].toLowerCase()
-    const target = fxMatch[2].toLowerCase()
-    const enable = /^(?:включи|активируй|поставь|enable|turn\s+on)$/.test(verb)
-    const disable = /^(?:выключи|отключи|убери|disable|turn\s+off)$/.test(verb)
-    let effect: AgentAudioEffectKey
-    let label: string
-    if (target.includes('8')) {
-      effect = 'audio8d'
-      label = '8D Audio'
-    } else if (target.includes('night') || target.includes('найт')) {
-      effect = 'nightcore'
-      label = 'Nightcore'
-    } else if (target.includes('bass') || target.includes('бас')) {
-      effect = 'bassBoost'
-      label = 'Bass Boost'
-    } else if (target.includes('vocal') || target.includes('вокал')) {
-      effect = 'vocal'
-      label = 'Вокал EQ'
-    } else {
-      effect = 'slowedReverb'
-      label = 'Slowed+Reverb'
-    }
-    return makeMatched(
-      persona,
-      userName,
-      { type: 'toggle_effect', effect, ...(enable ? { enabled: true } : disable ? { enabled: false } : {}) },
-      disable ? 'effect_off' : 'effect_on',
-      label
-    )
   }
 
   // 14. Equalizer Presets

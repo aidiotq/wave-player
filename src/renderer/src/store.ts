@@ -475,7 +475,7 @@ const save = (k: string, v: unknown): void => localStorage.setItem(k, JSON.strin
 const WAVE_REFILL_THRESHOLD = 4
 const WAVE_BATCH_SIZE = 9
 const WAVE_HISTORY_LIMIT = 8
-const MAX_CONSECUTIVE_PLAY_ERRORS = 4
+const MAX_CONSECUTIVE_PLAY_ERRORS = 3
 
 let recorded = false
 let crossfading = false
@@ -1126,7 +1126,20 @@ export const useStore = create<State>((set, get) => {
         }
       })
       .catch(() => undefined)
-    const onFail = (): void => set({ playing: false, loading: false })
+    const onFail = (err?: unknown): void => {
+      // Ignore benign AbortError caused by rapid track switching or fresh-retry src swap
+      if (playSeq !== thisPlaySeq) return
+      const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : ''
+      if (errName === 'AbortError') return
+      console.warn('[Wave Player] audio.play() rejected:', {
+        trackId: t.id,
+        title: `${t.artist} — ${t.title}`,
+        source: t.source,
+        url: playableUrl,
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? '')
+      })
+      set({ playing: false, loading: false })
+    }
 
     if (useCrossfade && get().crossfade > 0 && prevTrack && prevTrack.id !== t.id) {
       syncPrefetch(queue, i, prevTrack.id)
@@ -1422,12 +1435,44 @@ export const useStore = create<State>((set, get) => {
     })
     el.addEventListener('ended', () => {
       if (!isActiveAudio(el)) return
+      const curTrack = get().current
       const loop = get().abLoop
       if (loop?.active && loop.endSec > loop.startSec + 0.25) {
         el.currentTime = loop.startSec
         set({ progress: loop.startSec })
         void el.play().catch(() => undefined)
         syncDiscord(true, loop.startSec)
+        return
+      }
+      // Guard against premature `ended` (e.g. truncated stream or 0:10 broken container on a full track >45s)
+      const reportedDur = isFinite(el.duration) && el.duration > 0 ? el.duration : 0
+      const momentsActive = get().momentMode === 'moments' && get().moments.length > 0
+      if (
+        curTrack &&
+        curTrack.source !== 'local' &&
+        curTrack.duration > 45 &&
+        !momentsActive &&
+        el.currentTime < 25 &&
+        (reportedDur === 0 || reportedDur < 25) &&
+        retriedOriginalForSeq !== playSeq
+      ) {
+        const seqAtEnd = playSeq
+        retriedFreshForSeq = seqAtEnd
+        retriedOriginalForSeq = seqAtEnd
+        prefetchManager.invalidateTrack(curTrack.id)
+        console.warn('[Wave Player] Premature ended (<25s for full track), retrying via global cascade:', {
+          trackId: curTrack.id,
+          title: `${curTrack.artist} — ${curTrack.title}`,
+          source: curTrack.source,
+          expectedDuration: curTrack.duration,
+          reportedDuration: reportedDur,
+          currentTime: el.currentTime,
+          src: el.currentSrc || el.src
+        })
+        set({ loading: true })
+        el.src = streamUrl(curTrack, true, true)
+        el.currentTime = 0
+        void el.play().catch(() => undefined)
         return
       }
       if (get().sleepTimer.mode === 'trackEnd') {
@@ -1445,10 +1490,29 @@ export const useStore = create<State>((set, get) => {
       const curTrack = get().current
       if (!isActiveAudio(el) || !curTrack) return
       const seqAtError = playSeq
+      const mediaErr = el.error
+      const codeNames: Record<number, string> = {
+        1: 'MEDIA_ERR_ABORTED',
+        2: 'MEDIA_ERR_NETWORK',
+        3: 'MEDIA_ERR_DECODE',
+        4: 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+      }
+      const errInfo = {
+        trackId: curTrack.id,
+        title: `${curTrack.artist} — ${curTrack.title}`,
+        source: curTrack.source,
+        url: el.currentSrc || el.src,
+        code: mediaErr?.code ?? 0,
+        codeName: mediaErr ? (codeNames[mediaErr.code] ?? 'UNKNOWN') : 'NONE',
+        message: mediaErr?.message || '',
+        networkState: el.networkState,
+        readyState: el.readyState
+      }
 
       // Step 1: perform 1 automatic forceFresh re-resolve (bypassing Blob & stream caches) before skipping
       if (retriedFreshForSeq !== seqAtError && curTrack.source !== 'local') {
         retriedFreshForSeq = seqAtError
+        console.warn('[Wave Player] Playback error, retrying with forceFresh=1:', errInfo)
         prefetchManager.invalidateTrack(curTrack.id)
         set({ loading: true })
         el.src = streamUrl(curTrack, true)
@@ -1460,6 +1524,7 @@ export const useStore = create<State>((set, get) => {
       // Step 1b: perform 1 automatic global uncensored fallback re-resolve before skipping
       if (retriedOriginalForSeq !== seqAtError && curTrack.source !== 'local') {
         retriedOriginalForSeq = seqAtError
+        console.warn('[Wave Player] Playback error after fresh retry, retrying via global cascade:', errInfo)
         prefetchManager.invalidateTrack(curTrack.id)
         set({ loading: true })
         el.src = streamUrl(curTrack, true, true)
@@ -1468,9 +1533,14 @@ export const useStore = create<State>((set, get) => {
         return
       }
 
-      // Step 2: guard against infinite skip loops when network/provider is down
+      // Step 2: guard against infinite skip loops when network/provider is down (stop after 3 consecutive failures)
       consecutivePlayErrors++
       recorded = true
+      console.error('[Wave Player] Track playback failed permanently:', {
+        ...errInfo,
+        consecutivePlayErrors,
+        maxConsecutivePlayErrors: MAX_CONSECUTIVE_PLAY_ERRORS
+      })
       if (consecutivePlayErrors >= MAX_CONSECUTIVE_PLAY_ERRORS) {
         consecutivePlayErrors = 0
         clearTimeout(errorSkipTimer)
@@ -1478,11 +1548,13 @@ export const useStore = create<State>((set, get) => {
         el.pause()
         set({ playing: false, loading: false })
         syncMiniPlayer(true)
-        get().notify('Не удалось воспроизвести несколько треков подряд — воспроизведение остановлено')
+        get().notify(
+          `Воспроизведение остановлено: ${MAX_CONSECUTIVE_PLAY_ERRORS} трека подряд не удалось загрузить. Проверьте сеть или попробуйте позже.`
+        )
         return
       }
 
-      get().notify('Не удалось воспроизвести трек — пропускаю')
+      get().notify(`Не удалось воспроизвести «${curTrack.title}» — перехожу к следующему треку`)
       clearTimeout(errorSkipTimer)
       errorSkipTimer = setTimeout(() => {
         if (playSeq !== seqAtError) return
@@ -2281,6 +2353,7 @@ export const useStore = create<State>((set, get) => {
           duration: dur,
           buffered: readAudioBufferedEnd(el)
         })
+        socialManager.handleAppResume('window-shown')
       } else {
         set({ windowHidden: true })
       }
@@ -2289,6 +2362,9 @@ export const useStore = create<State>((set, get) => {
     setWindowActive: (windowActive) => {
       if (get().windowActive === windowActive) return
       set({ windowActive })
+      if (windowActive) {
+        socialManager.handleAppResume('window-active')
+      }
     },
 
     openMiniPlayer: async () => {
@@ -2462,11 +2538,16 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
-    toggleFriendsDrawer: () =>
+    toggleFriendsDrawer: () => {
+      const willOpen = !get().friendsOpen
       set((s) => ({
         friendsOpen: !s.friendsOpen,
         djChatOpen: !s.friendsOpen ? false : s.djChatOpen
-      })),
+      }))
+      if (willOpen) {
+        socialManager.handleAppResume('friends-drawer')
+      }
+    },
     setAuthModalOpen: (authModalOpen) => set({ authModalOpen }),
     setUnlockModalOpen: (unlockModalOpen) => set({ unlockModalOpen }),
     refreshWaveProfile: async () => {

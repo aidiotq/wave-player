@@ -94,10 +94,17 @@ function target(t: Track): string {
 }
 
 const urlCache = new Map<string, { url: string; exp: number }>()
+const trackKeyById = new Map<string, string>()
 
 export function invalidateUrl(id: string): void {
   urlCache.delete(id)
   urlCache.delete(`${id}:orig`)
+  const tk = trackKeyById.get(id)
+  if (tk) {
+    invalidateResolverCache(tk)
+    invalidateResolverCache(`${tk}::orig`)
+    trackKeyById.delete(id)
+  }
 }
 
 async function fetchYtSearchCandidates(searchExpr: string): Promise<YtCandidate[]> {
@@ -168,10 +175,15 @@ async function findYoutubeCandidateUrls(t: Track, preferOriginal: boolean): Prom
       }
       return true
     })
-    matches = safeFallback.length ? safeFallback : [...byId.values()].filter((c) => !(t.duration > 45 && c.duration > 0 && c.duration <= 32))
+    matches = safeFallback.length
+      ? safeFallback
+      : [...byId.values()].filter((c) => !(t.duration > 45 && c.duration > 0 && c.duration < 25))
   }
 
-  return matches.slice(0, 4).map((m) => `https://www.youtube.com/watch?v=${m.id}`)
+  return matches
+    .filter((m) => !(t.duration > 45 && m.duration > 0 && m.duration < 25))
+    .slice(0, 4)
+    .map((m) => `https://www.youtube.com/watch?v=${m.id}`)
 }
 
 async function extractDirectAudioUrl(streamTarget: string): Promise<string | null> {
@@ -196,6 +208,7 @@ export async function resolveStreamUrl(
   const cacheId = preferOriginal ? `${t.id}:orig` : t.id
   const baseTrackKey = makeTrackKey(t.artist, preferOriginal ? stripCensoredTagsForSearch(t.title) || t.title : t.title, t.duration)
   const trackKey = preferOriginal ? `${baseTrackKey}::orig` : baseTrackKey
+  trackKeyById.set(t.id, baseTrackKey)
 
   if (!forceFresh) {
     const hit = urlCache.get(cacheId)

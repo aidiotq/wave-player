@@ -56,7 +56,25 @@ let clientIdRefreshInFlight: Promise<string> | null = null
 let statusListener: ((s: SoundCloudStatus) => void) | null = null
 let loginWin: BrowserWindow | null = null
 
-const streamCache = new Map<string, { url: string; protocol: 'progressive' | 'hls'; mimeType: string; exp: number }>()
+const MIN_FULL_TRACK_BYTES = 250 * 1024 // 250 KB minimum for full tracks (>45s)
+const MIN_FULL_TRACK_DURATION_SEC = 25
+const HLS_BUFFER_CACHE_MAX = 4
+const HLS_BUFFER_CACHE_TTL_MS = 10 * 60 * 1000
+
+const streamCache = new Map<
+  string,
+  { url: string; protocol: 'progressive' | 'hls'; mimeType: string; durationSec: number; isFmp4: boolean; exp: number }
+>()
+
+const hlsBufferCache = new Map<
+  string,
+  { buf: Buffer; mimeType: string; durationSec: number; isFmp4: boolean; exp: number }
+>()
+
+const hlsAssemblyInFlight = new Map<
+  string,
+  Promise<{ buf: Buffer; mimeType: string; durationSec: number; isFmp4: boolean }>
+>()
 
 function tokenFilePath(): string {
   return join(app.getPath('userData'), 'soundcloud-auth.bin')
@@ -87,6 +105,8 @@ export function getSoundCloudToken(): string | null {
 
 export function invalidateSoundCloudUrl(id: string): void {
   streamCache.delete(id)
+  hlsBufferCache.delete(id)
+  hlsAssemblyInFlight.delete(id)
 }
 
 function saveAuth(next: StoredSoundCloudAuth | null): void {
@@ -211,7 +231,8 @@ async function scFetch(
   timeoutMs = 15000
 ): Promise<Response> {
   const u = new URL(pathOrUrl.startsWith('http') ? pathOrUrl : SC_API + pathOrUrl)
-  if (clientId && !u.searchParams.has('client_id')) {
+  if (clientId) {
+    // Always apply the current client_id (overwriting any stale client_id in URLs on 401/403 retry)
     u.searchParams.set('client_id', clientId)
   }
   const headers: Record<string, string> = {
@@ -329,6 +350,8 @@ export function initSoundCloudAuth(): void {
 
 export function logoutSoundCloud(): void {
   streamCache.clear()
+  hlsBufferCache.clear()
+  hlsAssemblyInFlight.clear()
   if (loginWin && !loginWin.isDestroyed()) loginWin.close()
   loginWin = null
   saveAuth(null)
@@ -1123,15 +1146,327 @@ export async function fetchSoundCloudWaveTracks(count: number, excludeIds: strin
   return hydrateTracks(out)
 }
 
+function parseTotalBytesFromResponse(res: Response): number {
+  const cr = res.headers.get('content-range')
+  if (cr) {
+    const m = /\/(\d+)\s*$/.exec(cr)
+    if (m?.[1]) return Number(m[1]) || 0
+  }
+  const cl = res.headers.get('content-length')
+  if (cl && res.status === 200) {
+    return Number(cl) || 0
+  }
+  return 0
+}
+
+function serveBufferWithRange(buf: Buffer, mimeType: string, rangeHeader: string): Response {
+  const size = buf.byteLength
+  if (size <= 0) {
+    return new Response('empty stream', { status: 502 })
+  }
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': mimeType || 'audio/mpeg',
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
+  }
+  const range = (rangeHeader || '').trim()
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(range)
+    if (m) {
+      let start = 0
+      let end = size - 1
+      if (m[1] === '' && m[2] !== '') {
+        // Suffix byte range: bytes=-N
+        const suffix = Number(m[2])
+        start = Math.max(0, size - suffix)
+      } else {
+        start = m[1] ? Number(m[1]) : 0
+        end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || start > end) {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            'Content-Range': `bytes */${size}`
+          }
+        })
+      }
+      const slice = buf.subarray(start, end + 1)
+      return new Response(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength), {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${size}`,
+          'Content-Length': String(slice.byteLength)
+        }
+      })
+    }
+  }
+  return new Response(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(size)
+    }
+  })
+}
+
+function cacheHlsBuffer(
+  trackId: string,
+  entry: { buf: Buffer; mimeType: string; durationSec: number; isFmp4: boolean }
+): void {
+  if (hlsBufferCache.has(trackId)) {
+    hlsBufferCache.delete(trackId)
+  }
+  while (hlsBufferCache.size >= HLS_BUFFER_CACHE_MAX) {
+    const oldestKey = hlsBufferCache.keys().next().value
+    if (!oldestKey) break
+    hlsBufferCache.delete(oldestKey)
+  }
+  hlsBufferCache.set(trackId, {
+    ...entry,
+    exp: Date.now() + HLS_BUFFER_CACHE_TTL_MS
+  })
+}
+
+interface Mp4BoxSlice {
+  type: string
+  buf: Buffer
+}
+
+function splitMp4Boxes(data: Buffer): Mp4BoxSlice[] {
+  const boxes: Mp4BoxSlice[] = []
+  let offset = 0
+  while (offset + 8 <= data.length) {
+    let size = data.readUInt32BE(offset)
+    const type = data.subarray(offset + 4, offset + 8).toString('ascii')
+    if (size === 1) {
+      if (offset + 16 > data.length) break
+      const extSize = Number(data.readBigUInt64BE(offset + 8))
+      if (!Number.isFinite(extSize) || extSize < 16 || offset + extSize > data.length) break
+      size = extSize
+    } else if (size === 0) {
+      size = data.length - offset
+    }
+    if (size < 8 || offset + size > data.length) {
+      // Preserve trailing bytes verbatim if box framing ends unexpectedly
+      boxes.push({ type: 'raw ', buf: data.subarray(offset) })
+      break
+    }
+    boxes.push({ type, buf: data.subarray(offset, offset + size) })
+    offset += size
+  }
+  return boxes
+}
+
+function wrapMp4Container(type: string, children: Buffer[]): Buffer {
+  let bodyLen = 0
+  for (const c of children) bodyLen += c.length
+  const header = Buffer.alloc(8)
+  header.writeUInt32BE(8 + bodyLen, 0)
+  header.write(type, 4, 4, 'ascii')
+  return Buffer.concat([header, ...children])
+}
+
+function patchDurationInFullBox(box: Buffer, durationTicks: number, v0Offset: number, v1Offset: number): Buffer {
+  const copy = Buffer.from(box)
+  const version = copy[8]
+  if (version === 1) {
+    if (v1Offset + 8 <= copy.length) {
+      copy.writeBigUInt64BE(BigInt(Math.max(0, Math.round(durationTicks))), v1Offset)
+    }
+  } else if (v0Offset + 4 <= copy.length) {
+    copy.writeUInt32BE(Math.min(0xffffffff, Math.max(0, Math.round(durationTicks))), v0Offset)
+  }
+  return copy
+}
+
+/**
+ * Fixes concatenated SoundCloud fMP4 (audio/mp4) HLS streams for Chromium's <audio> element:
+ * 1. Strips per-segment `sidx` and `styp` boxes (each `sidx` only indexes a single ~10s chunk,
+ *    which causes Chromium/FFmpeg to report `0:10` total duration and fire `ended` early).
+ * 2. Patches `mvhd`, `tkhd`, and `mdhd` durations to the full M3U8 `#EXTINF` duration.
+ * 3. Injects/updates `mehd` inside `mvex` with the full movie-extends duration.
+ */
+export function patchFmp4DurationAndStripSidx(buf: Buffer, totalDurationSec: number): Buffer {
+  if (!buf.length || !Number.isFinite(totalDurationSec) || totalDurationSec <= 0) return buf
+  const topBoxes = splitMp4Boxes(buf)
+  if (!topBoxes.length) return buf
+
+  const outBoxes: Buffer[] = []
+  let patchedMoov = false
+
+  for (const box of topBoxes) {
+    // Drop per-segment styp & sidx boxes so FFmpeg doesn't clamp duration to the first 10s segment
+    if (box.type === 'styp' || box.type === 'sidx') continue
+
+    if (box.type === 'moov' && !patchedMoov) {
+      patchedMoov = true
+      const moovChildren = splitMp4Boxes(box.buf.subarray(8))
+      let mvhdTimescale = 1000
+      for (const ch of moovChildren) {
+        if (ch.type === 'mvhd' && ch.buf.length >= 28) {
+          const ver = ch.buf[8]
+          mvhdTimescale = ver === 1 ? ch.buf.readUInt32BE(28) : ch.buf.readUInt32BE(20)
+          if (!mvhdTimescale) mvhdTimescale = 1000
+          break
+        }
+      }
+      const mvhdDurTicks = Math.round(totalDurationSec * mvhdTimescale)
+
+      let hasMvex = false
+      const rebuiltMoovChildren: Buffer[] = []
+      for (const ch of moovChildren) {
+        if (ch.type === 'mvhd') {
+          // mvhd: v0 timescale@20 duration@24; v1 timescale@28 duration@32
+          rebuiltMoovChildren.push(patchDurationInFullBox(ch.buf, mvhdDurTicks, 24, 32))
+        } else if (ch.type === 'trak') {
+          const trakKids = splitMp4Boxes(ch.buf.subarray(8))
+          const rebuiltTrakKids: Buffer[] = []
+          for (const tk of trakKids) {
+            if (tk.type === 'tkhd') {
+              // tkhd: v0 duration@28; v1 duration@36
+              rebuiltTrakKids.push(patchDurationInFullBox(tk.buf, mvhdDurTicks, 28, 36))
+            } else if (tk.type === 'mdia') {
+              const mdiaKids = splitMp4Boxes(tk.buf.subarray(8))
+              const rebuiltMdiaKids: Buffer[] = []
+              for (const mk of mdiaKids) {
+                if (mk.type === 'mdhd' && mk.buf.length >= 28) {
+                  const ver = mk.buf[8]
+                  const mdhdTs = (ver === 1 ? mk.buf.readUInt32BE(28) : mk.buf.readUInt32BE(20)) || mvhdTimescale
+                  const mdhdDurTicks = Math.round(totalDurationSec * mdhdTs)
+                  rebuiltMdiaKids.push(patchDurationInFullBox(mk.buf, mdhdDurTicks, 24, 32))
+                } else {
+                  rebuiltMdiaKids.push(mk.buf)
+                }
+              }
+              rebuiltTrakKids.push(wrapMp4Container('mdia', rebuiltMdiaKids))
+            } else {
+              rebuiltTrakKids.push(tk.buf)
+            }
+          }
+          rebuiltMoovChildren.push(wrapMp4Container('trak', rebuiltTrakKids))
+        } else if (ch.type === 'mvex') {
+          hasMvex = true
+          const mvexKids = splitMp4Boxes(ch.buf.subarray(8)).filter((mk) => mk.type !== 'mehd')
+          const mehd = Buffer.alloc(16)
+          mehd.writeUInt32BE(16, 0)
+          mehd.write('mehd', 4, 4, 'ascii')
+          mehd.writeUInt32BE(0, 8) // version 0, flags 0
+          mehd.writeUInt32BE(Math.min(0xffffffff, Math.max(0, mvhdDurTicks)), 12)
+          rebuiltMoovChildren.push(wrapMp4Container('mvex', [mehd, ...mvexKids.map((k) => k.buf)]))
+        } else {
+          rebuiltMoovChildren.push(ch.buf)
+        }
+      }
+
+      if (!hasMvex) {
+        const mehd = Buffer.alloc(16)
+        mehd.writeUInt32BE(16, 0)
+        mehd.write('mehd', 4, 4, 'ascii')
+        mehd.writeUInt32BE(0, 8)
+        mehd.writeUInt32BE(Math.min(0xffffffff, Math.max(0, mvhdDurTicks)), 12)
+        rebuiltMoovChildren.push(wrapMp4Container('mvex', [mehd]))
+      }
+
+      outBoxes.push(wrapMp4Container('moov', rebuiltMoovChildren))
+    } else {
+      outBoxes.push(box.buf)
+    }
+  }
+
+  return Buffer.concat(outBoxes)
+}
+
+async function downloadSegmentWithRetry(segUrl: string, signal?: AbortSignal, maxRetries = 3): Promise<Buffer> {
+  let lastErr: unknown = null
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (signal?.aborted) throw new Error('Aborted')
+    const signals: AbortSignal[] = [AbortSignal.timeout(15000)]
+    if (signal) signals.push(signal)
+    try {
+      const r = await fetch(segUrl, {
+        headers: { 'User-Agent': SC_UA },
+        signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+      })
+      if (r.ok) {
+        const ab = await r.arrayBuffer()
+        if (ab.byteLength > 0) return Buffer.from(ab)
+        lastErr = new Error('Empty HLS segment')
+      } else {
+        lastErr = new Error(`HLS segment HTTP ${r.status}`)
+        if (r.status === 401 || r.status === 403 || r.status === 404) {
+          // Non-transient CDN/auth error — fail fast so caller can re-resolve fresh URL
+          throw lastErr
+        }
+      }
+    } catch (e) {
+      lastErr = e
+      if (signal?.aborted) throw e
+      if (e instanceof Error && /HTTP (401|403|404)/.test(e.message)) throw e
+    }
+    if (attempt + 1 < maxRetries) {
+      await new Promise((res) => setTimeout(res, 250 * (attempt + 1)))
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to download SoundCloud HLS segment')
+}
+
+async function downloadAllSegmentsOrdered(
+  urls: string[],
+  signal?: AbortSignal,
+  concurrency = 4
+): Promise<Buffer[]> {
+  const results = new Array<Buffer>(urls.length)
+  let nextIdx = 0
+  let failedErr: unknown = null
+  const workerCount = Math.max(1, Math.min(concurrency, urls.length))
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!failedErr) {
+      if (signal?.aborted) {
+        failedErr = new Error('Aborted')
+        return
+      }
+      const idx = nextIdx++
+      if (idx >= urls.length) return
+      try {
+        results[idx] = await downloadSegmentWithRetry(urls[idx], signal, 3)
+      } catch (e) {
+        failedErr = e
+        return
+      }
+    }
+  })
+
+  await Promise.all(workers)
+  if (failedErr) throw failedErr
+  return results
+}
+
 export async function resolveSoundCloudStream(
   trackId: string,
   forceFresh = false,
-  expectedDurationSec = 0
-): Promise<{ url: string; protocol: 'progressive' | 'hls'; mimeType: string; durationSec: number }> {
+  expectedDurationSec = 0,
+  opts?: { allowFmp4?: boolean }
+): Promise<{ url: string; protocol: 'progressive' | 'hls'; mimeType: string; durationSec: number; isFmp4: boolean }> {
+  const allowFmp4 = opts?.allowFmp4 !== false
+
   if (!forceFresh) {
     const hit = streamCache.get(trackId)
     if (hit && hit.exp > Date.now()) {
-      return { url: hit.url, protocol: hit.protocol, mimeType: hit.mimeType, durationSec: 0 }
+      if (!allowFmp4 && hit.isFmp4) {
+        throw new Error('SOUNDCLOUD_FMP4_ONLY')
+      }
+      return {
+        url: hit.url,
+        protocol: hit.protocol,
+        mimeType: hit.mimeType,
+        durationSec: hit.durationSec,
+        isFmp4: hit.isFmp4
+      }
     }
   } else {
     streamCache.delete(trackId)
@@ -1144,14 +1479,36 @@ export async function resolveSoundCloudStream(
   if (isSoundCloudPreviewOnly(data, expectedDurationSec)) {
     throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
   }
+  const durationSec = Math.round(Number(data?.duration ?? 0) / 1000)
+  if (expectedDurationSec > 45 && durationSec > 0 && durationSec < MIN_FULL_TRACK_DURATION_SEC) {
+    throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+  }
+
   const transcodings: any[] = Array.isArray(data?.media?.transcodings) ? data.media.transcodings : []
   if (!transcodings.length) throw new Error('UNAVAILABLE')
 
-  // 1. Prefer progressive MP3/AAC direct HTTP stream (supports byte-range seeking natively)
-  const progressive = transcodings.find(
+  // Strict format priority:
+  // 1. Progressive MP3 (audio/mpeg) — native byte-range seeking, exact duration
+  const progressiveMp3 = transcodings.find(
+    (tr) =>
+      tr?.format?.protocol === 'progressive' &&
+      !tr?.snipped &&
+      typeof tr?.url === 'string' &&
+      /audio\/mpeg\b/i.test(String(tr?.format?.mime_type || ''))
+  )
+  // 1b. Any other non-snipped progressive stream
+  const progressiveOther = transcodings.find(
     (tr) => tr?.format?.protocol === 'progressive' && !tr?.snipped && typeof tr?.url === 'string'
   )
-  // 2. Fallback: HLS fMP4 AAC (160k preferred, then 96k)
+  // 2. HLS MPEG (audio/mpeg MP3 segments) — concatenates cleanly in Chromium without fMP4 duration bugs
+  const hlsMp3 = transcodings.find(
+    (tr) =>
+      tr?.format?.protocol === 'hls' &&
+      !tr?.snipped &&
+      typeof tr?.url === 'string' &&
+      /audio\/mpeg\b/i.test(String(tr?.format?.mime_type || ''))
+  )
+  // 3. Last resort only: HLS fMP4 AAC (160k preferred, then 96k)
   const hlsAac =
     transcodings.find(
       (tr) =>
@@ -1168,15 +1525,7 @@ export async function resolveSoundCloudStream(
         typeof tr?.url === 'string' &&
         /audio\/mp4/i.test(String(tr?.format?.mime_type || ''))
     )
-  // 3. Fallback: HLS MPEG (audio/mpeg MP3 segments)
-  const hlsMp3 = transcodings.find(
-    (tr) =>
-      tr?.format?.protocol === 'hls' &&
-      !tr?.snipped &&
-      typeof tr?.url === 'string' &&
-      /audio\/mpeg\b/i.test(String(tr?.format?.mime_type || ''))
-  )
-  // 4. Fallback: HLS Ogg Opus
+  // 4. Last resort fallback: HLS Ogg Opus
   const hlsOgg = transcodings.find(
     (tr) =>
       tr?.format?.protocol === 'hls' &&
@@ -1184,7 +1533,16 @@ export async function resolveSoundCloudStream(
       typeof tr?.url === 'string' &&
       /audio\/ogg/i.test(String(tr?.format?.mime_type || ''))
   )
-  const chosen = progressive ?? hlsAac ?? hlsMp3 ?? hlsOgg
+
+  const mp3Choice = progressiveMp3 ?? progressiveOther ?? hlsMp3
+  if (!mp3Choice && !allowFmp4) {
+    if (hlsAac || hlsOgg) {
+      throw new Error('SOUNDCLOUD_FMP4_ONLY')
+    }
+    throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+  }
+
+  const chosen = mp3Choice ?? hlsAac ?? hlsOgg
   if (!chosen) throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
 
   const rawMime = String(chosen?.format?.mime_type || '').toLowerCase()
@@ -1193,6 +1551,7 @@ export async function resolveSoundCloudStream(
     : rawMime.includes('audio/ogg')
       ? 'audio/ogg'
       : 'audio/mpeg'
+  const isFmp4 = chosen.format.protocol === 'hls' && mimeType === 'audio/mp4'
 
   const trackAuth = typeof data?.track_authorization === 'string' ? data.track_authorization : ''
   const transUrl = new URL(chosen.url)
@@ -1200,15 +1559,22 @@ export async function resolveSoundCloudStream(
   const streamMeta = await scJson(transUrl.toString(), oauthToken, clientId)
   if (!streamMeta?.url) throw new Error('UNAVAILABLE')
 
-  const durationSec = Math.round(Number(data?.duration ?? 0) / 1000)
   const entry = {
     url: String(streamMeta.url),
     protocol: (chosen.format.protocol === 'progressive' ? 'progressive' : 'hls') as 'progressive' | 'hls',
     mimeType,
+    durationSec,
+    isFmp4,
     exp: Date.now() + 14 * 60 * 1000
   }
   streamCache.set(trackId, entry)
-  return { url: entry.url, protocol: entry.protocol, mimeType: entry.mimeType, durationSec }
+  return {
+    url: entry.url,
+    protocol: entry.protocol,
+    mimeType: entry.mimeType,
+    durationSec: entry.durationSec,
+    isFmp4: entry.isFmp4
+  }
 }
 
 export async function fetchSoundCloudStreamResponse(
@@ -1216,189 +1582,170 @@ export async function fetchSoundCloudStreamResponse(
   rangeHeader: string,
   forceFresh = false,
   externalSignal?: AbortSignal,
-  expectedDurationSec = 0
+  expectedDurationSec = 0,
+  opts?: { allowFmp4?: boolean }
 ): Promise<Response> {
-  const { url, protocol, mimeType } = await resolveSoundCloudStream(trackId, forceFresh, expectedDurationSec)
+  const allowFmp4 = opts?.allowFmp4 !== false
+
+  if (forceFresh) {
+    invalidateSoundCloudUrl(trackId)
+  } else {
+    const bufHit = hlsBufferCache.get(trackId)
+    if (bufHit && bufHit.exp > Date.now() && (allowFmp4 || !bufHit.isFmp4)) {
+      return serveBufferWithRange(bufHit.buf, bufHit.mimeType, rangeHeader)
+    }
+  }
+
+  const resolved = await resolveSoundCloudStream(trackId, forceFresh, expectedDurationSec, { allowFmp4 })
+  const { url, protocol, mimeType, durationSec, isFmp4 } = resolved
   if (!isSafeHttpUrl(url, { httpsOnly: true })) {
     throw new Error('Blocked unsafe SoundCloud stream URL')
   }
 
+  const effectiveExpectedDur = Math.max(expectedDurationSec || 0, durationSec || 0)
+
   if (protocol === 'progressive') {
     const signals: AbortSignal[] = [AbortSignal.timeout(20000)]
     if (externalSignal) signals.push(externalSignal)
-    return fetch(url, {
+    const res = await fetch(url, {
       headers: {
         Range: rangeHeader || 'bytes=0-',
         'User-Agent': SC_UA
       },
       signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
     })
+    if ((res.status === 401 || res.status === 403) && !forceFresh) {
+      void res.body?.cancel().catch(() => undefined)
+      cachedClientId = ''
+      invalidateSoundCloudUrl(trackId)
+      return fetchSoundCloudStreamResponse(trackId, rangeHeader, true, externalSignal, expectedDurationSec, opts)
+    }
+    const totalBytes = parseTotalBytesFromResponse(res)
+    if (effectiveExpectedDur > 45 && totalBytes > 0 && totalBytes < MIN_FULL_TRACK_BYTES) {
+      void res.body?.cancel().catch(() => undefined)
+      invalidateSoundCloudUrl(trackId)
+      console.warn(
+        `[SoundCloud] Rejecting truncated progressive stream for ${trackId}: ${totalBytes} bytes for ${effectiveExpectedDur}s track`
+      )
+      throw new Error('SOUNDCLOUD_TRUNCATED_STREAM')
+    }
+    return res
   }
 
-  // HLS audio/mpeg: fetch M3U8 playlist and stream MP3 segments on-demand with clean cancellation
-  const m3u8Signals: AbortSignal[] = [AbortSignal.timeout(15000)]
-  if (externalSignal) m3u8Signals.push(externalSignal)
-  const m3u8Res = await fetch(url, {
-    headers: { 'User-Agent': SC_UA },
-    signal: m3u8Signals.length > 1 ? AbortSignal.any(m3u8Signals) : m3u8Signals[0]
-  })
-  if (!m3u8Res.ok) throw new Error(`SoundCloud HLS HTTP ${m3u8Res.status}`)
-  const m3u8 = await m3u8Res.text()
-  // Reject 30-second Go+ HLS preview playlists when a full track is expected
-  if (expectedDurationSec > 45) {
-    let totalExtInf = 0
-    for (const m of m3u8.matchAll(/#EXTINF:([0-9.]+)/g)) {
-      totalExtInf += Number(m[1]) || 0
-    }
-    if (totalExtInf > 0 && totalExtInf <= 33) {
-      streamCache.delete(trackId)
-      throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
-    }
-  }
-  // Prepend fMP4 init segment (#EXT-X-MAP:URI="...") if present (required for audio/mp4 AAC HLS playback)
-  const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/i)
-  const initUrls: string[] = []
-  if (mapMatch?.[1]) {
-    try {
-      const resolvedInit = mapMatch[1].startsWith('http') ? mapMatch[1] : new URL(mapMatch[1], url).toString()
-      if (isSafeHttpUrl(resolvedInit, { httpsOnly: true })) {
-        initUrls.push(resolvedInit)
+  // HLS (audio/mpeg or audio/mp4 fMP4): assemble full validated buffer once (deduped across concurrent Range requests)
+  // so Chromium receives exact Content-Length, Accept-Ranges: bytes, 206 Partial Content, and full track duration.
+  let job = !forceFresh ? hlsAssemblyInFlight.get(trackId) : undefined
+  if (!job) {
+    job = (async () => {
+      const m3u8Signals: AbortSignal[] = [AbortSignal.timeout(15000)]
+      if (externalSignal) m3u8Signals.push(externalSignal)
+      const m3u8Res = await fetch(url, {
+        headers: { 'User-Agent': SC_UA },
+        signal: m3u8Signals.length > 1 ? AbortSignal.any(m3u8Signals) : m3u8Signals[0]
+      })
+      if (!m3u8Res.ok) {
+        if (m3u8Res.status === 401 || m3u8Res.status === 403) {
+          cachedClientId = ''
+          streamCache.delete(trackId)
+        }
+        throw new Error(`SoundCloud HLS HTTP ${m3u8Res.status}`)
       }
-    } catch {
-      /* ignore */
-    }
-  }
-  const segUrls = [
-    ...initUrls,
-    ...m3u8
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#'))
-      .map((l) => {
+      const m3u8 = await m3u8Res.text()
+
+      let totalExtInf = 0
+      for (const m of m3u8.matchAll(/#EXTINF:([0-9.]+)/g)) {
+        totalExtInf += Number(m[1]) || 0
+      }
+      // Strictly reject 30s Go+ previews and <25s truncated playlists for full tracks (>45s)
+      if (effectiveExpectedDur > 45 && totalExtInf > 0 && (totalExtInf < MIN_FULL_TRACK_DURATION_SEC || totalExtInf <= 33)) {
+        invalidateSoundCloudUrl(trackId)
+        console.warn(
+          `[SoundCloud] Rejecting short HLS playlist for ${trackId}: extinf=${totalExtInf.toFixed(1)}s vs expected=${effectiveExpectedDur}s`
+        )
+        throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+      }
+
+      const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/i)
+      const initUrls: string[] = []
+      if (mapMatch?.[1]) {
         try {
-          return l.startsWith('http') ? l : new URL(l, url).toString()
+          const resolvedInit = mapMatch[1].startsWith('http') ? mapMatch[1] : new URL(mapMatch[1], url).toString()
+          if (isSafeHttpUrl(resolvedInit, { httpsOnly: true })) {
+            initUrls.push(resolvedInit)
+          }
         } catch {
-          return ''
+          /* ignore */
+        }
+      }
+      const segUrls = [
+        ...initUrls,
+        ...m3u8
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('#'))
+          .map((l) => {
+            try {
+              return l.startsWith('http') ? l : new URL(l, url).toString()
+            } catch {
+              return ''
+            }
+          })
+          .filter((segUrl) => isSafeHttpUrl(segUrl, { httpsOnly: true }))
+      ]
+
+      if (!segUrls.length) {
+        invalidateSoundCloudUrl(trackId)
+        throw new Error('Пустой HLS-плейлист SoundCloud')
+      }
+
+      const segBuffers = await downloadAllSegmentsOrdered(segUrls, externalSignal, 4)
+      let assembled = Buffer.concat(segBuffers)
+
+      // Strict byte-size check: reject defective/truncated streams (<250 KB for full tracks >45s) and NEVER cache
+      if (effectiveExpectedDur > 45 && assembled.byteLength < MIN_FULL_TRACK_BYTES) {
+        invalidateSoundCloudUrl(trackId)
+        console.warn(
+          `[SoundCloud] Rejecting undersized HLS stream for ${trackId}: ${assembled.byteLength} bytes for ${effectiveExpectedDur}s track`
+        )
+        throw new Error('SOUNDCLOUD_TRUNCATED_STREAM')
+      }
+
+      const finalDurSec = totalExtInf > 0 ? totalExtInf : effectiveExpectedDur
+      if (isFmp4 && finalDurSec > 0) {
+        assembled = patchFmp4DurationAndStripSidx(assembled, finalDurSec)
+      }
+
+      const assembledEntry = {
+        buf: assembled,
+        mimeType: mimeType || 'audio/mpeg',
+        durationSec: Math.round(finalDurSec),
+        isFmp4
+      }
+      cacheHlsBuffer(trackId, assembledEntry)
+      return assembledEntry
+    })()
+
+    hlsAssemblyInFlight.set(trackId, job)
+    void job
+      .catch(() => undefined)
+      .finally(() => {
+        if (hlsAssemblyInFlight.get(trackId) === job) {
+          hlsAssemblyInFlight.delete(trackId)
         }
       })
-      .filter((segUrl) => isSafeHttpUrl(segUrl, { httpsOnly: true }))
-  ]
-
-  if (!segUrls.length) throw new Error('Пустой HLS-плейлист SoundCloud')
-
-  let segIndex = 0
-  let cancelled = false
-  let activeAbort: AbortController | null = null
-  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
-
-  const abortCurrent = (): void => {
-    cancelled = true
-    if (activeAbort) {
-      try {
-        activeAbort.abort()
-      } catch {
-        /* ignore */
-      }
-      activeAbort = null
-    }
-    if (activeReader) {
-      const r = activeReader
-      activeReader = null
-      void r.cancel().catch(() => undefined)
-      try {
-        r.releaseLock()
-      } catch {
-        /* ignore */
-      }
-    }
   }
 
-  const cleanupSignal = (): void => {
-    if (externalSignal) {
-      externalSignal.removeEventListener('abort', abortCurrent)
+  try {
+    const assembled = await job
+    return serveBufferWithRange(assembled.buf, assembled.mimeType, rangeHeader)
+  } catch (err) {
+    if (!forceFresh && err instanceof Error && /HTTP (401|403)/.test(err.message)) {
+      cachedClientId = ''
+      invalidateSoundCloudUrl(trackId)
+      return fetchSoundCloudStreamResponse(trackId, rangeHeader, true, externalSignal, expectedDurationSec, opts)
     }
+    throw err
   }
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      abortCurrent()
-    } else {
-      externalSignal.addEventListener('abort', abortCurrent, { once: true })
-    }
-  }
-
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (cancelled) {
-        cleanupSignal()
-        return
-      }
-      try {
-        while (!cancelled) {
-          if (activeReader) {
-            const { done, value } = await activeReader.read()
-            if (cancelled) return
-            if (!done) {
-              if (value && value.byteLength > 0) {
-                controller.enqueue(value)
-                return
-              }
-              continue
-            }
-            try {
-              activeReader.releaseLock()
-            } catch {
-              /* ignore */
-            }
-            activeReader = null
-            activeAbort = null
-          }
-
-          if (segIndex >= segUrls.length) {
-            cleanupSignal()
-            controller.close()
-            return
-          }
-
-          const segUrl = segUrls[segIndex++]
-          const ac = new AbortController()
-          activeAbort = ac
-          const timeoutId = setTimeout(() => ac.abort(), 15000)
-          let r: Response
-          try {
-            r = await fetch(segUrl, { headers: { 'User-Agent': SC_UA }, signal: ac.signal })
-          } finally {
-            clearTimeout(timeoutId)
-          }
-          if (cancelled) {
-            void r.body?.cancel().catch(() => undefined)
-            return
-          }
-          if (!r.ok || !r.body) {
-            activeAbort = null
-            continue
-          }
-          activeReader = r.body.getReader()
-        }
-      } catch (e) {
-        cleanupSignal()
-        if (cancelled) return
-        controller.error(e)
-      }
-    },
-    cancel() {
-      cleanupSignal()
-      abortCurrent()
-    }
-  })
-
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'Content-Type': mimeType || 'audio/mpeg',
-      'Access-Control-Allow-Origin': '*'
-    }
-  })
 }
 
 export async function downloadSoundCloudTrackToFile(
@@ -1408,11 +1755,13 @@ export async function downloadSoundCloudTrackToFile(
 ): Promise<string | null> {
   try {
     mkdirSync(destDir, { recursive: true })
-    const outPath = resolveSafeChildPath(destDir, `${sanitizeFileBase(safeBase, 'sc_track')}.mp3`)
-    if (!outPath) return null
     const res = await fetchSoundCloudStreamResponse(trackRef, 'bytes=0-')
     if (!res.ok && res.status !== 206) return null
     if (!res.body) return null
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    const ext = ct.includes('audio/mp4') ? '.m4a' : ct.includes('audio/ogg') ? '.ogg' : '.mp3'
+    const outPath = resolveSafeChildPath(destDir, `${sanitizeFileBase(safeBase, 'sc_track')}${ext}`)
+    if (!outPath) return null
     const nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream)
     await pipeline(nodeStream, createWriteStream(outPath))
     return existsSync(outPath) ? outPath : null

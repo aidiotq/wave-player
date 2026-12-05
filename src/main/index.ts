@@ -875,12 +875,45 @@ function createWindow(): void {
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+const MIN_FULL_TRACK_STREAM_BYTES = 250 * 1024 // 250 KB minimum for tracks longer than 45s
+
 function withCors(r: Response, extra?: Record<string, string>): Response {
   const h = new Headers(r.headers)
   h.set('Access-Control-Allow-Origin', '*')
   h.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
+  if ((r.status === 206 || h.has('content-range')) && !h.has('accept-ranges')) {
+    h.set('Accept-Ranges', 'bytes')
+  }
   for (const [k, v] of Object.entries(extra ?? {})) h.set(k, v)
   return new Response(r.body, { status: r.status, headers: h })
+}
+
+function parseStreamTotalBytes(res: Response): number {
+  const cr = res.headers.get('content-range')
+  if (cr) {
+    const m = /\/(\d+)\s*$/.exec(cr)
+    if (m?.[1]) return Number(m[1]) || 0
+  }
+  if (res.status === 200) {
+    const cl = res.headers.get('content-length')
+    if (cl) return Number(cl) || 0
+  }
+  return 0
+}
+
+function isValidTrackStreamResponse(res: Response, expectedDurationSec: number, label: string): boolean {
+  if (!res.ok && res.status !== 206) return false
+  if (expectedDurationSec > 45) {
+    const totalBytes = parseStreamTotalBytes(res)
+    if (totalBytes > 0 && totalBytes < MIN_FULL_TRACK_STREAM_BYTES) {
+      console.warn(
+        `[wave:stream] Rejecting undersized ${label} stream: ${totalBytes} bytes for ${expectedDurationSec}s track`
+      )
+      void res.body?.cancel().catch(() => undefined)
+      return false
+    }
+  }
+  return true
 }
 
 const MIME: Record<string, string> = {
@@ -903,32 +936,50 @@ const MIME: Record<string, string> = {
 function serveFile(path: string, req: Request): Response {
   if (!existsSync(path)) return new Response('not found', { status: 404 })
   const size = statSync(path).size
+  if (size <= 0) return new Response('empty file', { status: 404 })
   const type = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream'
   const range = req.headers.get('range')
   const baseHeaders: Record<string, string> = {
     'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
     'Accept-Ranges': 'bytes',
     'Content-Type': type
   }
   if (range) {
-    const m = /bytes=(\d+)-(\d*)/.exec(range)
-    const start = m ? Math.min(Number(m[1]), Math.max(0, size - 1)) : 0
-    const end = m && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1
-    const stream = Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream
-    return new Response(stream, {
-      status: 206,
-      headers: {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim())
+    if (m) {
+      let start = 0
+      let end = size - 1
+      if (m[1] === '' && m[2] !== '') {
+        start = Math.max(0, size - Number(m[2]))
+      } else {
+        start = m[1] ? Number(m[1]) : 0
+        end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || start > end) {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: { ...baseHeaders, 'Content-Range': `bytes */${size}` }
+        })
+      }
+      const headers = {
         ...baseHeaders,
         'Content-Range': `bytes ${start}-${end}/${size}`,
         'Content-Length': String(end - start + 1)
       }
-    })
+      if (req.method === 'HEAD') {
+        return new Response(null, { status: 206, headers })
+      }
+      const stream = Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream
+      return new Response(stream, { status: 206, headers })
+    }
+  }
+  const headers = { ...baseHeaders, 'Content-Length': String(size) }
+  if (req.method === 'HEAD') {
+    return new Response(null, { status: 200, headers })
   }
   const stream = Readable.toWeb(createReadStream(path)) as ReadableStream
-  return new Response(stream, {
-    status: 200,
-    headers: { ...baseHeaders, 'Content-Length': String(size) }
-  })
+  return new Response(stream, { status: 200, headers })
 }
 
 function registerSecurityHeaders(): void {
@@ -1042,23 +1093,30 @@ function isStreamStatusRetriable(status: number): boolean {
 async function tryProviderStream(
   initialForceFresh: boolean,
   runFetch: (forceFresh: boolean) => Promise<Response>,
-  onInvalidate: () => void
+  onInvalidate: () => void,
+  expectedDurationSec = 0,
+  label = 'stream'
 ): Promise<Response | null> {
   try {
     const first = await runFetch(initialForceFresh)
-    if (first.ok || first.status === 206) return first
+    if (isValidTrackStreamResponse(first, expectedDurationSec, label)) return first
     onInvalidate()
-    if (!initialForceFresh && isStreamStatusRetriable(first.status)) {
+    if (!initialForceFresh && (isStreamStatusRetriable(first.status) || first.ok || first.status === 206)) {
       const fresh = await runFetch(true)
-      if (fresh.ok || fresh.status === 206) return fresh
+      if (isValidTrackStreamResponse(fresh, expectedDurationSec, label)) return fresh
       onInvalidate()
     }
-  } catch {
+  } catch (err) {
     onInvalidate()
+    const msg = err instanceof Error ? err.message : String(err || '')
+    // Skip redundant retry when SoundCloud explicitly indicates preview-only or fMP4-only (cascade immediately)
+    if (/SOUNDCLOUD_PREVIEW_ONLY|SOUNDCLOUD_FMP4_ONLY/i.test(msg)) {
+      return null
+    }
     if (!initialForceFresh) {
       try {
         const fresh = await runFetch(true)
-        if (fresh.ok || fresh.status === 206) return fresh
+        if (isValidTrackStreamResponse(fresh, expectedDurationSec, label)) return fresh
         onInvalidate()
       } catch {
         onInvalidate()
@@ -1173,7 +1231,9 @@ function registerProtocol(): void {
               () => {
                 invalidateYandexUrl(alt.ref)
                 invalidatePrefetch(id)
-              }
+              },
+              t.duration,
+              'yandex-fallback'
             )
             if (resp) {
               if (fromSource !== 'yandex') {
@@ -1189,7 +1249,8 @@ function registerProtocol(): void {
       }
 
       const trySoundCloudMatchedFallback = async (
-        fromSource: 'spotify' | 'yandex' | 'soundcloud' | 'deezer'
+        fromSource: 'spotify' | 'yandex' | 'soundcloud' | 'deezer',
+        allowFmp4 = false
       ): Promise<Response | null> => {
         try {
           // Works with or without SoundCloud login (via web client_id) and rejects 30s Go+ previews & DRM-only tracks
@@ -1200,11 +1261,13 @@ function registerProtocol(): void {
           for (const scAlt of matched.slice(0, 3)) {
             const resp = await tryProviderStream(
               forceFresh,
-              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal, t.duration),
+              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4 }),
               () => {
                 invalidateSoundCloudUrl(scAlt.ref)
                 invalidatePrefetch(id)
-              }
+              },
+              t.duration,
+              allowFmp4 ? 'soundcloud-fallback-fmp4' : 'soundcloud-fallback-mp3'
             )
             if (resp) {
               if (fromSource !== 'soundcloud') {
@@ -1236,11 +1299,13 @@ function registerProtocol(): void {
           () => {
             yt.invalidateUrl(t.id)
             invalidatePrefetch(id)
-          }
+          },
+          t.duration,
+          'yt-original'
         )
         if (ytOrigRes) return withCors(ytOrigRes)
 
-        const scOrigRes = await trySoundCloudMatchedFallback(t.source === 'yandex' ? 'yandex' : 'deezer')
+        const scOrigRes = await trySoundCloudMatchedFallback(t.source === 'yandex' ? 'yandex' : 'deezer', true)
         if (scOrigRes) return scOrigRes
       }
 
@@ -1252,27 +1317,37 @@ function registerProtocol(): void {
           () => {
             invalidateYandexUrl(t.ref)
             invalidatePrefetch(id)
-          }
+          },
+          t.duration,
+          'yandex'
         )
         if (ymRes) return withCors(ymRes)
 
-        const scFallback = await trySoundCloudMatchedFallback('yandex')
+        const scFallback = await trySoundCloudMatchedFallback('yandex', false)
         if (scFallback) return scFallback
 
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
       }
 
-      // 1b. Primary SoundCloud stream (strictly rejects 30s Go+ previews -> falls back to yt-dlp / Yandex)
+      // 1b. Primary SoundCloud stream:
+      //     First try progressive MP3 -> HLS MP3 natively.
+      //     If SoundCloud only offers fMP4 AAC (prone to 0:10 bugs in raw streams), cascade to Yandex -> YouTube Music FIRST;
+      //     if neither has the track (SoundCloud-exclusive), fall back to our duration-patched + Range-capable fMP4 assembly.
+      let scFmp4LastResort = false
       if (!forceOriginal && t.source === 'soundcloud') {
-        const scRes = await tryProviderStream(
+        const scMp3Res = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration),
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4: false }),
           () => {
             invalidateSoundCloudUrl(t.ref)
             invalidatePrefetch(id)
-          }
+          },
+          t.duration,
+          'soundcloud-mp3'
         )
-        if (scRes) return withCors(scRes)
+        if (scMp3Res) return withCors(scMp3Res)
+
+        scFmp4LastResort = true
 
         const ymFallback = await tryYandexMatchedFallback('soundcloud')
         if (ymFallback) return ymFallback
@@ -1280,12 +1355,12 @@ function registerProtocol(): void {
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
       }
 
-      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud (non-preview) -> yt-dlp
+      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud MP3 (non-preview) -> yt-dlp
       if (!forceOriginal && t.source === 'spotify') {
         const ymFallback = await tryYandexMatchedFallback('spotify')
         if (ymFallback) return ymFallback
 
-        const scFallback = await trySoundCloudMatchedFallback('spotify')
+        const scFallback = await trySoundCloudMatchedFallback('spotify', false)
         if (scFallback) return scFallback
 
         win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'ytdlp' })
@@ -1307,14 +1382,34 @@ function registerProtocol(): void {
         () => {
           yt.invalidateUrl(t.id)
           invalidatePrefetch(id)
-        }
+        },
+        t.duration,
+        'ytdlp'
       )
       if (ytRes) return withCors(ytRes)
 
+      // 3b. Last resort for SoundCloud-exclusive tracks (not found on Yandex or YouTube):
+      //     serve full assembled + mvhd/mehd duration-patched fMP4 with proper 206 Range headers
+      if (scFmp4LastResort) {
+        const scFmp4Res = await tryProviderStream(
+          forceFresh,
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4: true }),
+          () => {
+            invalidateSoundCloudUrl(t.ref)
+            invalidatePrefetch(id)
+          },
+          t.duration,
+          'soundcloud-fmp4-patched'
+        )
+        if (scFmp4Res) return withCors(scFmp4Res)
+      }
+
       // 4. Secondary cascade for Deezer & YouTube tracks if yt-dlp fails:
-      //    SoundCloud (works keyless, rejects 30s Go+ previews) -> connected Yandex Music
+      //    SoundCloud (works keyless, rejects 30s Go+ previews; MP3 first, patched fMP4 fallback) -> connected Yandex Music
       if (t.source === 'deezer' || t.source === 'youtube') {
-        const scFallback = await trySoundCloudMatchedFallback('deezer')
+        const scFallback =
+          (await trySoundCloudMatchedFallback('deezer', false)) ??
+          (await trySoundCloudMatchedFallback('deezer', true))
         if (scFallback) return scFallback
         const ymFallback = await tryYandexMatchedFallback('deezer')
         if (ymFallback) return ymFallback

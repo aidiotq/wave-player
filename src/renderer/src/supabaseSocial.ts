@@ -134,10 +134,14 @@ export interface CloudJamSyncPayload {
   hostUsername: string
 }
 
+export type RealtimeConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'polling' | 'offline'
+
 export interface SocialState {
   configured: boolean
   ready: boolean
   busy: boolean
+  realtimeStatus: RealtimeConnectionStatus
+  realtimeError: string | null
   userId: string | null
   email: string | null
   emailConfirmed: boolean
@@ -368,12 +372,30 @@ function mapProfileRow(row: any): WaveProfile {
   }
 }
 
+const PRESENCE_HEARTBEAT_MS = 50_000 // Periodic presence ping (Realtime track + HTTP updated_at)
+const HTTP_POLL_INTERVAL_MS = 50_000 // Fallback HTTP friends status polling when window is visible
+const HTTP_ONLINE_TTL_MS = 135_000 // Consider a friend online via HTTP fallback if seen within ~2.25 min
+const HTTP_PING_MIN_GAP_MS = 35_000 // Throttle own profiles.updated_at HTTP pings
+const RESUME_REFRESH_MIN_GAP_MS = 8_000 // Throttle focus/visible HTTP refreshes
+const RECONNECT_BASE_MS = 2_000
+const RECONNECT_MAX_MS = 30_000
+
+function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false
+}
+
+function isDocumentVisible(): boolean {
+  return typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+}
+
 class SupabaseSocialManager {
   private client: SupabaseClient | null = null
   private state: SocialState = {
     configured: isSupabaseConfigured(),
     ready: false,
     busy: false,
+    realtimeStatus: 'idle',
+    realtimeError: null,
     userId: null,
     email: null,
     emailConfirmed: false,
@@ -396,6 +418,19 @@ class SupabaseSocialManager {
   private sharedListsCh: RealtimeChannel | null = null
   private jamRoomCh: RealtimeChannel | null = null
   private authSubActive = false
+  private lifecycleListenersBound = false
+  private intentionalTeardown = false
+  private presenceSubscribed = false
+  private realtimeSeq = 0
+  private reconnectAttempt = 0
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  private presenceHeartbeatTimer: ReturnType<typeof setInterval> | undefined
+  private friendsPollTimer: ReturnType<typeof setInterval> | undefined
+  private lastHttpPingAt = 0
+  private lastHttpPollAt = 0
+  private lastResumeAt = 0
+  private realtimeOnlineMap: Record<string, FriendPresence> = {}
+  private httpOnlineMap: Record<string, FriendPresence> = {}
   private jamHeartbeat: ReturnType<typeof setInterval> | undefined
   private pendingReqTimer: ReturnType<typeof setTimeout> | undefined
   private tasteSyncTimer: ReturnType<typeof setTimeout> | undefined
@@ -485,7 +520,276 @@ class SupabaseSocialManager {
     return this.client
   }
 
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleListenersBound || typeof window === 'undefined') return
+    this.lifecycleListenersBound = true
+
+    window.addEventListener('online', () => {
+      this.handleAppResume('network-online')
+    })
+    window.addEventListener('offline', () => {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+      this.presenceSubscribed = false
+      if (this.state.userId) {
+        console.warn('[Wave Social] Network offline — pausing Realtime until connectivity returns')
+        this.emit({ realtimeStatus: 'offline', realtimeError: 'Нет подключения к сети' })
+      }
+    })
+    window.addEventListener('focus', () => {
+      this.handleAppResume('window-focus')
+    })
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          this.handleAppResume('visibility-visible')
+        }
+      })
+    }
+    const onUnload = (): void => {
+      this.handleAppClose()
+    }
+    window.addEventListener('beforeunload', onUnload)
+    window.addEventListener('pagehide', onUnload)
+  }
+
+  private handleAppClose(): void {
+    this.intentionalTeardown = true
+    this.stopPresenceLoops()
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
+    if (this.presenceCh) {
+      try {
+        void this.presenceCh.untrack().catch(() => undefined)
+      } catch {
+        /* ignore during unload */
+      }
+    }
+  }
+
+  handleAppResume(reason = 'resume'): void {
+    if (!this.state.userId || !this.state.profile) return
+    if (!isBrowserOnline()) {
+      this.emit({ realtimeStatus: 'offline', realtimeError: 'Нет подключения к сети' })
+      return
+    }
+    const now = Date.now()
+    const isNetworkEvent = reason === 'network-online'
+    const isDrawerOpen = reason === 'friends-drawer'
+    const channelHealthy =
+      this.presenceSubscribed &&
+      this.presenceCh !== null &&
+      String((this.presenceCh as unknown as { state?: string }).state || '') === 'joined'
+
+    if (!channelHealthy || isNetworkEvent) {
+      this.reconnectAttempt = 0
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+      if (!channelHealthy) {
+        console.info(`[Wave Social] Reconnecting Realtime presence (${reason})`)
+        this.setupRealtimeChannels()
+      } else {
+        void this.trackMyPresence()
+      }
+    } else {
+      void this.trackMyPresence()
+    }
+
+    if (isNetworkEvent || isDrawerOpen || now - this.lastResumeAt >= RESUME_REFRESH_MIN_GAP_MS) {
+      this.lastResumeAt = now
+      void this.pingMyPresenceHttp(isNetworkEvent)
+      void this.refreshFriendsHttpPresence(true)
+      void this.refreshFriendships()
+    }
+  }
+
+  private rebuildMergedOnlineMap(): void {
+    const now = Date.now()
+    const merged: Record<string, FriendPresence> = {}
+
+    // 1. HTTP fallback entries (online if updated_at is fresh within ~2.25 min)
+    for (const [uid, entry] of Object.entries(this.httpOnlineMap)) {
+      if (now - entry.updatedAt <= HTTP_ONLINE_TTL_MS) {
+        merged[uid] = entry
+      } else {
+        delete this.httpOnlineMap[uid]
+      }
+    }
+
+    // 2. Live Realtime Presence takes priority (includes real-time current track & playing state)
+    for (const [uid, entry] of Object.entries(this.realtimeOnlineMap)) {
+      merged[uid] = entry
+    }
+
+    this.emit({ onlineMap: merged })
+  }
+
+  private syncPresenceState(ch: RealtimeChannel): void {
+    const raw = ch.presenceState<FriendPresence>()
+    const nextRealtime: Record<string, FriendPresence> = {}
+    for (const [key, list] of Object.entries(raw)) {
+      const latest = Array.isArray(list) ? list[list.length - 1] : null
+      if (latest && latest.userId) {
+        nextRealtime[key] = latest
+      }
+    }
+    this.realtimeOnlineMap = nextRealtime
+    this.rebuildMergedOnlineMap()
+  }
+
+  private startPresenceLoops(): void {
+    this.stopPresenceLoops()
+    if (!this.state.userId) return
+
+    // Heartbeat stays active even while minimized/blurred (fires once per 50s -> <0.001% CPU)
+    // so WebSocket presence & HTTP updated_at stay alive while playing music in the background.
+    this.presenceHeartbeatTimer = setInterval(() => {
+      if (!this.state.userId || !this.state.profile || !isBrowserOnline()) return
+      const channelHealthy =
+        this.presenceSubscribed &&
+        this.presenceCh !== null &&
+        String((this.presenceCh as unknown as { state?: string }).state || '') === 'joined'
+      if (channelHealthy) {
+        void this.trackMyPresence()
+      } else if (!this.reconnectTimer) {
+        this.scheduleRealtimeReconnect('heartbeat-check')
+      }
+      void this.pingMyPresenceHttp(false)
+    }, PRESENCE_HEARTBEAT_MS)
+
+    // Fallback HTTP friends poll: runs every 50s ONLY while the window is visible (0% background CPU)
+    this.friendsPollTimer = setInterval(() => {
+      if (!this.state.userId || !isBrowserOnline() || !isDocumentVisible()) return
+      void this.refreshFriendsHttpPresence(false)
+    }, HTTP_POLL_INTERVAL_MS)
+  }
+
+  private stopPresenceLoops(): void {
+    clearInterval(this.presenceHeartbeatTimer)
+    this.presenceHeartbeatTimer = undefined
+    clearInterval(this.friendsPollTimer)
+    this.friendsPollTimer = undefined
+  }
+
+  private async pingMyPresenceHttp(force = false): Promise<void> {
+    const sb = this.ensureClient()
+    const prof = this.state.profile
+    if (!sb || !prof || !isBrowserOnline()) return
+    const now = Date.now()
+    if (!force && now - this.lastHttpPingAt < HTTP_PING_MIN_GAP_MS) return
+    this.lastHttpPingAt = now
+    try {
+      const { error } = await sb
+        .from('profiles')
+        .update({ updated_at: new Date().toISOString() })
+        .eq('id', prof.id)
+      if (error) {
+        console.warn('[Wave Social] HTTP presence heartbeat failed:', error.message)
+      }
+    } catch (err) {
+      console.warn('[Wave Social] HTTP presence heartbeat error:', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async refreshFriendsHttpPresence(force = false): Promise<void> {
+    const sb = this.ensureClient()
+    const myId = this.state.userId
+    if (!sb || !myId || !isBrowserOnline()) return
+    const now = Date.now()
+    if (!force && now - this.lastHttpPollAt < 15_000) return
+    const friends = this.state.friends
+    if (!friends.length) {
+      if (Object.keys(this.httpOnlineMap).length > 0) {
+        this.httpOnlineMap = {}
+        this.rebuildMergedOnlineMap()
+      }
+      return
+    }
+    this.lastHttpPollAt = now
+    try {
+      const ids = friends.map((f) => f.profile.id)
+      const { data, error } = await sb
+        .from('profiles')
+        .select('id, username, avatar_url, jam_privacy, updated_at')
+        .in('id', ids)
+      if (error || !data) {
+        if (error) console.warn('[Wave Social] HTTP friends presence poll failed:', error.message)
+        return
+      }
+      const nextHttp: Record<string, FriendPresence> = {}
+      const checkNow = Date.now()
+      for (const row of data as any[]) {
+        const uid = String(row.id || '')
+        if (!uid) continue
+        const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : 0
+        if (updatedMs > 0 && checkNow - updatedMs <= HTTP_ONLINE_TTL_MS) {
+          const prev = this.state.onlineMap[uid]
+          const privacy: JamPrivacy =
+            row.jam_privacy === 'open' || row.jam_privacy === 'closed' ? row.jam_privacy : 'ask'
+          nextHttp[uid] = {
+            userId: uid,
+            username: String(row.username || prev?.username || 'user'),
+            avatarUrl: sanitizeHttpUrl(row.avatar_url) || prev?.avatarUrl || '',
+            jamPrivacy: privacy,
+            playing: prev?.playing ?? false,
+            track: prev?.track ?? null,
+            updatedAt: updatedMs
+          }
+        }
+      }
+      this.httpOnlineMap = nextHttp
+      this.rebuildMergedOnlineMap()
+      if (!this.presenceSubscribed && this.state.realtimeStatus !== 'connected') {
+        this.emit({ realtimeStatus: 'polling' })
+      }
+    } catch (err) {
+      console.warn('[Wave Social] HTTP friends presence poll error:', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  private scheduleRealtimeReconnect(reason: string): void {
+    if (this.intentionalTeardown || !this.state.userId || !this.state.profile) return
+    if (!isBrowserOnline()) {
+      this.emit({ realtimeStatus: 'offline', realtimeError: 'Нет подключения к сети' })
+      return
+    }
+    if (this.reconnectTimer) return
+    const attempt = this.reconnectAttempt++
+    const baseDelay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.min(attempt, 5)))
+    const jitter = Math.round(baseDelay * Math.random() * 0.2)
+    const delayMs = baseDelay + jitter
+    console.warn(`[Wave Social] Scheduling Realtime reconnect in ${delayMs}ms (attempt #${attempt + 1}, reason=${reason})`)
+    this.emit({
+      realtimeStatus: 'reconnecting',
+      realtimeError: `Переподключение к серверу (${reason})`
+    })
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined
+      if (this.intentionalTeardown || !this.state.userId || !this.state.profile) return
+      if (!isBrowserOnline()) return
+      void this.ensureRealtimeAuthSynced().finally(() => {
+        this.setupRealtimeChannels()
+      })
+    }, delayMs)
+  }
+
+  private async ensureRealtimeAuthSynced(): Promise<void> {
+    const sb = this.ensureClient()
+    if (!sb) return
+    try {
+      const { data } = await sb.auth.getSession()
+      const token = data.session?.access_token
+      if (token) {
+        await sb.realtime.setAuth(token)
+        void window.api.setWaveAuthToken(token).catch(() => undefined)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   async init(): Promise<void> {
+    this.bindLifecycleListeners()
     const sb = this.ensureClient()
     if (!sb) {
       this.emit({ configured: false, ready: true })
@@ -493,22 +797,33 @@ class SupabaseSocialManager {
     }
     if (!this.authSubActive) {
       this.authSubActive = true
-      sb.auth.onAuthStateChange((_event, session) => {
-        void window.api.setWaveAuthToken(session?.access_token ?? null).catch(() => undefined)
+      sb.auth.onAuthStateChange((event, session) => {
+        const token = session?.access_token ?? null
+        void window.api.setWaveAuthToken(token).catch(() => undefined)
+        if (token) {
+          void sb.realtime.setAuth(token)
+        }
         if (session?.user) {
           this.emit({ emailConfirmed: Boolean(session.user.email_confirmed_at) })
+          if (event === 'TOKEN_REFRESHED' && this.state.profile && !this.presenceSubscribed) {
+            this.handleAppResume('token-refreshed')
+          }
         }
       })
     }
     try {
       const { data } = await sb.auth.getSession()
-      void window.api.setWaveAuthToken(data.session?.access_token ?? null).catch(() => undefined)
+      const token = data.session?.access_token ?? null
+      void window.api.setWaveAuthToken(token).catch(() => undefined)
+      if (token) {
+        await sb.realtime.setAuth(token)
+      }
       const user = data.session?.user
       if (user) {
         await this.hydrateSignedInUser(user.id, user.email ?? null, Boolean(user.email_confirmed_at), false)
       }
-    } catch {
-      /* offline or invalid config — local mode continues unaffected */
+    } catch (err) {
+      console.warn('[Wave Social] init failed (offline or server unreachable):', err instanceof Error ? err.message : String(err))
     } finally {
       this.emit({ configured: true, ready: true })
     }
@@ -665,6 +980,11 @@ class SupabaseSocialManager {
   async signOut(): Promise<void> {
     const sb = this.ensureClient()
     cloudSync.detach()
+    this.stopPresenceLoops()
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
+    this.realtimeOnlineMap = {}
+    this.httpOnlineMap = {}
     await this.teardownRealtime()
     if (sb) {
       await sb.auth.signOut().catch(() => undefined)
@@ -673,6 +993,8 @@ class SupabaseSocialManager {
     await window.api.setWaveAuthToken(null).catch(() => undefined)
     await window.api.clearAllServiceSessions().catch(() => undefined)
     this.emit({
+      realtimeStatus: 'idle',
+      realtimeError: null,
       userId: null,
       email: null,
       emailConfirmed: false,
@@ -700,33 +1022,56 @@ class SupabaseSocialManager {
     const sb = this.ensureClient()
     if (!sb) return
 
+    await this.ensureRealtimeAuthSynced()
+
     let profile: WaveProfile | null = null
-    const { data: row } = await sb.from('profiles').select('*').eq('id', userId).maybeSingle()
-    if (row) {
-      profile = mapProfileRow(row)
-    } else {
-      const fallbackUsername = `wave_${userId.replace(/-/g, '').slice(0, 8)}`
-      const { data: created } = await sb
-        .from('profiles')
-        .upsert({ id: userId, username: fallbackUsername, avatar_url: '', jam_privacy: 'ask' }, { onConflict: 'id' })
-        .select('*')
-        .single()
-      profile = created
-        ? mapProfileRow(created)
-        : { id: userId, username: fallbackUsername, avatarUrl: '', jamPrivacy: 'ask', tgSubscribed: false, plan: 'free' }
+    try {
+      const { data: row, error: profFetchErr } = await sb.from('profiles').select('*').eq('id', userId).maybeSingle()
+      if (profFetchErr) {
+        console.warn('[Wave Social] Failed to fetch profile:', profFetchErr.message)
+      }
+      if (row) {
+        profile = mapProfileRow(row)
+      } else {
+        const fallbackUsername = `wave_${userId.replace(/-/g, '').slice(0, 8)}`
+        const { data: created } = await sb
+          .from('profiles')
+          .upsert({ id: userId, username: fallbackUsername, avatar_url: '', jam_privacy: 'ask' }, { onConflict: 'id' })
+          .select('*')
+          .single()
+        profile = created
+          ? mapProfileRow(created)
+          : { id: userId, username: fallbackUsername, avatarUrl: '', jamPrivacy: 'ask', tgSubscribed: false, plan: 'free' }
+      }
+    } catch (err) {
+      console.warn('[Wave Social] Profile hydration error:', err instanceof Error ? err.message : String(err))
+      profile = {
+        id: userId,
+        username: `wave_${userId.replace(/-/g, '').slice(0, 8)}`,
+        avatarUrl: '',
+        jamPrivacy: 'ask',
+        tgSubscribed: false,
+        plan: 'free'
+      }
     }
 
     this.emit({ userId, email, emailConfirmed, profile })
 
-    await Promise.all([
-      this.refreshFriendships(),
+    // Start Realtime channels & presence heartbeat IMMEDIATELY — never block behind slow cloud sync!
+    this.intentionalTeardown = false
+    this.reconnectAttempt = 0
+    this.setupRealtimeChannels()
+    this.startPresenceLoops()
+    void this.pingMyPresenceHttp(true)
+
+    await Promise.allSettled([
+      this.refreshFriendships().then(() => this.refreshFriendsHttpPresence(true)),
       this.syncIntegrationsAfterLogin(announceSync),
       this.syncBookmarksAfterLogin(),
       this.refreshSharedPlaylists(),
       this.syncMyTasteSummary(),
       cloudSync.syncOnSignIn(sb, userId)
     ])
-    this.setupRealtimeChannels()
   }
 
   async refreshMyProfile(): Promise<WaveProfile | null> {
@@ -969,44 +1314,75 @@ class SupabaseSocialManager {
     const myId = this.state.userId
     if (!sb || !myId) return
 
-    const { data: rows, error } = await sb
-      .from('friendships')
-      .select('id, requester_id, addressee_id, status')
-      .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`)
-    if (error || !rows) return
-
-    const otherIds = [...new Set(rows.map((r: any) => (r.requester_id === myId ? r.addressee_id : r.requester_id)))]
-    const profileMap = new Map<string, WaveProfile>()
-    if (otherIds.length) {
-      const { data: profs } = await sb
-        .from('profiles')
-        .select('id, username, avatar_url, jam_privacy')
-        .in('id', otherIds)
-      for (const p of profs ?? []) {
-        profileMap.set(String(p.id), mapProfileRow(p))
+    try {
+      const { data: rows, error } = await sb
+        .from('friendships')
+        .select('id, requester_id, addressee_id, status')
+        .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`)
+      if (error || !rows) {
+        if (error) console.warn('[Wave Social] refreshFriendships failed:', error.message)
+        return
       }
-    }
 
-    const friends: FriendEntry[] = []
-    const incomingRequests: FriendEntry[] = []
-    const outgoingRequests: FriendEntry[] = []
-
-    for (const r of rows) {
-      const isRequester = r.requester_id === myId
-      const otherId = String(isRequester ? r.addressee_id : r.requester_id)
-      const prof = profileMap.get(otherId)
-      if (!prof) continue
-      if (r.status === 'accepted') {
-        friends.push({ friendshipId: String(r.id), profile: prof, status: 'accepted', direction: 'friend' })
-      } else if (isRequester) {
-        outgoingRequests.push({ friendshipId: String(r.id), profile: prof, status: 'pending', direction: 'outgoing' })
-      } else {
-        incomingRequests.push({ friendshipId: String(r.id), profile: prof, status: 'pending', direction: 'incoming' })
+      const otherIds = [...new Set(rows.map((r: any) => (r.requester_id === myId ? r.addressee_id : r.requester_id)))]
+      const profileMap = new Map<string, WaveProfile>()
+      const freshHttpMap: Record<string, FriendPresence> = {}
+      const now = Date.now()
+      if (otherIds.length) {
+        const { data: profs } = await sb
+          .from('profiles')
+          .select('id, username, avatar_url, jam_privacy, updated_at')
+          .in('id', otherIds)
+        for (const p of profs ?? []) {
+          const mapped = mapProfileRow(p)
+          profileMap.set(mapped.id, mapped)
+          const updatedMs = (p as any).updated_at ? Date.parse(String((p as any).updated_at)) : 0
+          if (updatedMs > 0 && now - updatedMs <= HTTP_ONLINE_TTL_MS) {
+            const prev = this.state.onlineMap[mapped.id]
+            freshHttpMap[mapped.id] = {
+              userId: mapped.id,
+              username: mapped.username,
+              avatarUrl: mapped.avatarUrl,
+              jamPrivacy: mapped.jamPrivacy,
+              playing: prev?.playing ?? false,
+              track: prev?.track ?? null,
+              updatedAt: updatedMs
+            }
+          }
+        }
       }
-    }
 
-    this.emit({ friends, incomingRequests, outgoingRequests })
-    void this.refreshFriendTastes()
+      const friends: FriendEntry[] = []
+      const incomingRequests: FriendEntry[] = []
+      const outgoingRequests: FriendEntry[] = []
+
+      for (const r of rows) {
+        const isRequester = r.requester_id === myId
+        const otherId = String(isRequester ? r.addressee_id : r.requester_id)
+        const prof = profileMap.get(otherId)
+        if (!prof) continue
+        if (r.status === 'accepted') {
+          friends.push({ friendshipId: String(r.id), profile: prof, status: 'accepted', direction: 'friend' })
+        } else if (isRequester) {
+          outgoingRequests.push({ friendshipId: String(r.id), profile: prof, status: 'pending', direction: 'outgoing' })
+        } else {
+          incomingRequests.push({ friendshipId: String(r.id), profile: prof, status: 'pending', direction: 'incoming' })
+        }
+      }
+
+      const acceptedIds = new Set(friends.map((f) => f.profile.id))
+      const filteredHttp: Record<string, FriendPresence> = {}
+      for (const [uid, entry] of Object.entries(freshHttpMap)) {
+        if (acceptedIds.has(uid)) filteredHttp[uid] = entry
+      }
+      this.httpOnlineMap = filteredHttp
+
+      this.emit({ friends, incomingRequests, outgoingRequests })
+      this.rebuildMergedOnlineMap()
+      void this.refreshFriendTastes()
+    } catch (err) {
+      console.warn('[Wave Social] refreshFriendships error:', err instanceof Error ? err.message : String(err))
+    }
   }
 
   async sendFriendRequest(targetUserId: string): Promise<void> {
@@ -1056,35 +1432,57 @@ class SupabaseSocialManager {
     const sb = this.ensureClient()
     const prof = this.state.profile
     if (!sb || !prof) return
+    if (!isBrowserOnline()) {
+      this.emit({ realtimeStatus: 'offline', realtimeError: 'Нет подключения к сети' })
+      return
+    }
 
-    void this.teardownRealtime().then(() => {
-      if (!this.state.profile) return
+    const mySeq = ++this.realtimeSeq
+    this.emit({ realtimeStatus: this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting' })
 
-      // 1. Live Presence Lobby
+    void this.teardownRealtime(false).then(() => {
+      if (mySeq !== this.realtimeSeq || this.intentionalTeardown || !this.state.profile) return
+      const currentProf = this.state.profile
+
+      // 1. Live Presence Lobby (with automatic exponential backoff reconnect on drop)
       const presence = sb.channel('wave:presence', {
-        config: { presence: { key: prof.id } }
+        config: { presence: { key: currentProf.id } }
       })
       presence
         .on('presence', { event: 'sync' }, () => {
-          const raw = presence.presenceState<FriendPresence>()
-          const onlineMap: Record<string, FriendPresence> = {}
-          for (const [key, list] of Object.entries(raw)) {
-            const latest = Array.isArray(list) ? list[list.length - 1] : null
-            if (latest && latest.userId) {
-              onlineMap[key] = latest
-            }
-          }
-          this.emit({ onlineMap })
+          if (mySeq !== this.realtimeSeq) return
+          this.syncPresenceState(presence)
         })
-        .subscribe((status) => {
+        .on('presence', { event: 'join' }, () => {
+          if (mySeq !== this.realtimeSeq) return
+          this.syncPresenceState(presence)
+        })
+        .on('presence', { event: 'leave' }, () => {
+          if (mySeq !== this.realtimeSeq) return
+          this.syncPresenceState(presence)
+        })
+        .subscribe((status, err) => {
+          if (mySeq !== this.realtimeSeq) return
           if (status === 'SUBSCRIBED') {
+            this.presenceSubscribed = true
+            this.reconnectAttempt = 0
+            clearTimeout(this.reconnectTimer)
+            this.reconnectTimer = undefined
+            this.emit({ realtimeStatus: 'connected', realtimeError: null })
             void this.trackMyPresence()
+            this.syncPresenceState(presence)
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            this.presenceSubscribed = false
+            if (!this.intentionalTeardown && this.state.userId) {
+              console.warn('[Wave Social] Presence channel disconnected:', status, err?.message ?? '')
+              this.scheduleRealtimeReconnect(status)
+            }
           }
         })
       this.presenceCh = presence
 
       // 2. Personal Jam Signaling Channel
-      const signal = sb.channel(`wave:jam-signal:${prof.id}`, {
+      const signal = sb.channel(`wave:jam-signal:${currentProf.id}`, {
         config: { broadcast: { self: false } }
       })
       signal
@@ -1106,20 +1504,37 @@ class SupabaseSocialManager {
             this.notify(`@${payload?.hostUsername || 'Хост'} закрыл джем`)
           }
         })
-        .subscribe()
+        .subscribe((status, err) => {
+          if (mySeq !== this.realtimeSeq) return
+          if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !this.intentionalTeardown) {
+            console.warn('[Wave Social] Signal channel error:', status, err?.message ?? '')
+          }
+        })
       this.signalCh = signal
 
       // 3. Realtime Own Profile Updates (instant tg_subscribed unlock without app restart!)
       const profCh = sb
-        .channel(`wave:profile:${prof.id}`)
+        .channel(`wave:profile:${currentProf.id}`)
         .on(
           'postgres_changes',
-          { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${prof.id}` },
+          { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${currentProf.id}` },
           (payload) => {
             const nextRow = payload.new as any
             if (!nextRow?.id) return
-            const wasSubscribed = Boolean(this.state.profile?.tgSubscribed)
+            const prevProfile = this.state.profile
+            const wasSubscribed = Boolean(prevProfile?.tgSubscribed)
             const nextProfile = mapProfileRow(nextRow)
+            // Skip redundant state emit when only updated_at changed from our own HTTP presence ping
+            if (
+              prevProfile &&
+              prevProfile.username === nextProfile.username &&
+              prevProfile.avatarUrl === nextProfile.avatarUrl &&
+              prevProfile.jamPrivacy === nextProfile.jamPrivacy &&
+              prevProfile.tgSubscribed === nextProfile.tgSubscribed &&
+              prevProfile.plan === nextProfile.plan
+            ) {
+              return
+            }
             this.emit({ profile: nextProfile })
             if (!wasSubscribed && nextProfile.tgSubscribed) {
               this.notify('✅ Подписка на @aidiotq подтверждена! Доступ к Spotify, Яндекс Музыке и SoundCloud открыт')
@@ -1132,7 +1547,7 @@ class SupabaseSocialManager {
 
       // 4. Realtime Friendships DB Changes
       const fr = sb
-        .channel(`wave:friendships:${prof.id}`)
+        .channel(`wave:friendships:${currentProf.id}`)
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'friendships' },
@@ -1143,9 +1558,9 @@ class SupabaseSocialManager {
         .subscribe()
       this.friendshipsCh = fr
 
-      // 4. Realtime Shared Playlists membership/header changes
+      // 5. Realtime Shared Playlists membership/header changes
       const spl = sb
-        .channel(`wave:shared-playlists:${prof.id}`)
+        .channel(`wave:shared-playlists:${currentProf.id}`)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'shared_playlists' }, () => {
           void this.refreshSharedPlaylists()
         })
@@ -1157,35 +1572,50 @@ class SupabaseSocialManager {
     })
   }
 
-  private async teardownRealtime(): Promise<void> {
+  private async teardownRealtime(markIntentional = true): Promise<void> {
+    if (markIntentional) {
+      this.intentionalTeardown = true
+      this.realtimeSeq++
+    }
+    this.presenceSubscribed = false
     clearInterval(this.jamHeartbeat)
     clearTimeout(this.pendingReqTimer)
     clearTimeout(this.tasteSyncTimer)
     const sb = this.client
-    if (sb) {
-      if (this.jamRoomCh) await sb.removeChannel(this.jamRoomCh).catch(() => undefined)
-      if (this.presenceCh) await sb.removeChannel(this.presenceCh).catch(() => undefined)
-      if (this.signalCh) await sb.removeChannel(this.signalCh).catch(() => undefined)
-      if (this.profileCh) await sb.removeChannel(this.profileCh).catch(() => undefined)
-      if (this.friendshipsCh) await sb.removeChannel(this.friendshipsCh).catch(() => undefined)
-      if (this.sharedListsCh) await sb.removeChannel(this.sharedListsCh).catch(() => undefined)
-    }
+    const oldPresence = this.presenceCh
+    const oldSignal = this.signalCh
+    const oldProfile = this.profileCh
+    const oldFriendships = this.friendshipsCh
+    const oldSharedLists = this.sharedListsCh
+    const oldJamRoom = this.jamRoomCh
     this.jamRoomCh = null
     this.presenceCh = null
     this.signalCh = null
     this.profileCh = null
     this.friendshipsCh = null
     this.sharedListsCh = null
+    if (sb) {
+      if (oldPresence) {
+        await oldPresence.untrack().catch(() => undefined)
+        await sb.removeChannel(oldPresence).catch(() => undefined)
+      }
+      if (oldJamRoom) await sb.removeChannel(oldJamRoom).catch(() => undefined)
+      if (oldSignal) await sb.removeChannel(oldSignal).catch(() => undefined)
+      if (oldProfile) await sb.removeChannel(oldProfile).catch(() => undefined)
+      if (oldFriendships) await sb.removeChannel(oldFriendships).catch(() => undefined)
+      if (oldSharedLists) await sb.removeChannel(oldSharedLists).catch(() => undefined)
+    }
   }
 
   updateMyPresence(playing: boolean, track: JamTrackMeta | null): void {
     this.lastPlaybackSnapshot = { playing, track }
     void this.trackMyPresence()
+    void this.pingMyPresenceHttp(false)
   }
 
   private async trackMyPresence(): Promise<void> {
     const prof = this.state.profile
-    if (!this.presenceCh || !prof) return
+    if (!this.presenceCh || !prof || !this.presenceSubscribed) return
     try {
       await this.presenceCh.track({
         userId: prof.id,

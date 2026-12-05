@@ -15,6 +15,7 @@ interface NetworkInformationLike {
 }
 
 const MAX_TRACK_BYTES = 25 * 1024 * 1024 // 25 MB cap per buffered track
+const MIN_FULL_TRACK_BYTES = 250 * 1024 // 250 KB minimum for full tracks (>45s)
 const MAX_CONCURRENT = 2
 
 class AdaptivePrefetchManager {
@@ -234,6 +235,7 @@ class AdaptivePrefetchManager {
       if (!res.ok || !res.body || isStale()) return
 
       const contentType = res.headers.get('content-type') || 'audio/mpeg'
+      const expectedLenHeader = Number(res.headers.get('content-length') || 0)
       const reader = res.body.getReader()
       const chunks: Uint8Array[] = []
       let totalBytes = 0
@@ -265,6 +267,19 @@ class AdaptivePrefetchManager {
       }
 
       if (isStale() || totalBytes === 0) return
+      // Reject truncated or undersized downloads so broken streams are NEVER cached in RAM Blob cache
+      if (expectedLenHeader > 0 && totalBytes < expectedLenHeader) {
+        console.warn(
+          `[Prefetch] Discarding truncated stream for ${track.id}: received ${totalBytes}/${expectedLenHeader} bytes`
+        )
+        return
+      }
+      if (track.duration > 45 && totalBytes < MIN_FULL_TRACK_BYTES) {
+        console.warn(
+          `[Prefetch] Discarding undersized stream for ${track.id}: ${totalBytes} bytes for ${track.duration}s track`
+        )
+        return
+      }
       const blob = new Blob(chunks as BlobPart[], { type: contentType })
       const blobUrl = URL.createObjectURL(blob)
 

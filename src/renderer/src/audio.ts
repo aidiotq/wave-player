@@ -895,7 +895,7 @@ function buildEqualPowerFadeIn(): Float32Array {
  * Manual track switch: performs a fast, click-free 150ms equal-power micro-fade
  * between Deck A and Deck B whenever audio is currently playing.
  */
-export function playImmediate(url: string, onFail: () => void, onMicroFadeDone?: () => void): void {
+export function playImmediate(url: string, onFail: (err?: unknown) => void, onMicroFadeDone?: () => void): void {
   clearTimeout(fadeCleanup)
   ensureAudioCtx()
   resetNormalizeForNewTrack()
@@ -964,7 +964,7 @@ export function playImmediate(url: string, onFail: () => void, onMicroFadeDone?:
 export function crossfadeTo(
   url: string,
   fadeSec: number,
-  onFail: () => void,
+  onFail: (err?: unknown) => void,
   onFadeDone?: () => void
 ): void {
   if (fadeSec <= 0) {

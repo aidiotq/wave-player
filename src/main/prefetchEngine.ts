@@ -69,14 +69,29 @@ export async function prefetchNextTrackUrl(
         }
       }
 
-      // 2. Primary SoundCloud (rejects 30s Go+ previews)
+      // 2. Primary SoundCloud (prefer progressive/HLS MP3; fMP4-only tracks cascade to Yandex / yt-dlp first)
       if (track.source === 'soundcloud') {
-        const result = await resolveSoundCloudStream(track.ref, forceFresh, track.duration).catch(() => null)
+        const result = await resolveSoundCloudStream(track.ref, forceFresh, track.duration, { allowFmp4: false }).catch(
+          () => null
+        )
         if (result?.url) {
           entry.resolvedUrl = result.url
           entry.source = 'soundcloud'
           preFetchCache.set(track.id, entry)
           return true
+        }
+        if (getYandexToken()) {
+          const ymList = await searchYandexTracks(track.artist, track.title, 5).catch(() => [])
+          const bestYm = matchTracks(ymList, track, false)[0]
+          if (bestYm) {
+            const url = await resolveYandexStreamUrl(bestYm.ref, quality, forceFresh).catch(() => null)
+            if (url) {
+              entry.resolvedUrl = url
+              entry.source = 'yandex'
+              preFetchCache.set(track.id, entry)
+              return true
+            }
+          }
         }
       }
 

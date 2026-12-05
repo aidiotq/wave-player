@@ -1,7 +1,7 @@
 {
   "name": "wave-player",
   "productName": "Wave",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Wave — desktop music player with streaming and smart recommendations",
   "main": "out/main/index.js",
   "author": "Wave",

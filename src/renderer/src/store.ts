@@ -1805,7 +1805,7 @@ export const useStore = create<State>((set, get) => {
     authModalOpen: false,
     unlockModalOpen: false,
     discordStatus: { enabled: true, connected: false },
-    updateStatus: { state: 'idle', currentVersion: '3.0.0' },
+    updateStatus: { state: 'idle', currentVersion: '3.1.0' },
     updateDismissed: false,
     jam: jamManager.getState(),
     jamOpen: false,

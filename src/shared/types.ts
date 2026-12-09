@@ -13,6 +13,7 @@ export interface Track {
   /** local: file path, deezer: track id, youtube: video id, yandex: track id, spotify: track id, soundcloud: track id */
   ref: string
   spotifyId?: string
+  youtubeId?: string
   explicit?: boolean
   liked?: boolean
   cached?: boolean
@@ -150,10 +151,11 @@ export interface ImportResult {
   total: number
   matched: number
   tracks: Track[]
+  warning?: string
 }
 
 export interface TransferProgress {
-  target: 'spotify' | 'yandex'
+  target: 'spotify' | 'yandex' | 'youtube'
   title: string
   done: number
   total: number
@@ -162,7 +164,7 @@ export interface TransferProgress {
 }
 
 export interface TransferResult {
-  target: 'spotify' | 'yandex'
+  target: 'spotify' | 'yandex' | 'youtube'
   title: string
   total: number
   transferred: number
@@ -686,7 +688,7 @@ export interface LyricsSearchMatch {
 
 export type MoodKind = 'focus' | 'gym' | 'chill'
 export type WaveSource = 'auto' | 'autonomous' | 'yandex' | 'soundcloud' | 'hybrid'
-export type IntegrationProvider = 'spotify' | 'yandex' | 'soundcloud'
+export type IntegrationProvider = 'spotify' | 'yandex' | 'soundcloud' | 'youtube'
 export type JamPrivacy = 'ask' | 'open' | 'closed'
 
 export interface CloudIntegrationRecord {
@@ -749,6 +751,7 @@ export interface SoundCloudProfile {
 export interface SoundCloudStatus {
   connected: boolean
   profile?: SoundCloudProfile
+  sessionExpired?: boolean
 }
 
 export interface SoundCloudPlaylistItem {
@@ -757,6 +760,34 @@ export interface SoundCloudPlaylistItem {
   cover: string
   count: number
   isLikes?: boolean
+  isStream?: boolean
+}
+
+export interface YouTubeMusicProfile {
+  name: string
+  handle?: string
+  avatar?: string
+}
+
+export interface YouTubeMusicStatus {
+  connected: boolean
+  profile?: YouTubeMusicProfile
+}
+
+export interface YouTubeMusicPlaylistItem {
+  id: string
+  browseId: string
+  title: string
+  subtitle?: string
+  cover: string
+  count: number
+  isLikes?: boolean
+}
+
+export interface ServiceImportSummary {
+  likedCount: number
+  playlistsCount: number
+  streamCount?: number
 }
 
 export interface SpotifyProfile {
@@ -879,7 +910,7 @@ export interface Api {
   getOfflineCacheStats(): Promise<OfflineCacheStats>
   clearOfflineCache(): Promise<OfflineCacheStats>
   openOfflineCacheFolder(): Promise<void>
-  transferPlaylist(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<TransferResult>
+  transferPlaylist(target: 'spotify' | 'yandex' | 'youtube', title: string, tracks: Track[]): Promise<TransferResult>
   getSettings(): Promise<AppSettings>
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>
   selectCustomBg(): Promise<CustomBgFileResult | null>
@@ -983,17 +1014,29 @@ export interface Api {
   yandexWave(exclude: string[]): Promise<Track[]>
   soundcloudStatus(): Promise<SoundCloudStatus>
   soundcloudLogin(): Promise<SoundCloudStatus>
+  soundcloudLoginWithToken(token: string): Promise<SoundCloudStatus>
   soundcloudLogout(): Promise<void>
   soundcloudPlaylists(): Promise<SoundCloudPlaylistItem[]>
   soundcloudPlaylistTracks(id: string): Promise<Track[]>
   soundcloudSyncLikes(): Promise<Track[]>
+  soundcloudStream(): Promise<Track[]>
+  soundcloudImportLibrary(): Promise<ServiceImportSummary>
   soundcloudWave(exclude: string[]): Promise<Track[]>
+  youtubeStatus(): Promise<YouTubeMusicStatus>
+  youtubeLogin(): Promise<YouTubeMusicStatus>
+  youtubeLoginWithCookie(rawCookie: string): Promise<YouTubeMusicStatus>
+  youtubeLogout(): Promise<void>
+  youtubePlaylists(): Promise<YouTubeMusicPlaylistItem[]>
+  youtubePlaylistTracks(browseId: string): Promise<Track[]>
+  youtubeSyncLikes(): Promise<Track[]>
+  youtubeImportLibrary(): Promise<ServiceImportSummary>
   exportServiceCredentials(provider: IntegrationProvider): Promise<CloudIntegrationRecord | null>
   exportAllServiceCredentials(): Promise<CloudIntegrationRecord[]>
   restoreCloudIntegrations(records: CloudIntegrationRecord[]): Promise<{
     spotify: SpotifyStatus
     yandex: YandexStatus
     soundcloud: SoundCloudStatus
+    youtube: YouTubeMusicStatus
   }>
   clearAllServiceSessions(): Promise<void>
   discordUpdatePresence(payload: DiscordPresencePayload | null): Promise<void>
@@ -1025,6 +1068,7 @@ export interface Api {
   onSpotifyAuth(cb: (s: SpotifyStatus) => void): () => void
   onYandexAuth(cb: (s: YandexStatus) => void): () => void
   onSoundCloudAuth(cb: (s: SoundCloudStatus) => void): () => void
+  onYouTubeAuth(cb: (s: YouTubeMusicStatus) => void): () => void
   onMaximized(cb: (v: boolean) => void): () => void
   onWindowHidden(cb: (hidden: boolean) => void): () => void
   onWindowActive(cb: (active: boolean) => void): () => void

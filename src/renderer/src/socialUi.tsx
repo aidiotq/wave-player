@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowLeft,
   Check,
@@ -74,7 +75,17 @@ export function UserAvatar({
 }
 
 export function WaveAuthModal() {
-  const { authModalOpen, setAuthModalOpen, social, waveSignIn, waveSignUp, waveVerifyOtp, waveResendOtp } = useStore()
+  const { authModalOpen, setAuthModalOpen, social, waveSignIn, waveSignUp, waveVerifyOtp, waveResendOtp } = useStore(
+    useShallow((s) => ({
+      authModalOpen: s.authModalOpen,
+      setAuthModalOpen: s.setAuthModalOpen,
+      social: s.social,
+      waveSignIn: s.waveSignIn,
+      waveSignUp: s.waveSignUp,
+      waveVerifyOtp: s.waveVerifyOtp,
+      waveResendOtp: s.waveResendOtp
+    }))
+  )
   const [tab, setTab] = useState<'login' | 'register'>('login')
   const [step, setStep] = useState<'form' | 'otp'>('form')
   const [email, setEmail] = useState('')
@@ -475,7 +486,16 @@ export function WaveAuthModal() {
 }
 
 export function ServiceUnlockModal() {
-  const { unlockModalOpen, setUnlockModalOpen, setAuthModalOpen, social, refreshWaveProfile, notify } = useStore()
+  const { unlockModalOpen, setUnlockModalOpen, setAuthModalOpen, social, refreshWaveProfile, notify } = useStore(
+    useShallow((s) => ({
+      unlockModalOpen: s.unlockModalOpen,
+      setUnlockModalOpen: s.setUnlockModalOpen,
+      setAuthModalOpen: s.setAuthModalOpen,
+      social: s.social,
+      refreshWaveProfile: s.refreshWaveProfile,
+      notify: s.notify
+    }))
+  )
   const [checking, setChecking] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
 
@@ -720,7 +740,28 @@ export function FriendsDrawer() {
     sendJamReaction,
     startFriendBlend,
     notify
-  } = useStore()
+  } = useStore(
+    useShallow((s) => ({
+      friendsOpen: s.friendsOpen,
+      toggleFriendsDrawer: s.toggleFriendsDrawer,
+      setAuthModalOpen: s.setAuthModalOpen,
+      social: s.social,
+      waveSignOut: s.waveSignOut,
+      updateWaveProfile: s.updateWaveProfile,
+      sendFriendRequest: s.sendFriendRequest,
+      acceptFriendRequest: s.acceptFriendRequest,
+      removeFriendship: s.removeFriendship,
+      requestJoinFriendJam: s.requestJoinFriendJam,
+      kickCloudJamGuest: s.kickCloudJamGuest,
+      closeCloudJam: s.closeCloudJam,
+      leaveCloudJam: s.leaveCloudJam,
+      setJamAllowGuestQueue: s.setJamAllowGuestQueue,
+      suggestTrackToJamQueue: s.suggestTrackToJamQueue,
+      sendJamReaction: s.sendJamReaction,
+      startFriendBlend: s.startFriendBlend,
+      notify: s.notify
+    }))
+  )
 
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<WaveProfile[]>([])
@@ -1312,7 +1353,13 @@ export function FriendsDrawer() {
 }
 
 export function JamRequestsToast() {
-  const { social, approveJamRequest, declineJamRequest } = useStore()
+  const { social, approveJamRequest, declineJamRequest } = useStore(
+    useShallow((s) => ({
+      social: s.social,
+      approveJamRequest: s.approveJamRequest,
+      declineJamRequest: s.declineJamRequest
+    }))
+  )
   if (!social.incomingJamRequests.length) return null
 
   return (
@@ -1367,7 +1414,24 @@ export function SharedPlaylistsSection() {
     cancelDownloadPlaylist,
     download,
     notify
-  } = useStore()
+  } = useStore(
+    useShallow((s) => ({
+      social: s.social,
+      current: s.current,
+      offlineKeys: s.offlineKeys,
+      downloadProgress: s.downloadProgress,
+      setAuthModalOpen: s.setAuthModalOpen,
+      createSharedPlaylist: s.createSharedPlaylist,
+      deleteSharedPlaylist: s.deleteSharedPlaylist,
+      addTrackToSharedPlaylist: s.addTrackToSharedPlaylist,
+      removeTrackFromSharedPlaylist: s.removeTrackFromSharedPlaylist,
+      playSharedPlaylist: s.playSharedPlaylist,
+      downloadSharedPlaylistOffline: s.downloadSharedPlaylistOffline,
+      cancelDownloadPlaylist: s.cancelDownloadPlaylist,
+      download: s.download,
+      notify: s.notify
+    }))
+  )
   const [downloadingRowId, setDownloadingRowId] = useState<string | null>(null)
 
   const [createOpen, setCreateOpen] = useState(false)

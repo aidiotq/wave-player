@@ -117,7 +117,12 @@ import { generateArtistRadio, generateTrackRadio } from './trackRadio'
 import { importFromFile, importFromUrl, importSpotifyPersonalPlaylist } from './importer'
 import { fetchLyrics, searchByLyrics } from './lyrics'
 import { isCensoredVariant, matchTracks, rankGlobalSearchTracks, stripCensoredTagsForSearch } from './trackResolver'
-import { invalidatePrefetch, prefetchNextTrackUrl } from './prefetchEngine'
+import {
+  cacheStreamEntry,
+  getCachedStreamEntry,
+  invalidatePrefetch,
+  prefetchNextTrackUrl
+} from './prefetchEngine'
 import {
   generateDjAlbum,
   generateDjSpeech,
@@ -167,22 +172,50 @@ import {
 import {
   fetchSoundCloudLikes,
   fetchSoundCloudPlaylistTracks,
+  fetchSoundCloudStreamFeed,
   fetchSoundCloudStreamResponse,
   fetchSoundCloudWaveTracks,
   getSoundCloudStatus,
   getSoundCloudToken,
+  getStoredSoundCloudCredentials,
+  importSoundCloudLibrary,
   initSoundCloudAuth,
   invalidateSoundCloudUrl,
   listSoundCloudPlaylists,
   loginSoundCloud,
+  loginSoundCloudWithToken,
   logoutSoundCloud,
   onSoundCloudStatusChange,
+  resolveSoundCloudStream,
   restoreSoundCloudCredentials,
   searchSoundCloudTrack,
   searchSoundCloudTracks,
   syncSoundCloudLike,
   syncSoundCloudLikeBatch
 } from './soundcloudAuth'
+import {
+  cleanupTempYtDlpCookiesFile,
+  getStoredYouTubeMusicCredentials,
+  getYouTubeMusicStatus,
+  initYouTubeMusicAuth,
+  isYouTubeMusicConnected,
+  loginYouTubeMusic,
+  loginYouTubeMusicWithCookie,
+  logoutYouTubeMusic,
+  onYouTubeMusicStatusChange,
+  restoreYouTubeMusicCredentials
+} from './youtubeMusicAuth'
+import {
+  createYouTubeMusicPlaylistWithTracks,
+  fetchYouTubeMusicLikes,
+  fetchYouTubeMusicPlaylistTracks,
+  importYouTubeMusicLibrary,
+  listYouTubeMusicPlaylists,
+  resolveInnerTubeAudioUrl,
+  searchInnerTubeSongsFast,
+  syncYouTubeMusicLike,
+  syncYouTubeMusicLikeBatch
+} from './youtubeMusicApi'
 import {
   cancelOfflineDownloadBatch,
   clearOfflineCache,
@@ -241,6 +274,7 @@ import {
   loginYandex,
   logoutYandex,
   onYandexStatusChange,
+  resolveYandexStreamUrl,
   restoreYandexCredentials,
   searchYandexTrack,
   searchYandexTracks,
@@ -1086,34 +1120,65 @@ function isStreamStatusRetriable(status: number): boolean {
   return status === 401 || status === 403 || status === 404 || status === 410 || status >= 500
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = 'name' in err ? String((err as { name?: unknown }).name) : ''
+  const msg = 'message' in err ? String((err as { message?: unknown }).message) : ''
+  return name === 'AbortError' || /aborted/i.test(msg)
+}
+
+interface ForegroundResolveState {
+  resolveId: number
+  trackId: string
+  controller: AbortController
+}
+
+let activeForegroundResolve: ForegroundResolveState | null = null
+let foregroundResolveSeq = 0
+
+function abortActiveForegroundResolve(): void {
+  if (!activeForegroundResolve) return
+  try {
+    activeForegroundResolve.controller.abort()
+  } catch {
+    /* ignore */
+  }
+  activeForegroundResolve = null
+}
+
 /**
  * Executes a stream provider fetch; if the cached URL fails (403/404/media/network error)
  * and `initialForceFresh` was false, invalidates cache and performs exactly 1 fresh retry (`forceFresh: true`).
+ * Never retries if `signal` was aborted due to track switch.
  */
 async function tryProviderStream(
   initialForceFresh: boolean,
   runFetch: (forceFresh: boolean) => Promise<Response>,
   onInvalidate: () => void,
   expectedDurationSec = 0,
-  label = 'stream'
+  label = 'stream',
+  signal?: AbortSignal
 ): Promise<Response | null> {
+  if (signal?.aborted) return null
   try {
     const first = await runFetch(initialForceFresh)
     if (isValidTrackStreamResponse(first, expectedDurationSec, label)) return first
     onInvalidate()
+    if (signal?.aborted) return null
     if (!initialForceFresh && (isStreamStatusRetriable(first.status) || first.ok || first.status === 206)) {
       const fresh = await runFetch(true)
       if (isValidTrackStreamResponse(fresh, expectedDurationSec, label)) return fresh
       onInvalidate()
     }
   } catch (err) {
+    if (signal?.aborted || isAbortLikeError(err)) return null
     onInvalidate()
     const msg = err instanceof Error ? err.message : String(err || '')
     // Skip redundant retry when SoundCloud explicitly indicates preview-only or fMP4-only (cascade immediately)
     if (/SOUNDCLOUD_PREVIEW_ONLY|SOUNDCLOUD_FMP4_ONLY/i.test(msg)) {
       return null
     }
-    if (!initialForceFresh) {
+    if (!initialForceFresh && !signal?.aborted) {
       try {
         const fresh = await runFetch(true)
         if (isValidTrackStreamResponse(fresh, expectedDurationSec, label)) return fresh
@@ -1175,6 +1240,7 @@ function registerProtocol(): void {
       const id = decodeURIComponent(u.pathname.slice(1))
       const forceFresh = u.searchParams.get('fresh') === '1'
       const forceOriginal = u.searchParams.get('original') === '1'
+      const isPrefetchReq = u.searchParams.get('prefetch') === '1'
       if (forceFresh || forceOriginal) {
         invalidatePrefetch(id)
         yt.invalidateUrl(id)
@@ -1209,35 +1275,120 @@ function registerProtocol(): void {
         return serveFile(t.ref, req)
       }
 
+      // Track-switch cancellation: if this is a foreground playback request for a different track,
+      // immediately abort the previous track's AbortController (killing stale yt-dlp.exe & HTTP requests!).
+      let fgController: AbortController | null = null
+      if (!isPrefetchReq) {
+        if (activeForegroundResolve && (activeForegroundResolve.trackId !== id || forceFresh)) {
+          try {
+            activeForegroundResolve.controller.abort()
+          } catch {
+            /* ignore */
+          }
+          activeForegroundResolve = null
+        }
+        if (!activeForegroundResolve || activeForegroundResolve.trackId !== id) {
+          fgController = new AbortController()
+          activeForegroundResolve = {
+            resolveId: ++foregroundResolveSeq,
+            trackId: id,
+            controller: fgController
+          }
+        } else {
+          fgController = activeForegroundResolve.controller
+        }
+      }
+
+      const combinedSignals: AbortSignal[] = []
+      if (req.signal) combinedSignals.push(req.signal)
+      if (fgController) combinedSignals.push(fgController.signal)
+      const effectiveSignal =
+        combinedSignals.length > 1 ? AbortSignal.any(combinedSignals) : combinedSignals[0]
+
       const rangeHdr = req.headers.get('range') ?? 'bytes=0-'
       const appSettings = getSettings()
       const quality = appSettings.yandexQuality
       const preferGlobalUncensored = forceOriginal || Boolean(appSettings.preferGlobalUncensored)
       const searchTitle = preferGlobalUncensored ? stripCensoredTagsForSearch(t.title) || t.title : t.title
 
+      // 0a. Unified 20-min LRU Stream URL Cache hit (0ms resolve latency for prefetched tracks, seeks & replays!)
+      if (!forceFresh && !effectiveSignal?.aborted) {
+        const cachedEntry = getCachedStreamEntry(id, forceOriginal)
+        if (cachedEntry?.resolvedUrl) {
+          try {
+            if (cachedEntry.source === 'soundcloud' && cachedEntry.scRef && cachedEntry.protocol === 'hls') {
+              const scCached = await fetchSoundCloudStreamResponse(
+                cachedEntry.scRef,
+                rangeHdr,
+                false,
+                effectiveSignal,
+                t.duration,
+                { allowFmp4: true }
+              )
+              if (isValidTrackStreamResponse(scCached, t.duration, 'cache-sc-hls')) {
+                return withCors(scCached)
+              }
+            } else if (isSafeHttpUrl(cachedEntry.resolvedUrl, { httpsOnly: true })) {
+              const fetchSignals: AbortSignal[] = [AbortSignal.timeout(15000)]
+              if (effectiveSignal) fetchSignals.push(effectiveSignal)
+              const cachedRes = await net.fetch(cachedEntry.resolvedUrl, {
+                headers: { Range: rangeHdr },
+                signal: AbortSignal.any(fetchSignals)
+              })
+              if (isValidTrackStreamResponse(cachedRes, t.duration, `cache-${cachedEntry.source}`)) {
+                return withCors(cachedRes)
+              }
+              void cachedRes.body?.cancel().catch(() => undefined)
+            }
+          } catch (err) {
+            if (effectiveSignal?.aborted || isAbortLikeError(err)) {
+              return new Response('aborted', { status: 499 })
+            }
+          }
+          // Cached URL expired / returned 403/404 -> mark invalid and seamlessly fall through
+          invalidatePrefetch(id)
+          if (cachedEntry.source === 'youtube') yt.invalidateUrl(id)
+          else if (cachedEntry.source === 'yandex' && cachedEntry.ymRef) invalidateYandexUrl(cachedEntry.ymRef)
+          else if (cachedEntry.source === 'soundcloud' && cachedEntry.scRef) invalidateSoundCloudUrl(cachedEntry.scRef)
+        }
+      }
+
+      if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
+
       const tryYandexMatchedFallback = async (
         fromSource: 'spotify' | 'soundcloud' | 'yandex' | 'deezer'
       ): Promise<Response | null> => {
-        if (forceOriginal || !getYandexToken()) return null
+        if (forceOriginal || !getYandexToken() || effectiveSignal?.aborted) return null
         try {
-          const candidates = await searchYandexTracks(t.artist, searchTitle, 5)
+          const candidates = await searchYandexTracks(t.artist, searchTitle, 5, effectiveSignal)
+          if (effectiveSignal?.aborted) return null
           const matched = matchTracks(candidates, { ...t, title: searchTitle }, false, {
             preferUncensored: preferGlobalUncensored
           })
           for (const alt of matched.slice(0, 2)) {
+            if (effectiveSignal?.aborted) return null
             const resp = await tryProviderStream(
               forceFresh,
-              (fresh) => fetchYandexStreamResponse(alt.ref, rangeHdr, quality, fresh),
+              async (fresh) => {
+                const url = await resolveYandexStreamUrl(alt.ref, quality, fresh, effectiveSignal)
+                if (!isSafeHttpUrl(url, { httpsOnly: true })) throw new Error('Blocked unsafe Yandex stream URL')
+                const r = await fetchYandexStreamResponse(alt.ref, rangeHdr, quality, false, effectiveSignal)
+                if (r.ok || r.status === 206) {
+                  cacheStreamEntry(id, { resolvedUrl: url, source: 'yandex', protocol: 'direct', ymRef: alt.ref }, forceOriginal)
+                }
+                return r
+              },
               () => {
                 invalidateYandexUrl(alt.ref)
                 invalidatePrefetch(id)
               },
               t.duration,
-              'yandex-fallback'
+              'yandex-fallback',
+              effectiveSignal
             )
             if (resp) {
               if (fromSource !== 'yandex') {
-                win?.webContents.send('track:fallback', { trackId: t.id, from: fromSource, via: 'yandex' })
+                sendToMain('track:fallback', { trackId: t.id, from: fromSource, via: 'yandex' })
               }
               return withCors(resp)
             }
@@ -1250,28 +1401,51 @@ function registerProtocol(): void {
 
       const trySoundCloudMatchedFallback = async (
         fromSource: 'spotify' | 'yandex' | 'soundcloud' | 'deezer',
-        allowFmp4 = false
+        allowFmp4 = false,
+        progressiveOnly = false
       ): Promise<Response | null> => {
+        if (effectiveSignal?.aborted) return null
         try {
-          // Works with or without SoundCloud login (via web client_id) and rejects 30s Go+ previews & DRM-only tracks
-          const candidates = await searchSoundCloudTracks(t.artist, searchTitle, 10, t.duration)
+          // Works with or without SoundCloud login (via persistent 24h client_id cache) and rejects 30s Go+ previews
+          const candidates = await searchSoundCloudTracks(t.artist, searchTitle, 8, t.duration, effectiveSignal)
+          if (effectiveSignal?.aborted) return null
           const matched = matchTracks(candidates, { ...t, title: searchTitle }, true, {
             preferUncensored: preferGlobalUncensored
           })
-          for (const scAlt of matched.slice(0, 3)) {
+          for (const scAlt of matched.slice(0, 2)) {
+            if (effectiveSignal?.aborted) return null
             const resp = await tryProviderStream(
               forceFresh,
-              (fresh) => fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4 }),
+              async (fresh) => {
+                const resolved = await resolveSoundCloudStream(scAlt.ref, fresh, t.duration, {
+                  allowFmp4,
+                  progressiveOnly,
+                  signal: effectiveSignal
+                })
+                const r = await fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, false, effectiveSignal, t.duration, {
+                  allowFmp4,
+                  progressiveOnly
+                })
+                if (r.ok || r.status === 206) {
+                  cacheStreamEntry(
+                    id,
+                    { resolvedUrl: resolved.url, source: 'soundcloud', protocol: resolved.protocol, scRef: scAlt.ref },
+                    forceOriginal
+                  )
+                }
+                return r
+              },
               () => {
                 invalidateSoundCloudUrl(scAlt.ref)
                 invalidatePrefetch(id)
               },
               t.duration,
-              allowFmp4 ? 'soundcloud-fallback-fmp4' : 'soundcloud-fallback-mp3'
+              allowFmp4 ? 'soundcloud-fallback-fmp4' : 'soundcloud-fallback-mp3',
+              effectiveSignal
             )
             if (resp) {
               if (fromSource !== 'soundcloud') {
-                win?.webContents.send('track:fallback', { trackId: t.id, from: fromSource, via: 'soundcloud' })
+                sendToMain('track:fallback', { trackId: t.id, from: fromSource, via: 'soundcloud' })
               }
               return withCors(resp)
             }
@@ -1282,26 +1456,140 @@ function registerProtocol(): void {
         return null
       }
 
+      // Fast HTTP Race (zero yt-dlp.exe): races lightweight YouTube InnerTube native audio + SoundCloud progressive MP3.
+      // Also captures any YouTube videoId hints from InnerTube search so yt-dlp skips ytsearch if fallback is needed!
+      const collectedHintVideoIds: string[] = []
+      const tryFastHttpRace = async (
+        fromSource: 'spotify' | 'yandex' | 'soundcloud' | 'deezer'
+      ): Promise<Response | null> => {
+        if (effectiveSignal?.aborted) return null
+        const raceCtrl = new AbortController()
+        const onOuterAbort = (): void => raceCtrl.abort()
+        effectiveSignal?.addEventListener('abort', onOuterAbort, { once: true })
+        const raceSignal = raceCtrl.signal
+
+        const ytNativeTask = (async (): Promise<Response> => {
+          const directVid =
+            !forceOriginal && t.source === 'youtube' && /^[a-zA-Z0-9_-]{6,20}$/.test(t.ref) ? String(t.ref).trim() : ''
+          let vids: string[] = directVid ? [directVid] : []
+          if (!vids.length) {
+            const songs = await searchInnerTubeSongsFast(
+              t.artist,
+              searchTitle,
+              t.duration,
+              raceSignal,
+              preferGlobalUncensored
+            )
+            vids = songs
+              .map((s) => String(s.ref || '').trim())
+              .filter((v) => /^[a-zA-Z0-9_-]{6,20}$/.test(v))
+              .slice(0, 2)
+          }
+          for (const v of vids) {
+            if (!collectedHintVideoIds.includes(v)) collectedHintVideoIds.push(v)
+          }
+          for (const vid of vids) {
+            if (raceSignal.aborted) throw new Error('aborted')
+            const native = await resolveInnerTubeAudioUrl(vid, raceSignal)
+            if (!native?.url || !isSafeHttpUrl(native.url, { httpsOnly: true })) continue
+            const resp = await net.fetch(native.url, {
+              headers: { Range: rangeHdr },
+              signal: AbortSignal.any([AbortSignal.timeout(12000), ...(effectiveSignal ? [effectiveSignal] : [])])
+            })
+            if (isValidTrackStreamResponse(resp, t.duration, 'innertube-native')) {
+              cacheStreamEntry(id, { resolvedUrl: native.url, source: 'youtube', protocol: 'direct' }, forceOriginal)
+              return withCors(resp)
+            }
+            void resp.body?.cancel().catch(() => undefined)
+          }
+          throw new Error('innertube-miss')
+        })()
+
+        const scProgTask = (async (): Promise<Response> => {
+          const candidates = await searchSoundCloudTracks(t.artist, searchTitle, 6, t.duration, raceSignal)
+          const matched = matchTracks(candidates, { ...t, title: searchTitle }, true, {
+            preferUncensored: preferGlobalUncensored
+          })
+          for (const scAlt of matched.slice(0, 2)) {
+            if (raceSignal.aborted) throw new Error('aborted')
+            try {
+              const resolved = await resolveSoundCloudStream(scAlt.ref, forceFresh, t.duration, {
+                allowFmp4: false,
+                progressiveOnly: true,
+                signal: raceSignal
+              })
+              if (resolved.protocol !== 'progressive' || !isSafeHttpUrl(resolved.url, { httpsOnly: true })) continue
+              const resp = await fetchSoundCloudStreamResponse(scAlt.ref, rangeHdr, false, effectiveSignal, t.duration, {
+                allowFmp4: false,
+                progressiveOnly: true
+              })
+              if (isValidTrackStreamResponse(resp, t.duration, 'sc-fast-progressive')) {
+                cacheStreamEntry(
+                  id,
+                  { resolvedUrl: resolved.url, source: 'soundcloud', protocol: 'progressive', scRef: scAlt.ref },
+                  forceOriginal
+                )
+                if (fromSource !== 'soundcloud') {
+                  sendToMain('track:fallback', { trackId: t.id, from: fromSource, via: 'soundcloud' })
+                }
+                return withCors(resp)
+              }
+              void resp.body?.cancel().catch(() => undefined)
+            } catch {
+              /* try next candidate */
+            }
+          }
+          throw new Error('sc-progressive-miss')
+        })()
+
+        try {
+          const winner = await Promise.any([ytNativeTask, scProgTask])
+          raceCtrl.abort()
+          return winner
+        } catch {
+          return null
+        } finally {
+          effectiveSignal?.removeEventListener('abort', onOuterAbort)
+        }
+      }
+
       // 0. Explicit "Original (Uncensored / Global)" override OR censored regional track with global uncensored preference:
-      //    Resolve straight from global YouTube Music / Topic -> SoundCloud (non-preview)
+      //    Fast HTTP race (YouTube InnerTube + SoundCloud progressive) FIRST -> yt-dlp fallback -> SoundCloud HLS/fMP4
       const routeGlobalOriginalFirst =
         forceOriginal || (t.source === 'yandex' && preferGlobalUncensored && isCensoredVariant(t.title))
       if (routeGlobalOriginalFirst) {
+        const fastOrig = await tryFastHttpRace(t.source === 'yandex' ? 'yandex' : 'deezer')
+        if (fastOrig) return fastOrig
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
+
         const ytOrigRes = await tryProviderStream(
           forceFresh,
           async (fresh) => {
-            const url = await yt.resolveStreamUrl(t, { forceFresh: fresh, preferOriginal: true })
+            const url = await yt.resolveStreamUrl(t, {
+              forceFresh: fresh,
+              preferOriginal: true,
+              signal: effectiveSignal,
+              hintVideoIds: collectedHintVideoIds
+            })
             if (!isSafeHttpUrl(url, { httpsOnly: true })) {
               throw new Error('Blocked unsafe stream URL')
             }
-            return net.fetch(url, { headers: { Range: rangeHdr } })
+            const r = await net.fetch(url, {
+              headers: { Range: rangeHdr },
+              signal: effectiveSignal
+            })
+            if (r.ok || r.status === 206) {
+              cacheStreamEntry(id, { resolvedUrl: url, source: 'youtube', protocol: 'direct' }, forceOriginal)
+            }
+            return r
           },
           () => {
             yt.invalidateUrl(t.id)
             invalidatePrefetch(id)
           },
           t.duration,
-          'yt-original'
+          'yt-original',
+          effectiveSignal
         )
         if (ytOrigRes) return withCors(ytOrigRes)
 
@@ -1309,97 +1597,151 @@ function registerProtocol(): void {
         if (scOrigRes) return scOrigRes
       }
 
-      // 1. Primary Yandex Music stream (with 1x forceFresh retry -> yt-dlp global -> SoundCloud)
+      // 1. Primary Yandex Music stream (instant HTTP, zero yt-dlp; with 1x forceFresh retry -> fast HTTP race -> yt-dlp)
       if (!forceOriginal && t.source === 'yandex' && getYandexToken()) {
         const ymRes = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchYandexStreamResponse(t.ref, rangeHdr, quality, fresh),
+          async (fresh) => {
+            const url = await resolveYandexStreamUrl(t.ref, quality, fresh, effectiveSignal)
+            if (!isSafeHttpUrl(url, { httpsOnly: true })) throw new Error('Blocked unsafe Yandex stream URL')
+            const r = await fetchYandexStreamResponse(t.ref, rangeHdr, quality, false, effectiveSignal)
+            if (r.ok || r.status === 206) {
+              cacheStreamEntry(id, { resolvedUrl: url, source: 'yandex', protocol: 'direct', ymRef: t.ref }, false)
+            }
+            return r
+          },
           () => {
             invalidateYandexUrl(t.ref)
             invalidatePrefetch(id)
           },
           t.duration,
-          'yandex'
+          'yandex',
+          effectiveSignal
         )
         if (ymRes) return withCors(ymRes)
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
 
         const scFallback = await trySoundCloudMatchedFallback('yandex', false)
         if (scFallback) return scFallback
 
-        win?.webContents.send('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
+        sendToMain('track:fallback', { trackId: t.id, from: 'yandex', via: 'ytdlp' })
       }
 
       // 1b. Primary SoundCloud stream:
       //     First try progressive MP3 -> HLS MP3 natively.
-      //     If SoundCloud only offers fMP4 AAC (prone to 0:10 bugs in raw streams), cascade to Yandex -> YouTube Music FIRST;
-      //     if neither has the track (SoundCloud-exclusive), fall back to our duration-patched + Range-capable fMP4 assembly.
+      //     If SoundCloud only offers fMP4 AAC (prone to 0:10 bugs in raw streams), cascade to Yandex -> YouTube FIRST;
+      //     if neither has the track (SoundCloud-exclusive), fall back to our untouched duration-patched + Range-capable fMP4 assembly.
       let scFmp4LastResort = false
       if (!forceOriginal && t.source === 'soundcloud') {
         const scMp3Res = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4: false }),
+          async (fresh) => {
+            const resolved = await resolveSoundCloudStream(t.ref, fresh, t.duration, {
+              allowFmp4: false,
+              signal: effectiveSignal
+            })
+            const r = await fetchSoundCloudStreamResponse(t.ref, rangeHdr, false, effectiveSignal, t.duration, {
+              allowFmp4: false
+            })
+            if (r.ok || r.status === 206) {
+              cacheStreamEntry(
+                id,
+                { resolvedUrl: resolved.url, source: 'soundcloud', protocol: resolved.protocol, scRef: t.ref },
+                false
+              )
+            }
+            return r
+          },
           () => {
             invalidateSoundCloudUrl(t.ref)
             invalidatePrefetch(id)
           },
           t.duration,
-          'soundcloud-mp3'
+          'soundcloud-mp3',
+          effectiveSignal
         )
         if (scMp3Res) return withCors(scMp3Res)
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
 
         scFmp4LastResort = true
 
         const ymFallback = await tryYandexMatchedFallback('soundcloud')
         if (ymFallback) return ymFallback
 
-        win?.webContents.send('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
+        sendToMain('track:fallback', { trackId: t.id, from: 'soundcloud', via: 'ytdlp' })
       }
 
-      // 2. Spotify track: Yandex (top 5 ranked) -> SoundCloud MP3 (non-preview) -> yt-dlp
+      // 2. Spotify track: Yandex (if connected) -> Fast HTTP Race (YouTube InnerTube + SoundCloud progressive) -> yt-dlp
       if (!forceOriginal && t.source === 'spotify') {
         const ymFallback = await tryYandexMatchedFallback('spotify')
         if (ymFallback) return ymFallback
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
+
+        const fastRace = await tryFastHttpRace('spotify')
+        if (fastRace) return fastRace
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
 
         const scFallback = await trySoundCloudMatchedFallback('spotify', false)
         if (scFallback) return scFallback
 
-        win?.webContents.send('track:fallback', { trackId: t.id, from: 'spotify', via: 'ytdlp' })
+        sendToMain('track:fallback', { trackId: t.id, from: 'spotify', via: 'ytdlp' })
       }
 
-      // 3. Global studio audio via yt-dlp (YouTube Music / Topic primary for Deezer & worldwide catalog, 1x forceFresh retry on 403/410/error)
+      // 2b. Fast HTTP Race BEFORE heavy yt-dlp.exe for Deezer / YouTube / SoundCloud-fMP4-cascade / Yandex-fallback
+      if (!routeGlobalOriginalFirst && t.source !== 'spotify') {
+        const fastFrom = t.source === 'yandex' ? 'yandex' : t.source === 'soundcloud' ? 'soundcloud' : 'deezer'
+        const fastRace = await tryFastHttpRace(fastFrom)
+        if (fastRace) return fastRace
+        if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
+      }
+
+      // 3. Global studio audio via yt-dlp (only reached if fast HTTP sources did not yield a valid stream;
+      //    reuses any videoId already discovered by InnerTube search so yt-dlp skips ytsearch!)
       const ytRes = await tryProviderStream(
         forceFresh,
         async (fresh) => {
           const url = await yt.resolveStreamUrl(t, {
             forceFresh: fresh,
-            preferOriginal: preferGlobalUncensored
+            preferOriginal: preferGlobalUncensored,
+            signal: effectiveSignal,
+            hintVideoIds: collectedHintVideoIds
           })
           if (!isSafeHttpUrl(url, { httpsOnly: true })) {
             throw new Error('Blocked unsafe stream URL')
           }
-          return net.fetch(url, { headers: { Range: rangeHdr } })
+          const r = await net.fetch(url, {
+            headers: { Range: rangeHdr },
+            signal: effectiveSignal
+          })
+          if (r.ok || r.status === 206) {
+            cacheStreamEntry(id, { resolvedUrl: url, source: 'youtube', protocol: 'direct' }, forceOriginal)
+          }
+          return r
         },
         () => {
           yt.invalidateUrl(t.id)
           invalidatePrefetch(id)
         },
         t.duration,
-        'ytdlp'
+        'ytdlp',
+        effectiveSignal
       )
       if (ytRes) return withCors(ytRes)
+      if (effectiveSignal?.aborted) return new Response('aborted', { status: 499 })
 
       // 3b. Last resort for SoundCloud-exclusive tracks (not found on Yandex or YouTube):
-      //     serve full assembled + mvhd/mehd duration-patched fMP4 with proper 206 Range headers
+      //     serve full assembled + mvhd/mehd duration-patched fMP4 with proper 206 Range headers (untouched fix)
       if (scFmp4LastResort) {
         const scFmp4Res = await tryProviderStream(
           forceFresh,
-          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, req.signal, t.duration, { allowFmp4: true }),
+          (fresh) => fetchSoundCloudStreamResponse(t.ref, rangeHdr, fresh, effectiveSignal, t.duration, { allowFmp4: true }),
           () => {
             invalidateSoundCloudUrl(t.ref)
             invalidatePrefetch(id)
           },
           t.duration,
-          'soundcloud-fmp4-patched'
+          'soundcloud-fmp4-patched',
+          effectiveSignal
         )
         if (scFmp4Res) return withCors(scFmp4Res)
       }
@@ -1416,7 +1758,10 @@ function registerProtocol(): void {
       }
 
       return new Response('upstream error', { status: 502 })
-    } catch {
+    } catch (err) {
+      if (isAbortLikeError(err)) {
+        return new Response('aborted', { status: 499 })
+      }
       try {
         const errId = decodeURIComponent(u.pathname.slice(1))
         yt.invalidateUrl(errId)
@@ -1527,6 +1872,11 @@ function registerIpc(): void {
     if (safeTrack.source === 'soundcloud' || (crossSync && getSoundCloudToken())) {
       if (getSoundCloudToken()) void syncSoundCloudLike(safeTrack, !!next)
     }
+    // Sync like/unlike to YouTube Music when connected and track is from YouTube (or Cross-Sync bridge is enabled)
+    if (isYouTubeMusicConnected() && (safeTrack.source === 'youtube' || Boolean(safeTrack.youtubeId) || crossSync)) {
+      const allowSearch = crossSync && safeTrack.source !== 'youtube' && !safeTrack.youtubeId
+      void syncYouTubeMusicLike(safeTrack, !!next, allowSearch)
+    }
     return !!next
   })
   h('likeAll', (tracks: Track[]) => {
@@ -1537,6 +1887,10 @@ function registerIpc(): void {
     if (getSoundCloudToken()) {
       const scTracks = safeTracks.filter((t) => t.source === 'soundcloud')
       if (scTracks.length) void syncSoundCloudLikeBatch(scTracks)
+    }
+    if (isYouTubeMusicConnected()) {
+      const ytTracks = safeTracks.filter((t) => t.source === 'youtube' || Boolean(t.youtubeId))
+      if (ytTracks.length) void syncYouTubeMusicLikeBatch(ytTracks)
     }
     return likeTracksBatch(safeTracks)
   })
@@ -1758,7 +2112,7 @@ function registerIpc(): void {
   })
   h('downloadPlaylist', (tracks: Track[], title: string, quality: AudioQuality) =>
     downloadPlaylistOfflineBatch(sanitizeRendererTracks(tracks), title, quality, (p) =>
-      win?.webContents.send('download:progress', p)
+      sendToMain('download:progress', p)
     )
   )
   h('cancelDownloadPlaylist', () => cancelOfflineDownloadBatch())
@@ -1769,15 +2123,16 @@ function registerIpc(): void {
   h('openOfflineCacheFolder', async () => {
     await shell.openPath(offlineCacheDir())
   })
-  h('transferPlaylist', (target: 'spotify' | 'yandex', title: string, tracks: Track[]) => {
-    const send = (p: unknown): void => win?.webContents.send('transfer:progress', p)
-    return target === 'spotify'
-      ? createSpotifyPlaylistWithTracks(title, tracks, send)
-      : createYandexPlaylistWithTracks(title, tracks, send)
+  h('transferPlaylist', (target: 'spotify' | 'yandex' | 'youtube', title: string, tracks: Track[]) => {
+    const send = (p: unknown): void => sendToMain('transfer:progress', p)
+    const safeTracks = sanitizeRendererTracks(Array.isArray(tracks) ? tracks : [])
+    if (target === 'spotify') return createSpotifyPlaylistWithTracks(title, safeTracks, send)
+    if (target === 'youtube') return createYouTubeMusicPlaylistWithTracks(title, safeTracks, send)
+    return createYandexPlaylistWithTracks(title, safeTracks, send)
   })
   h('moodMix', (mood: MoodKind) => moodMix(mood))
   h('importUrl', (url: string) =>
-    importFromUrl(url, (p) => win?.webContents.send('import:progress', p))
+    importFromUrl(url, (p) => sendToMain('import:progress', p))
   )
   h('importFile', async () => {
     if (!win) return null
@@ -1787,7 +2142,7 @@ function registerIpc(): void {
       filters: [{ name: 'Плейлисты (CSV, JSON)', extensions: ['csv', 'json'] }]
     })
     if (r.canceled || !r.filePaths[0]) return null
-    return importFromFile(r.filePaths[0], (p) => win?.webContents.send('import:progress', p))
+    return importFromFile(r.filePaths[0], (p) => sendToMain('import:progress', p))
   })
   h('localPlaylists', () => listLocalPlaylists())
   h('localPlaylistTracks', (id: number) => {
@@ -2321,7 +2676,7 @@ function registerIpc(): void {
   h('spotifyPlaylistTracks', (id: string) => fetchSpotifyPlaylistTracks(id))
   h('spotifySyncLikes', () => fetchSpotifyLikedTracks(true))
   h('spotifyImportPlaylist', (id: string, title: string) =>
-    importSpotifyPersonalPlaylist(id, title, (p) => win?.webContents.send('import:progress', p))
+    importSpotifyPersonalPlaylist(id, title, (p) => sendToMain('import:progress', p))
   )
   h('yandexStatus', () => getYandexStatus())
   h('yandexLogin', async () => {
@@ -2338,8 +2693,12 @@ function registerIpc(): void {
   h('yandexWave', (exclude: string[]) => fetchYandexWaveTracks(exclude))
   h('soundcloudStatus', () => getSoundCloudStatus())
   h('soundcloudLogin', async () => {
-    await assertTelegramAccessUnlocked()
     const st = await loginSoundCloud(win)
+    void fetchSoundCloudLikes(true).catch(() => undefined)
+    return st
+  })
+  h('soundcloudLoginWithToken', async (token: string) => {
+    const st = await loginSoundCloudWithToken(typeof token === 'string' ? token : '')
     void fetchSoundCloudLikes(true).catch(() => undefined)
     return st
   })
@@ -2347,11 +2706,30 @@ function registerIpc(): void {
   h('soundcloudPlaylists', () => listSoundCloudPlaylists())
   h('soundcloudPlaylistTracks', (id: string) => fetchSoundCloudPlaylistTracks(id))
   h('soundcloudSyncLikes', () => fetchSoundCloudLikes(true))
+  h('soundcloudStream', () => fetchSoundCloudStreamFeed(40))
+  h('soundcloudImportLibrary', () => importSoundCloudLibrary())
   h('soundcloudWave', (exclude: string[]) => fetchSoundCloudWaveTracks(10, exclude))
+  h('youtubeStatus', () => getYouTubeMusicStatus())
+  h('youtubeLogin', async () => {
+    const st = await loginYouTubeMusic(win)
+    void fetchYouTubeMusicLikes(true).catch(() => undefined)
+    return st
+  })
+  h('youtubeLoginWithCookie', async (rawCookie: string) => {
+    const st = await loginYouTubeMusicWithCookie(typeof rawCookie === 'string' ? rawCookie : '')
+    void fetchYouTubeMusicLikes(true).catch(() => undefined)
+    return st
+  })
+  h('youtubeLogout', () => logoutYouTubeMusic())
+  h('youtubePlaylists', () => listYouTubeMusicPlaylists())
+  h('youtubePlaylistTracks', (browseId: string) => fetchYouTubeMusicPlaylistTracks(browseId))
+  h('youtubeSyncLikes', () => fetchYouTubeMusicLikes(true))
+  h('youtubeImportLibrary', () => importYouTubeMusicLibrary())
   h('exportServiceCredentials', (provider: IntegrationProvider): CloudIntegrationRecord | null => {
     if (provider === 'spotify') return getStoredSpotifyCredentials()
     if (provider === 'yandex') return getStoredYandexCredentials()
-    // Never pass SoundCloud oauth_token / client_id in plaintext to the renderer process
+    if (provider === 'soundcloud') return getStoredSoundCloudCredentials()
+    if (provider === 'youtube') return getStoredYouTubeMusicCredentials()
     return null
   })
   h('exportAllServiceCredentials', (): CloudIntegrationRecord[] => {
@@ -2360,33 +2738,51 @@ function registerIpc(): void {
     if (sp) list.push(sp)
     const ym = getStoredYandexCredentials()
     if (ym) list.push(ym)
+    const sc = getStoredSoundCloudCredentials()
+    if (sc) list.push(sc)
+    const ytRec = getStoredYouTubeMusicCredentials()
+    if (ytRec) list.push(ytRec)
     return list
   })
   h('restoreCloudIntegrations', async (records: CloudIntegrationRecord[]) => {
-    await assertTelegramAccessUnlocked()
+    let tgUnlocked = false
+    try {
+      await assertTelegramAccessUnlocked()
+      tgUnlocked = true
+    } catch {
+      tgUnlocked = false
+    }
     const byProvider = new Map<IntegrationProvider, CloudIntegrationRecord>()
     for (const r of Array.isArray(records) ? records : []) {
       if (r?.provider && r?.accessToken) byProvider.set(r.provider, r)
     }
-    const spRec = byProvider.get('spotify')
-    if (spRec) {
-      await restoreSpotifyCredentials(spRec).catch(() => undefined)
-      void fetchSpotifyLikedTracks(true).catch(() => undefined)
-    }
-    const ymRec = byProvider.get('yandex')
-    if (ymRec) {
-      await restoreYandexCredentials(ymRec).catch(() => undefined)
-      void fetchYandexLikes(true).catch(() => undefined)
+    if (tgUnlocked) {
+      const spRec = byProvider.get('spotify')
+      if (spRec) {
+        await restoreSpotifyCredentials(spRec).catch(() => undefined)
+        void fetchSpotifyLikedTracks(true).catch(() => undefined)
+      }
+      const ymRec = byProvider.get('yandex')
+      if (ymRec) {
+        await restoreYandexCredentials(ymRec).catch(() => undefined)
+        void fetchYandexLikes(true).catch(() => undefined)
+      }
     }
     const scRec = byProvider.get('soundcloud')
     if (scRec) {
       await restoreSoundCloudCredentials(scRec).catch(() => undefined)
       void fetchSoundCloudLikes(true).catch(() => undefined)
     }
+    const ytRec = byProvider.get('youtube')
+    if (ytRec) {
+      await restoreYouTubeMusicCredentials(ytRec).catch(() => undefined)
+      void fetchYouTubeMusicLikes(true).catch(() => undefined)
+    }
     return {
       spotify: getSpotifyStatus(),
       yandex: getYandexStatus(),
-      soundcloud: getSoundCloudStatus()
+      soundcloud: getSoundCloudStatus(),
+      youtube: getYouTubeMusicStatus()
     }
   })
   h('clearAllServiceSessions', () => {
@@ -2394,6 +2790,7 @@ function registerIpc(): void {
     logoutSpotify()
     logoutYandex()
     logoutSoundCloud()
+    logoutYouTubeMusic()
   })
   h('discordUpdatePresence', (payload: DiscordPresencePayload | null) => updateDiscordPresence(payload))
   h('discordStatus', () => getDiscordRpcStatus())
@@ -2537,7 +2934,7 @@ function registerHotkeys(): void {
   }
   for (const [key, cmd] of Object.entries(map)) {
     try {
-      globalShortcut.register(key, () => win?.webContents.send('media', cmd))
+      globalShortcut.register(key, () => sendToMain('media', cmd))
     } catch {
       /* ignore */
     }
@@ -2552,12 +2949,25 @@ function registerHotkeys(): void {
   })
 }
 
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason ?? '')
+  console.warn('[Wave Main] Unhandled promise rejection:', msg)
+})
+
+process.on('uncaughtException', (err) => {
+  console.error('[Wave Main] Uncaught exception:', err?.message || String(err))
+})
+
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => showMainWindow())
   app.on('before-quit', () => {
     isQuitting = true
+    abortActiveForegroundResolve()
+    yt.killAllYtDlpProcesses()
+    unloadSttModels()
+    cleanupTempYtDlpCookiesFile()
     destroyMiniWindow()
     lastMiniState = null
   })
@@ -2579,21 +2989,24 @@ if (!app.requestSingleInstanceLock()) {
     if (getSoundCloudToken()) {
       void fetchSoundCloudLikes(true).catch(() => undefined)
     }
+    initYouTubeMusicAuth()
+    if (isYouTubeMusicConnected()) {
+      void fetchYouTubeMusicLikes(true).catch(() => undefined)
+    }
     initDiscordRpc()
     initAutoUpdater({
       send: (channel, payload) => {
-        if (win && !win.isDestroyed()) {
-          win.webContents.send(channel, payload)
-        }
+        sendToMain(channel, payload)
       },
       onBeforeQuitInstall: () => {
         isQuitting = true
       }
     })
-    onSpotifyStatusChange((s) => win?.webContents.send('spotify:auth', s))
-    onYandexStatusChange((s) => win?.webContents.send('yandex:auth', s))
-    onSoundCloudStatusChange((s) => win?.webContents.send('soundcloud:auth', s))
-    onDiscordRpcStatusChange((s) => win?.webContents.send('discord:status', s))
+    onSpotifyStatusChange((s) => sendToMain('spotify:auth', s))
+    onYandexStatusChange((s) => sendToMain('yandex:auth', s))
+    onSoundCloudStatusChange((s) => sendToMain('soundcloud:auth', s))
+    onYouTubeMusicStatusChange((s) => sendToMain('youtube:auth', s))
+    onDiscordRpcStatusChange((s) => sendToMain('discord:status', s))
     registerSecurityHeaders()
     registerProtocol()
     registerIpc()
@@ -2602,6 +3015,9 @@ if (!app.requestSingleInstanceLock()) {
     registerHotkeys()
   })
   app.on('will-quit', () => {
+    abortActiveForegroundResolve()
+    yt.killAllYtDlpProcesses()
+    cleanupTempYtDlpCookiesFile()
     stopAutoUpdater()
     stopSpotifyServer()
     void destroyDiscordRpc()

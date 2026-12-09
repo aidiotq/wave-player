@@ -1018,12 +1018,13 @@ export function getAnalyser(): AnalyserNode | null {
   return analyser
 }
 
-export function streamUrl(t: Track, forceFresh = false, forceOriginal = false): string {
+export function streamUrl(t: Track, forceFresh = false, forceOriginal = false, isPrefetch = false): string {
   const base = `wave://stream/${encodeURIComponent(t.id)}`
   const params: string[] = []
   if (forceFresh) params.push('fresh=1')
   if (forceOriginal) params.push('original=1')
-  if (params.length > 0) params.push(`t=${Date.now()}`)
+  if (isPrefetch) params.push('prefetch=1')
+  if (forceFresh || forceOriginal) params.push(`t=${Date.now()}`)
   return params.length > 0 ? `${base}?${params.join('&')}` : base
 }
 

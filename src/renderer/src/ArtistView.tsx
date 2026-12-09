@@ -87,7 +87,12 @@ function ArtistMorePopover({
   topTracks: Track[]
   onClose: () => void
 }) {
-  const { openArtistRadio, likeAll } = useStore()
+  const { openArtistRadio, likeAll } = useStore(
+    useShallow((s) => ({
+      openArtistRadio: s.openArtistRadio,
+      likeAll: s.likeAll
+    }))
+  )
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
     left: anchorRect.left,

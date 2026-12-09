@@ -131,8 +131,18 @@ function loadAuth(): StoredYandexAuth | null {
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-async function ymFetch(pathOrUrl: string, token: string, init: RequestInit = {}): Promise<Response> {
+async function ymFetch(
+  pathOrUrl: string,
+  token: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  if (externalSignal?.aborted) throw Object.assign(new Error('Yandex request aborted'), { name: 'AbortError' })
   const url = pathOrUrl.startsWith('http') ? pathOrUrl : YM_API + pathOrUrl
+  const signals: AbortSignal[] = [AbortSignal.timeout(timeoutMs)]
+  if (externalSignal) signals.push(externalSignal)
+  if (init.signal) signals.push(init.signal)
   return ymSession().fetch(url, {
     ...init,
     headers: {
@@ -141,12 +151,19 @@ async function ymFetch(pathOrUrl: string, token: string, init: RequestInit = {})
       'X-Yandex-Music-Client': YM_CLIENT_HDR,
       'Accept-Language': 'ru',
       ...(init.headers as Record<string, string> | undefined)
-    }
+    },
+    signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
   })
 }
 
-async function ymJson(pathOrUrl: string, token: string, init: RequestInit = {}): Promise<any> {
-  const r = await ymFetch(pathOrUrl, token, init)
+async function ymJson(
+  pathOrUrl: string,
+  token: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+  externalSignal?: AbortSignal
+): Promise<any> {
+  const r = await ymFetch(pathOrUrl, token, init, timeoutMs, externalSignal)
   if (!r.ok) throw new Error(`Yandex Music API HTTP ${r.status}`)
   const data = (await r.json()) as any
   return data?.result ?? data
@@ -554,8 +571,10 @@ export async function fetchYandexTrackRadio(seedTrack: Track, limit = 14): Promi
 export async function resolveYandexStreamUrl(
   trackId: string,
   quality: AudioQuality = '320',
-  forceFresh = false
+  forceFresh = false,
+  signal?: AbortSignal
 ): Promise<string> {
+  if (signal?.aborted) throw Object.assign(new Error('Yandex resolve aborted'), { name: 'AbortError' })
   const cacheKey = `ym:${trackId}:${quality}`
   if (!forceFresh) {
     const hit = streamCache.get(cacheKey)
@@ -565,7 +584,13 @@ export async function resolveYandexStreamUrl(
   }
   if (!auth) throw new Error('Войдите в Яндекс Музыку для воспроизведения этого трека')
 
-  const infos = (await ymJson(`/tracks/${encodeURIComponent(trackId)}/download-info`, auth.accessToken)) as any[]
+  const infos = (await ymJson(
+    `/tracks/${encodeURIComponent(trackId)}/download-info`,
+    auth.accessToken,
+    {},
+    8000,
+    signal
+  )) as any[]
   if (!Array.isArray(infos) || !infos.length) throw new Error('UNAVAILABLE')
 
   // Reject preview-only tracks as unavailable so Anti-block fallback kicks in
@@ -586,7 +611,7 @@ export async function resolveYandexStreamUrl(
   }
   if (!best?.downloadInfoUrl) throw new Error('UNAVAILABLE')
 
-  const xmlRes = await ymFetch(String(best.downloadInfoUrl), auth.accessToken)
+  const xmlRes = await ymFetch(String(best.downloadInfoUrl), auth.accessToken, {}, 8000, signal)
   if (!xmlRes.ok) throw new Error(`XML download-info HTTP ${xmlRes.status}`)
   const xml = await xmlRes.text()
 
@@ -671,13 +696,19 @@ export async function fetchYandexStreamResponse(
   trackId: string,
   rangeHeader: string,
   quality: AudioQuality = '320',
-  forceFresh = false
+  forceFresh = false,
+  signal?: AbortSignal
 ): Promise<Response> {
-  const url = await resolveYandexStreamUrl(trackId, quality, forceFresh)
+  const url = await resolveYandexStreamUrl(trackId, quality, forceFresh, signal)
   if (!isSafeHttpUrl(url, { httpsOnly: true })) {
     throw new Error('Blocked unsafe Yandex stream URL')
   }
-  return ymSession().fetch(url, { headers: { Range: rangeHeader } })
+  const signals: AbortSignal[] = [AbortSignal.timeout(20000)]
+  if (signal) signals.push(signal)
+  return ymSession().fetch(url, {
+    headers: { Range: rangeHeader },
+    signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+  })
 }
 
 export async function searchYandexTrack(
@@ -705,14 +736,22 @@ export async function searchYandexTrack(
 }
 
 /** Searches Yandex Music and returns top N available tracks with real provider metadata (title, artist, cover, duration). */
-export async function searchYandexTracks(artist: string, title: string, limit = 5): Promise<Track[]> {
-  if (!auth) return []
+export async function searchYandexTracks(
+  artist: string,
+  title: string,
+  limit = 5,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  if (!auth || signal?.aborted) return []
   const q = `${artist} ${title}`.trim()
   if (!q) return []
   try {
     const res = await ymJson(
       `/search?text=${encodeURIComponent(q)}&type=track&page=0&nocorrect=false`,
-      auth.accessToken
+      auth.accessToken,
+      {},
+      6000,
+      signal
     )
     const list: any[] = res?.tracks?.results ?? []
     const out: Track[] = []

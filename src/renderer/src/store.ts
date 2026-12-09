@@ -41,6 +41,8 @@ import type {
   WaveSource,
   YandexPlaylistItem,
   YandexStatus,
+  YouTubeMusicPlaylistItem,
+  YouTubeMusicStatus,
   DaylistState
 } from '../../shared/types'
 import {
@@ -119,7 +121,7 @@ export const WAVE_VIBES = [
 ] as const
 
 export type View = 'home' | 'search' | 'library' | 'liked' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings' | 'playlist' | 'daylist'
-export type LibraryTab = 'all' | 'playlists' | 'yandex' | 'soundcloud' | 'local'
+export type LibraryTab = 'all' | 'playlists' | 'spotify' | 'yandex' | 'soundcloud' | 'youtube' | 'local'
 export type Repeat = 'off' | 'all' | 'one'
 export type SleepTimerMode = 'off' | 'minutes' | 'trackEnd'
 
@@ -256,7 +258,12 @@ interface State {
   yandexPlaylists: YandexPlaylistItem[]
   soundcloud: SoundCloudStatus
   soundcloudBusy: boolean
+  soundcloudImporting: boolean
   soundcloudPlaylists: SoundCloudPlaylistItem[]
+  youtube: YouTubeMusicStatus
+  youtubeBusy: boolean
+  youtubeImporting: boolean
+  youtubePlaylists: YouTubeMusicPlaylistItem[]
   social: SocialState
   cloudSync: CloudSyncState
   friendsOpen: boolean
@@ -317,7 +324,7 @@ interface State {
   setWindowActive(active: boolean): void
   openMiniPlayer(): Promise<void>
   closeMiniPlayer(): Promise<void>
-  transferPlaylistTo(target: 'spotify' | 'yandex', title: string, tracks: Track[]): Promise<void>
+  transferPlaylistTo(target: 'spotify' | 'yandex' | 'youtube', title: string, tracks: Track[]): Promise<void>
   loginSpotify(): Promise<void>
   logoutSpotify(): Promise<void>
   syncSpotifyLikes(): Promise<void>
@@ -325,8 +332,15 @@ interface State {
   logoutYandex(): Promise<void>
   syncYandexLikes(): Promise<void>
   loginSoundCloud(): Promise<void>
+  loginSoundCloudWithToken(token: string): Promise<boolean>
   logoutSoundCloud(): Promise<void>
   syncSoundCloudLikes(): Promise<void>
+  importSoundCloudLibrary(): Promise<void>
+  loginYouTubeMusic(): Promise<void>
+  loginYouTubeMusicWithCookie(rawCookie: string): Promise<boolean>
+  logoutYouTubeMusic(): Promise<void>
+  syncYouTubeMusicLikes(): Promise<void>
+  importYouTubeMusicLibrary(): Promise<void>
   toggleFriendsDrawer(): void
   setAuthModalOpen(open: boolean): void
   setUnlockModalOpen(open: boolean): void
@@ -459,6 +473,8 @@ interface State {
   initDaylist(): Promise<void>
   generateDaylist(): Promise<void>
   saveDaylistAsPlaylist(): Promise<LocalPlaylist | null>
+  acceptRemoteHandoff(): Promise<void>
+  dismissRemoteHandoff(): void
   notify(msg: string): void
 }
 
@@ -527,6 +543,10 @@ let applyingRemoteJam = false
 let pendingGuestSeek: { trackId: string; positionSec: number; sentAt: number; playing: boolean } | null = null
 let lastMiniPushAt = 0
 let ipcListenersBound = false
+const ipcUnsubs: (() => void)[] = []
+let handoffHeartbeatTimer: ReturnType<typeof setInterval> | undefined
+let prefetchDelayTimer: ReturnType<typeof setTimeout> | undefined
+let plannedShuffleIndex: number | null = null
 let initPromise: Promise<void> | null = null
 let djAlbumGenSeq = 0
 
@@ -664,6 +684,26 @@ export const useStore = create<State>((set, get) => {
     // Always keep Supabase Realtime Presence updated with what I am listening to
     socialManager.updateMyPresence(isPlaying, meta)
 
+    // Cross-device Handoff (Layer 1 Realtime Broadcast + Layer 2 throttled user_preferences.prefs["handoff"])
+    if (s.current && !applyingRemoteJam) {
+      const effectPreset = s.audioEffects.nightcore
+        ? 'nightcore'
+        : s.audioEffects.slowedReverb
+          ? 'slowed_reverb'
+          : 'normal'
+      socialManager.publishHandoffState(
+        {
+          track: s.current,
+          queue: s.queue,
+          queueIndex: s.index,
+          positionSec,
+          playing: isPlaying,
+          effectPreset
+        },
+        !isPlaying || eventType === 'pause'
+      )
+    }
+
     if (applyingRemoteJam) return
     if (s.jam.role === 'host' && s.jam.status === 'connected') {
       jamManager.broadcastSync({
@@ -725,6 +765,91 @@ export const useStore = create<State>((set, get) => {
     )
   })
   socialManager.onNotify((msg) => get().notify(msg))
+
+  // Cross-device Handoff: immediately pause desktop when Android (or another device) claims playback
+  socialManager.onHandoffClaimed(() => {
+    const el = getActiveAudio()
+    if (!el.paused) {
+      el.pause()
+    }
+    set({ playing: false })
+    get().notify('Воспроизведение продолжено на другом устройстве')
+  })
+
+  // Periodic 20s Handoff heartbeat while desktop is actively playing + cleanup timers & persist on window unload
+  if (typeof window !== 'undefined') {
+    clearInterval(handoffHeartbeatTimer)
+    handoffHeartbeatTimer = setInterval(() => {
+      const s = get()
+      if (!s.playing || !s.current || !s.social.userId) return
+      const el = getActiveAudio()
+      const positionSec = isFinite(el.currentTime) ? el.currentTime : s.progress
+      const effectPreset = s.audioEffects.nightcore
+        ? 'nightcore'
+        : s.audioEffects.slowedReverb
+          ? 'slowed_reverb'
+          : 'normal'
+      socialManager.publishHandoffState(
+        {
+          track: s.current,
+          queue: s.queue,
+          queueIndex: s.index,
+          positionSec,
+          playing: true,
+          effectPreset
+        },
+        false
+      )
+    }, 20_000)
+
+    window.addEventListener('beforeunload', () => {
+      clearInterval(handoffHeartbeatTimer)
+      handoffHeartbeatTimer = undefined
+      clearInterval(sleepInterval)
+      sleepInterval = undefined
+      clearTimeout(prefetchDelayTimer)
+      prefetchDelayTimer = undefined
+      clearTimeout(errorSkipTimer)
+      errorSkipTimer = undefined
+      clearTimeout(agentInterTrackTimer)
+      agentInterTrackTimer = undefined
+      clearTimeout(dislikePromptTimer)
+      dislikePromptTimer = undefined
+      clearTimeout(toastTimer)
+      toastTimer = undefined
+      clearTimeout(djIntroTimer)
+      djIntroTimer = undefined
+      for (const unsub of ipcUnsubs) {
+        try {
+          unsub()
+        } catch {
+          /* ignore */
+        }
+      }
+      ipcUnsubs.length = 0
+      ipcListenersBound = false
+      const s = get()
+      if (!s.current || !s.social.userId) return
+      const el = getActiveAudio()
+      const positionSec = isFinite(el.currentTime) ? el.currentTime : s.progress
+      const effectPreset = s.audioEffects.nightcore
+        ? 'nightcore'
+        : s.audioEffects.slowedReverb
+          ? 'slowed_reverb'
+          : 'normal'
+      socialManager.publishHandoffState(
+        {
+          track: s.current,
+          queue: s.queue,
+          queueIndex: s.index,
+          positionSec,
+          playing: false,
+          effectPreset
+        },
+        true
+      )
+    })
+  }
   socialManager.onJamReaction((ev) => {
     const item = { ...ev, xPct: 20 + Math.round(Math.random() * 60) }
     set((s) => ({ activeReactions: [...s.activeReactions.slice(-10), item] }))
@@ -752,14 +877,15 @@ export const useStore = create<State>((set, get) => {
       get().notify(`@${ev.suggestedBy} добавил в очередь: ${resolved.artist} — ${resolved.title}`)
     })()
   })
-  socialManager.onIntegrationsSynced(() => {
+  const refreshAllIntegrationsUi = (): void => {
     void Promise.all([
       window.api.spotifyStatus(),
       window.api.yandexStatus(),
       window.api.soundcloudStatus(),
+      window.api.youtubeStatus(),
       window.api.flags()
-    ]).then(([spotify, yandex, soundcloud, f]) => {
-      set({ spotify, yandex, soundcloud, liked: new Set(f.liked), cached: new Set(f.cached) })
+    ]).then(([spotify, yandex, soundcloud, youtube, f]) => {
+      set({ spotify, yandex, soundcloud, youtube, liked: new Set(f.liked), cached: new Set(f.cached) })
       void get().refreshPlaylists()
       const cur = get().current
       if (cur) {
@@ -768,7 +894,9 @@ export const useStore = create<State>((set, get) => {
         void window.api.listMoments(bKey).then((moments) => set({ moments: sortMoments(moments) })).catch(() => undefined)
       }
     })
-  })
+  }
+  socialManager.onIntegrationsSynced(refreshAllIntegrationsUi)
+  cloudSync.onIntegrationsSynced(refreshAllIntegrationsUi)
 
   /** Implicit feedback: report what happened with the current track exactly once. */
   const report = async (auto: boolean): Promise<PlayEvent | null> => {
@@ -811,11 +939,65 @@ export const useStore = create<State>((set, get) => {
     }
   }
 
+  /** Computes and caches the exact upcoming track index, respecting Shuffle, Repeat, and Wave modes. */
+  const resolveUpcomingIndex = (
+    queue: Track[],
+    currentIndex: number,
+    shuffle: boolean,
+    waveMode: boolean,
+    repeat: Repeat
+  ): number => {
+    if (!queue.length) return -1
+    if (shuffle && queue.length > 1 && !waveMode) {
+      if (
+        plannedShuffleIndex !== null &&
+        plannedShuffleIndex >= 0 &&
+        plannedShuffleIndex < queue.length &&
+        plannedShuffleIndex !== currentIndex
+      ) {
+        return plannedShuffleIndex
+      }
+      let nextIdx = currentIndex
+      do nextIdx = Math.floor(Math.random() * queue.length)
+      while (nextIdx === currentIndex)
+      plannedShuffleIndex = nextIdx
+      return nextIdx
+    }
+    plannedShuffleIndex = null
+    if (currentIndex + 1 < queue.length) return currentIndex + 1
+    if (repeat === 'all' && queue.length > 0) return 0
+    return -1
+  }
+
   const syncPrefetch = (queue: Track[], index: number, extraPinned?: string): void => {
+    const s = get()
     const pinned: string[] = []
     if (queue[index]) pinned.push(queue[index].id)
     if (extraPinned) pinned.push(extraPinned)
-    prefetchManager.sync(queue, index, pinned)
+    const nextIdx = resolveUpcomingIndex(queue, index, s.shuffle, s.waveMode, s.repeat)
+    const nextTrack = nextIdx >= 0 ? queue[nextIdx] : null
+    prefetchManager.sync(queue, index, pinned, nextTrack)
+  }
+
+  /**
+   * Low-priority background prefetch scheduled 2s after a track starts so 100% of network/CPU
+   * goes to starting the current track first, while the next track (including Shuffle!) is ready in <200ms.
+   */
+  const scheduleDelayedPrefetch = (queue: Track[], index: number, seq: number, extraPinned?: string): void => {
+    clearTimeout(prefetchDelayTimer)
+    prefetchDelayTimer = setTimeout(() => {
+      prefetchDelayTimer = undefined
+      if (seq !== playSeq) return
+      const s = get()
+      const curQ = s.queue.length ? s.queue : queue
+      const curIdx = s.index >= 0 ? s.index : index
+      const nextIdx = resolveUpcomingIndex(curQ, curIdx, s.shuffle, s.waveMode, s.repeat)
+      const nextTrack = nextIdx >= 0 ? curQ[nextIdx] : null
+      if (nextTrack && nextTrack.id !== curQ[curIdx]?.id && nextTrack.source !== 'local') {
+        void window.api.prefetch(nextTrack).catch(() => undefined)
+      }
+      syncPrefetch(curQ, curIdx, extraPinned)
+    }, 2000)
   }
 
   const ensureWave = async (): Promise<void> => {
@@ -1059,6 +1241,9 @@ export const useStore = create<State>((set, get) => {
     crossfading = false
     playSeq++
     const thisPlaySeq = playSeq
+    plannedShuffleIndex = null
+    clearTimeout(prefetchDelayTimer)
+    prefetchDelayTimer = undefined
     retriedFreshForSeq = -1
     retriedOriginalForSeq = forceOriginal ? thisPlaySeq : -1
     lastPreEndPrefetchKey = ''
@@ -1142,16 +1327,15 @@ export const useStore = create<State>((set, get) => {
     }
 
     if (useCrossfade && get().crossfade > 0 && prevTrack && prevTrack.id !== t.id) {
-      syncPrefetch(queue, i, prevTrack.id)
       crossfadeTo(playableUrl, get().crossfade, onFail, () => {
         prefetchManager.releaseTrack(prevTrack.id)
       })
+      scheduleDelayedPrefetch(queue, i, thisPlaySeq, prevTrack.id)
     } else {
-      if (prevTrack && prevTrack.id !== t.id) syncPrefetch(queue, i, prevTrack.id)
       playImmediate(playableUrl, onFail, () => {
         if (prevTrack && prevTrack.id !== t.id) prefetchManager.releaseTrack(prevTrack.id)
       })
-      if (!prevTrack || prevTrack.id === t.id) syncPrefetch(queue, i)
+      scheduleDelayedPrefetch(queue, i, thisPlaySeq, prevTrack && prevTrack.id !== t.id ? prevTrack.id : undefined)
     }
     // Order matters: ensureDjWave synchronously drops a stale DJ session before ensureWave checks it
     void ensureDjWave()
@@ -1263,13 +1447,16 @@ export const useStore = create<State>((set, get) => {
       const s = get()
       const cur = el.currentTime
       const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.duration
-      // Avoid unnecessary React re-renders in the main window while hidden/minimized
+      // Avoid unnecessary React re-renders in the main window while hidden/minimized or for sub-200ms jitter
       if (!s.windowHidden) {
         const nextBuf = readAudioBufferedEnd(el)
         const prevBuf = s.buffered
-        if (Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)) {
+        const bufChanged = Math.abs(nextBuf - prevBuf) >= 0.4 || (dur > 0 && nextBuf >= dur - 0.1 && prevBuf < dur - 0.1)
+        const progChanged =
+          Math.abs(cur - s.progress) >= 0.2 || cur < 0.25 || (dur > 0 && dur - cur < 1.5)
+        if (bufChanged) {
           set({ progress: cur, buffered: nextBuf })
-        } else {
+        } else if (progChanged) {
           set({ progress: cur })
         }
       }
@@ -1336,7 +1523,8 @@ export const useStore = create<State>((set, get) => {
         !s.abLoop?.active &&
         s.repeat !== 'one'
       ) {
-        const nextCandidate = s.queue[s.index + 1] ?? (s.repeat === 'all' ? s.queue[0] : undefined)
+        const nextIdx = resolveUpcomingIndex(s.queue, s.index, s.shuffle, s.waveMode, s.repeat)
+        const nextCandidate = nextIdx >= 0 ? s.queue[nextIdx] : undefined
         if (nextCandidate && nextCandidate.id !== s.current.id) {
           const preKey = `${s.current.id}->${nextCandidate.id}`
           if (lastPreEndPrefetchKey !== preKey) {
@@ -1798,7 +1986,12 @@ export const useStore = create<State>((set, get) => {
     yandexPlaylists: [],
     soundcloud: { connected: false },
     soundcloudBusy: false,
+    soundcloudImporting: false,
     soundcloudPlaylists: [],
+    youtube: { connected: false },
+    youtubeBusy: false,
+    youtubeImporting: false,
+    youtubePlaylists: [],
     social: socialManager.getState(),
     cloudSync: cloudSync.getState(),
     friendsOpen: false,
@@ -1817,6 +2010,55 @@ export const useStore = create<State>((set, get) => {
     eq,
     eqEnabled,
     toast: '',
+
+    dismissRemoteHandoff: () => {
+      socialManager.dismissRemoteHandoff()
+    },
+
+    acceptRemoteHandoff: async () => {
+      const handoff = get().social.remoteHandoff
+      if (!handoff?.track?.title) return
+      await socialManager.claimRemoteHandoff(handoff)
+
+      // Apply transferred audio effect preset
+      const preset = (handoff.effectPreset || 'normal').toLowerCase()
+      const nextFx: AudioEffectsState = {
+        ...DEFAULT_AUDIO_EFFECTS,
+        nightcore: preset === 'nightcore',
+        slowedReverb: preset === 'slowed_reverb' || preset === 'slowed'
+      }
+      setAudioEffects(nextFx)
+      save('audioEffects', nextFx)
+      set({ audioEffects: nextFx })
+
+      const queue = handoff.queue?.length ? handoff.queue : [handoff.track]
+      const startIndex = Math.max(0, Math.min(handoff.queueIndex ?? 0, queue.length - 1))
+      const deltaSec = handoff.playing
+        ? Math.max(0, Math.min(120, (Date.now() - Number(handoff.updatedAtMs || Date.now())) / 1000))
+        : 0
+      const rawTarget = Math.max(0, Number(handoff.positionSec || 0) + deltaSec)
+      const maxSec = handoff.track.duration > 5 ? handoff.track.duration - 2 : rawTarget
+      const targetSec = Math.min(rawTarget, maxSec)
+
+      await playAt(queue, startIndex, false)
+      if (targetSec > 1) {
+        const applyTargetSeek = (): void => {
+          const el = getActiveAudio()
+          if (Number.isFinite(el.duration) && el.duration > 2) {
+            el.currentTime = Math.min(targetSec, Math.max(0, el.duration - 1))
+            set({ progress: el.currentTime })
+          }
+        }
+        const el = getActiveAudio()
+        if (el.readyState >= 1) {
+          applyTargetSeek()
+        } else {
+          el.addEventListener('loadedmetadata', applyTargetSeek, { once: true })
+          setTimeout(applyTargetSeek, 1200)
+        }
+      }
+      get().notify(`Продолжаем с ${handoff.deviceName}: ${handoff.track.artist} — ${handoff.track.title}`)
+    },
 
     setView: (view) => {
       const prevView = get().view
@@ -2146,14 +2388,16 @@ export const useStore = create<State>((set, get) => {
     dismissUpdateBanner: () => set({ updateDismissed: true }),
 
     refreshPlaylists: async () => {
-      const { spotify, yandex, soundcloud } = get()
-      const [localPlaylists, spotifyPlaylists, yandexPlaylists, soundcloudPlaylists] = await Promise.all([
-        window.api.localPlaylists(),
-        spotify.connected ? window.api.spotifyPlaylists().catch(() => []) : Promise.resolve([]),
-        yandex.connected ? window.api.yandexPlaylists().catch(() => []) : Promise.resolve([]),
-        soundcloud.connected ? window.api.soundcloudPlaylists().catch(() => []) : Promise.resolve([])
-      ])
-      set({ localPlaylists, spotifyPlaylists, yandexPlaylists, soundcloudPlaylists })
+      const { spotify, yandex, soundcloud, youtube } = get()
+      const [localPlaylists, spotifyPlaylists, yandexPlaylists, soundcloudPlaylists, youtubePlaylists] =
+        await Promise.all([
+          window.api.localPlaylists(),
+          spotify.connected ? window.api.spotifyPlaylists().catch(() => []) : Promise.resolve([]),
+          yandex.connected ? window.api.yandexPlaylists().catch(() => []) : Promise.resolve([]),
+          soundcloud.connected ? window.api.soundcloudPlaylists().catch(() => []) : Promise.resolve([]),
+          youtube.connected ? window.api.youtubePlaylists().catch(() => []) : Promise.resolve([])
+        ])
+      set({ localPlaylists, spotifyPlaylists, yandexPlaylists, soundcloudPlaylists, youtubePlaylists })
     },
 
     updateSettings: async (patch) => {
@@ -2380,7 +2624,8 @@ export const useStore = create<State>((set, get) => {
 
     transferPlaylistTo: async (target, title, tracks) => {
       if (!tracks.length) return
-      const label = target === 'spotify' ? 'Spotify' : 'Яндекс Музыку'
+      const label =
+        target === 'spotify' ? 'Spotify' : target === 'youtube' ? 'YouTube Music' : 'Яндекс Музыку'
       set({ transferProgress: { target, title, done: 0, total: tracks.length, matched: 0 } })
       get().notify(`Переношу «${title}» в ${label}…`)
       try {
@@ -2493,19 +2738,14 @@ export const useStore = create<State>((set, get) => {
 
     loginSoundCloud: async () => {
       if (get().soundcloudBusy) return
-      const soc = get().social
-      if (!soc.userId || soc.profile?.tgSubscribed !== true) {
-        set({ unlockModalOpen: true })
-        get().notify('Войдите в Wave аккаунт и подтвердите подписку на @aidiotq, чтобы подключить SoundCloud')
-        return
-      }
       set({ soundcloudBusy: true })
       get().notify('Открываю окно входа SoundCloud…')
       try {
         const soundcloud = await window.api.soundcloudLogin()
         set({ soundcloud })
+        void cloudSync.pushIntegration('soundcloud')
         void get().refreshPlaylists()
-        get().notify(`SoundCloud подключён: ${soundcloud.profile?.name ?? 'OK'}`)
+        get().notify(`SoundCloud подключён: @${soundcloud.profile?.username ?? soundcloud.profile?.name ?? 'OK'}`)
         setTimeout(() => {
           void window.api.flags().then((f) => set({ liked: new Set(f.liked), cached: new Set(f.cached) }))
         }, 3500)
@@ -2516,11 +2756,33 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
+    loginSoundCloudWithToken: async (token: string) => {
+      if (get().soundcloudBusy) return false
+      set({ soundcloudBusy: true })
+      try {
+        const soundcloud = await window.api.soundcloudLoginWithToken(token)
+        set({ soundcloud })
+        void cloudSync.pushIntegration('soundcloud')
+        void get().refreshPlaylists()
+        get().notify(`SoundCloud подключён: @${soundcloud.profile?.username ?? soundcloud.profile?.name ?? 'OK'}`)
+        setTimeout(() => {
+          void window.api.flags().then((f) => set({ liked: new Set(f.liked), cached: new Set(f.cached) }))
+        }, 3500)
+        return true
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось проверить токен SoundCloud')
+        return false
+      } finally {
+        set({ soundcloudBusy: false })
+      }
+    },
+
     logoutSoundCloud: async () => {
       await window.api.soundcloudLogout()
+      void cloudSync.removeIntegration('soundcloud')
       void socialManager.removeIntegrationFromCloud('soundcloud')
       set({ soundcloud: { connected: false }, soundcloudPlaylists: [] })
-      get().notify('Вы вышли из SoundCloud')
+      get().notify('Вы вышли из SoundCloud (активен гостевой режим)')
     },
 
     syncSoundCloudLikes: async () => {
@@ -2532,9 +2794,120 @@ export const useStore = create<State>((set, get) => {
         set({ liked: new Set(f.liked), cached: new Set(f.cached) })
         await get().refreshPlaylists()
         socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
         get().notify(`Синхронизировано ${tracks.length} любимых треков из SoundCloud (учтено в «Моей волне»)`)
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Ошибка синхронизации SoundCloud')
+      }
+    },
+
+    importSoundCloudLibrary: async () => {
+      if (!get().soundcloud.connected || get().soundcloudImporting) return
+      set({ soundcloudImporting: true })
+      get().notify('Импортирую лайки, плейлисты и ленту Stream из SoundCloud…')
+      try {
+        const summary = await window.api.soundcloudImportLibrary()
+        const f = await window.api.flags()
+        set({ liked: new Set(f.liked), cached: new Set(f.cached) })
+        await get().refreshPlaylists()
+        socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
+        cloudSync.markPlaylistsChanged()
+        const streamPart = summary.streamCount ? `, Stream: ${summary.streamCount}` : ''
+        get().notify(
+          `SoundCloud импортирован: лайков ${summary.likedCount}, плейлистов ${summary.playlistsCount}${streamPart}`
+        )
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Ошибка импорта медиатеки SoundCloud')
+      } finally {
+        set({ soundcloudImporting: false })
+      }
+    },
+
+    loginYouTubeMusic: async () => {
+      if (get().youtubeBusy) return
+      set({ youtubeBusy: true })
+      get().notify('Открываю окно входа YouTube Music…')
+      try {
+        const youtube = await window.api.youtubeLogin()
+        set({ youtube })
+        void cloudSync.pushIntegration('youtube')
+        void get().refreshPlaylists()
+        get().notify(`YouTube Music подключён: ${youtube.profile?.name ?? 'OK'}`)
+        setTimeout(() => {
+          void window.api.flags().then((f) => set({ liked: new Set(f.liked), cached: new Set(f.cached) }))
+        }, 3500)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось войти в YouTube Music')
+      } finally {
+        set({ youtubeBusy: false })
+      }
+    },
+
+    loginYouTubeMusicWithCookie: async (rawCookie: string) => {
+      if (get().youtubeBusy) return false
+      set({ youtubeBusy: true })
+      try {
+        const youtube = await window.api.youtubeLoginWithCookie(rawCookie)
+        set({ youtube })
+        void cloudSync.pushIntegration('youtube')
+        void get().refreshPlaylists()
+        get().notify(`YouTube Music подключён: ${youtube.profile?.name ?? 'OK'}`)
+        setTimeout(() => {
+          void window.api.flags().then((f) => set({ liked: new Set(f.liked), cached: new Set(f.cached) }))
+        }, 3500)
+        return true
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Не удалось войти в YouTube Music по Cookie')
+        return false
+      } finally {
+        set({ youtubeBusy: false })
+      }
+    },
+
+    logoutYouTubeMusic: async () => {
+      await window.api.youtubeLogout()
+      void cloudSync.removeIntegration('youtube')
+      void socialManager.removeIntegrationFromCloud('youtube')
+      set({ youtube: { connected: false }, youtubePlaylists: [] })
+      get().notify('Вы вышли из YouTube Music')
+    },
+
+    syncYouTubeMusicLikes: async () => {
+      if (!get().youtube.connected) return
+      get().notify('Синхронизирую любимые треки из YouTube Music…')
+      try {
+        const tracks = await window.api.youtubeSyncLikes()
+        const f = await window.api.flags()
+        set({ liked: new Set(f.liked), cached: new Set(f.cached) })
+        await get().refreshPlaylists()
+        socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
+        get().notify(`Синхронизировано ${tracks.length} любимых треков из YouTube Music`)
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Ошибка синхронизации YouTube Music')
+      }
+    },
+
+    importYouTubeMusicLibrary: async () => {
+      if (!get().youtube.connected || get().youtubeImporting) return
+      set({ youtubeImporting: true })
+      get().notify('Импортирую лайки и плейлисты из YouTube Music…')
+      try {
+        const summary = await window.api.youtubeImportLibrary()
+        const f = await window.api.flags()
+        set({ liked: new Set(f.liked), cached: new Set(f.cached) })
+        await get().refreshPlaylists()
+        socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
+        cloudSync.markPlaylistsChanged()
+        get().notify(
+          `YouTube Music импортирован: лайков ${summary.likedCount}, плейлистов ${summary.playlistsCount}`
+        )
+      } catch (e) {
+        get().notify(e instanceof Error ? e.message : 'Ошибка импорта медиатеки YouTube Music')
+      } finally {
+        set({ youtubeImporting: false })
       }
     },
 
@@ -2629,6 +3002,7 @@ export const useStore = create<State>((set, get) => {
           spotify,
           yandex,
           soundcloud,
+          youtube,
           settings,
           discordStatus,
           updateStatus,
@@ -2643,6 +3017,7 @@ export const useStore = create<State>((set, get) => {
           window.api.spotifyStatus(),
           window.api.yandexStatus(),
           window.api.soundcloudStatus(),
+          window.api.youtubeStatus(),
           window.api.getSettings(),
           window.api.discordStatus(),
           window.api.getUpdateStatus(),
@@ -2665,6 +3040,7 @@ export const useStore = create<State>((set, get) => {
           spotify,
           yandex,
           soundcloud,
+          youtube,
           settings,
           discordStatus,
           updateStatus,
@@ -2742,26 +3118,28 @@ export const useStore = create<State>((set, get) => {
         void socialManager.init()
         if (ipcListenersBound) return
         ipcListenersBound = true
-        window.api.onMiniOpen((miniOpen) => {
-          set({ miniOpen })
-          if (miniOpen) syncMiniPlayer(true)
-        })
-        window.api.onMiniCommand((cmd) => {
-          const s = get()
-          if (cmd.type === 'toggle') s.toggle()
-          else if (cmd.type === 'next') void s.next(false)
-          else if (cmd.type === 'prev') s.prev()
-          else if (cmd.type === 'seek') s.seek(cmd.sec)
-          else if (cmd.type === 'toggleLike' && s.current) void s.toggleLike(s.current)
-          else if (cmd.type === 'toggleShuffle') s.toggleShuffle()
-          else if (cmd.type === 'cycleRepeat') s.cycleRepeat()
-          else if (cmd.type === 'setVolume') s.setVolume(cmd.volume)
-          else if (cmd.type === 'toggleMute') s.setVolume(s.volume > 0 ? 0 : lastAudibleVolume >= 0.05 ? lastAudibleVolume : 0.8)
-        })
-        window.api.onDiscordStatus((discordStatus) => set({ discordStatus }))
-        window.api.onAgentHotkey(() => {
-          void get().toggleAgentVoice()
-        })
+        ipcUnsubs.push(
+          window.api.onMiniOpen((miniOpen) => {
+            set({ miniOpen })
+            if (miniOpen) syncMiniPlayer(true)
+          }),
+          window.api.onMiniCommand((cmd) => {
+            const s = get()
+            if (cmd.type === 'toggle') s.toggle()
+            else if (cmd.type === 'next') void s.next(false)
+            else if (cmd.type === 'prev') s.prev()
+            else if (cmd.type === 'seek') s.seek(cmd.sec)
+            else if (cmd.type === 'toggleLike' && s.current) void s.toggleLike(s.current)
+            else if (cmd.type === 'toggleShuffle') s.toggleShuffle()
+            else if (cmd.type === 'cycleRepeat') s.cycleRepeat()
+            else if (cmd.type === 'setVolume') s.setVolume(cmd.volume)
+            else if (cmd.type === 'toggleMute') s.setVolume(s.volume > 0 ? 0 : lastAudibleVolume >= 0.05 ? lastAudibleVolume : 0.8)
+          }),
+          window.api.onDiscordStatus((discordStatus) => set({ discordStatus })),
+          window.api.onAgentHotkey(() => {
+            void get().toggleAgentVoice()
+          })
+        )
         initAgentTtsInterceptor(() => get().settings)
         window.addEventListener(NEW_YEAR_GREETING_EVENT, (ev: Event) => {
           const detail = (ev as CustomEvent<{ text?: string; year?: number }>).detail
@@ -2813,97 +3191,107 @@ export const useStore = create<State>((set, get) => {
             ...(hkSt ? { agentHotkeyStatus: hkSt } : {})
           })
         })
-        window.api.onUpdateAvailable((ev) => {
-          set((st) => ({
-            updateStatus: {
-              ...st.updateStatus,
-              state: 'available',
-              latestVersion: ev.version,
-              releaseName: ev.releaseName ?? `Wave v${ev.version}`,
-              progress: 0,
-              error: undefined
+        ipcUnsubs.push(
+          window.api.onUpdateAvailable((ev) => {
+            set((st) => ({
+              updateStatus: {
+                ...st.updateStatus,
+                state: 'available',
+                latestVersion: ev.version,
+                releaseName: ev.releaseName ?? `Wave v${ev.version}`,
+                progress: 0,
+                error: undefined
+              }
+            }))
+          }),
+          window.api.onUpdateProgress((ev) => {
+            set((st) => ({
+              updateStatus: {
+                ...st.updateStatus,
+                state: 'downloading',
+                progress: ev.percent,
+                bytesPerSecond: ev.bytesPerSecond,
+                error: undefined
+              }
+            }))
+          }),
+          window.api.onUpdateDownloaded((ev) => {
+            set((st) => ({
+              updateDismissed: false,
+              updateStatus: {
+                ...st.updateStatus,
+                state: 'downloaded',
+                latestVersion: ev.version || st.updateStatus.latestVersion,
+                progress: 100,
+                bytesPerSecond: undefined,
+                error: undefined
+              }
+            }))
+          }),
+          window.api.onUpdateNotAvailable((ev) => {
+            set((st) => ({
+              updateStatus:
+                st.updateStatus.state === 'downloaded'
+                  ? st.updateStatus
+                  : {
+                      ...st.updateStatus,
+                      state: 'not-available',
+                      latestVersion: ev.version ?? st.updateStatus.currentVersion,
+                      error: undefined
+                    }
+            }))
+          }),
+          window.api.onUpdateError((ev) => {
+            set((st) => ({
+              updateStatus: {
+                ...st.updateStatus,
+                state: 'error',
+                error: ev.message
+              }
+            }))
+          }),
+          window.api.onSpotifyAuth((s) => {
+            set({ spotify: s })
+            void get().refreshPlaylists()
+          }),
+          window.api.onYandexAuth((s) => {
+            set({ yandex: s })
+            void get().refreshPlaylists()
+          }),
+          window.api.onSoundCloudAuth((s) => {
+            const wasConnected = get().soundcloud.connected
+            set({ soundcloud: s })
+            if (wasConnected && !s.connected && s.sessionExpired) {
+              get().notify('Сессия SoundCloud истекла — переключено на гостевой режим')
             }
-          }))
-        })
-        window.api.onUpdateProgress((ev) => {
-          set((st) => ({
-            updateStatus: {
-              ...st.updateStatus,
-              state: 'downloading',
-              progress: ev.percent,
-              bytesPerSecond: ev.bytesPerSecond,
-              error: undefined
+            void get().refreshPlaylists()
+          }),
+          window.api.onYouTubeAuth((s) => {
+            set({ youtube: s })
+            void get().refreshPlaylists()
+          }),
+          window.api.onFallback((ev) => {
+            set((st) => ({ fallbacks: { ...st.fallbacks, [ev.trackId]: ev } }))
+          }),
+          window.api.onDownloadProgress((p) => {
+            set({ downloadProgress: p })
+            if (p.done > 0) {
+              void get().refreshOfflineCache()
             }
-          }))
-        })
-        window.api.onUpdateDownloaded((ev) => {
-          set((st) => ({
-            updateDismissed: false,
-            updateStatus: {
-              ...st.updateStatus,
-              state: 'downloaded',
-              latestVersion: ev.version || st.updateStatus.latestVersion,
-              progress: 100,
-              bytesPerSecond: undefined,
-              error: undefined
+          }),
+          window.api.onTransferProgress((p) => set({ transferProgress: p })),
+          window.api.onMedia((c) => {
+            const s = get()
+            if (c === 'play-pause') s.toggle()
+            else if (c === 'next') void s.next(false)
+            else if (c === 'prev') s.prev()
+            else if (c === 'stop') {
+              const el = getActiveAudio()
+              el.pause()
+              el.currentTime = 0
             }
-          }))
-        })
-        window.api.onUpdateNotAvailable((ev) => {
-          set((st) => ({
-            updateStatus:
-              st.updateStatus.state === 'downloaded'
-                ? st.updateStatus
-                : {
-                    ...st.updateStatus,
-                    state: 'not-available',
-                    latestVersion: ev.version ?? st.updateStatus.currentVersion,
-                    error: undefined
-                  }
-          }))
-        })
-        window.api.onUpdateError((ev) => {
-          set((st) => ({
-            updateStatus: {
-              ...st.updateStatus,
-              state: 'error',
-              error: ev.message
-            }
-          }))
-        })
-        window.api.onSpotifyAuth((s) => {
-          set({ spotify: s })
-          void get().refreshPlaylists()
-        })
-        window.api.onYandexAuth((s) => {
-          set({ yandex: s })
-          void get().refreshPlaylists()
-        })
-        window.api.onSoundCloudAuth((s) => {
-          set({ soundcloud: s })
-          void get().refreshPlaylists()
-        })
-        window.api.onFallback((ev) => {
-          set((st) => ({ fallbacks: { ...st.fallbacks, [ev.trackId]: ev } }))
-        })
-        window.api.onDownloadProgress((p) => {
-          set({ downloadProgress: p })
-          if (p.done > 0) {
-            void get().refreshOfflineCache()
-          }
-        })
-        window.api.onTransferProgress((p) => set({ transferProgress: p }))
-        window.api.onMedia((c) => {
-          const s = get()
-          if (c === 'play-pause') s.toggle()
-          else if (c === 'next') void s.next(false)
-          else if (c === 'prev') s.prev()
-          else if (c === 'stop') {
-            const el = getActiveAudio()
-            el.pause()
-            el.currentTime = 0
-          }
-        })
+          })
+        )
       })()
       return initPromise
     },
@@ -4565,9 +4953,12 @@ export const useStore = create<State>((set, get) => {
       let { queue } = s
       let i: number
       if (s.shuffle && queue.length > 1 && !s.waveMode) {
-        do i = Math.floor(Math.random() * queue.length)
-        while (i === s.index)
-      } else i = s.index + 1
+        i = resolveUpcomingIndex(queue, s.index, true, false, s.repeat)
+        plannedShuffleIndex = null
+      } else {
+        plannedShuffleIndex = null
+        i = s.index + 1
+      }
       if (i >= queue.length && s.waveMode) {
         await ensureWave()
         queue = get().queue
@@ -4660,8 +5051,14 @@ export const useStore = create<State>((set, get) => {
     },
 
     toggleShuffle: () => {
-      save('shuffle', !get().shuffle)
-      set({ shuffle: !get().shuffle })
+      const nextShuffle = !get().shuffle
+      plannedShuffleIndex = null
+      save('shuffle', nextShuffle)
+      set({ shuffle: nextShuffle })
+      const s = get()
+      if (s.current && s.queue.length > 1) {
+        scheduleDelayedPrefetch(s.queue, s.index, playSeq)
+      }
       syncMiniPlayer(true)
     },
 

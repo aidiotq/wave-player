@@ -23,11 +23,21 @@ custom_bg/
 spotify-auth.bin
 yandex-auth.bin
 soundcloud-auth.bin
+soundcloud-client-id.json
+youtube-music-auth.bin
+.wave-ytm-cookies.txt
 ai-dj-key.bin
 anime-tts-key.bin
 wave-auth-session.bin
 supabase/.temp/
 supabase/.branches/
+
+# Local Agent & Scratch Rules
+.agent/
+.antigravityignore
+.clinerules
+*.bak
+*.tmp
 
 # Local SQLite databases
 *.sqlite

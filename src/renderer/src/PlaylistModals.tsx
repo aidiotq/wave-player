@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { Image as ImageIcon, Loader2, Music2, Pencil, Play, RotateCcw, Trash2, X } from 'lucide-react'
 import type { LocalPlaylist } from '../../shared/types'
 import { useStore } from './store'
@@ -13,7 +14,15 @@ export function PlaylistContextMenu({
   anchor: { x: number; y: number }
   onClose: () => void
 }) {
-  const { openLocalPlaylist, playList, openEditPlaylistModal, openDeletePlaylistModal, notify } = useStore()
+  const { openLocalPlaylist, playList, openEditPlaylistModal, openDeletePlaylistModal, notify } = useStore(
+    useShallow((s) => ({
+      openLocalPlaylist: s.openLocalPlaylist,
+      playList: s.playList,
+      openEditPlaylistModal: s.openEditPlaylistModal,
+      openDeletePlaylistModal: s.openDeletePlaylistModal,
+      notify: s.notify
+    }))
+  )
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
     left: anchor.x,

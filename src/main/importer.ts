@@ -8,11 +8,22 @@ import { isSafeHttpUrl } from './security'
 import { isYandexInput, parseYandexPlaylist } from './yandex'
 import { importSoundCloudUrl, isSoundCloudUrl } from './soundcloudAuth'
 import {
+  fetchSpotifyAlbumTracks,
   fetchSpotifyLikedTracks,
-  fetchSpotifyPlaylistTracks,
+  fetchSpotifyPlaylistTitle,
+  fetchSpotifyPlaylistTracksDetailed,
+  fetchSpotifySingleTrack,
   getSpotifyStatus,
+  normalizeSpotifyNextUrl,
   spotifyFetch
 } from './spotifyAuth'
+
+const SPOTIFY_ANON_EMBED_WARNING =
+  'Без входа в Spotify доступно максимум 100 треков. Войдите в Spotify в настройках, чтобы загрузить весь плейлист'
+const SPOTIFY_DEVMODE_EMBED_WARNING =
+  'Spotify ограничил API для этого стороннего плейлиста (доступно максимум 100 треков через embed).'
+const SPOTIFY_SHORT_URL_RE = /^https?:\/\/(?:spotify\.link|spoti\.fi)\//i
+const SPOTIFY_URL_RE = /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track)\/([A-Za-z0-9]+)/i
 
 interface RawItem {
   artist: string
@@ -151,24 +162,47 @@ async function getSpotifyWebToken(embedHtml?: string): Promise<string | null> {
   return null
 }
 
+async function resolveSpotifyShortUrl(url: string): Promise<string> {
+  if (!SPOTIFY_SHORT_URL_RE.test(url)) return url
+  if (!isSafeHttpUrl(url)) return url
+  try {
+    const r = await fetch(url, {
+      redirect: 'follow',
+      headers: { 'User-Agent': UA, 'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8' },
+      signal: AbortSignal.timeout(12000)
+    })
+    if (r.url && isSafeHttpUrl(r.url) && /open\.spotify\.com/i.test(r.url)) {
+      return r.url
+    }
+    const html = await r.text().catch(() => '')
+    const canonical = html.match(/https:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:playlist|album|track)\/[A-Za-z0-9]+/i)
+    if (canonical?.[0]) return canonical[0]
+  } catch {
+    /* keep original URL */
+  }
+  return url
+}
+
 async function fetchSpotifyApiAll(
   kind: string,
   id: string,
   token?: string
 ): Promise<{ title?: string; items: RawItem[] }> {
   const fetchJson = async (url: string): Promise<any> => {
+    const safeUrl = normalizeSpotifyNextUrl(url) ?? url
     if (!token) {
-      const r = await spotifyFetch(url, {}, 20000)
+      const r = await spotifyFetch(safeUrl, {}, 20000)
       if (!r.ok) {
         console.error(`[Spotify Importer] API request failed (HTTP ${r.status})`)
         throw new Error(`HTTP ${r.status}`)
       }
       return r.json()
     }
-    return JSON.parse(await fetchText(url, { Authorization: `Bearer ${token}` }))
+    return JSON.parse(await fetchText(safeUrl, { Authorization: `Bearer ${token}` }))
   }
 
   const items: RawItem[] = []
+  const seenUrls = new Set<string>()
   let title: string | undefined
 
   if (kind === 'playlist') {
@@ -179,43 +213,50 @@ async function fetchSpotifyApiAll(
       /* playlist title optional */
     }
 
-    let nextUrl: string | null = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/items?limit=100`
-    let firstRaw: unknown = null
-    while (nextUrl) {
-      let page: any
-      try {
-        page = await fetchJson(nextUrl)
-      } catch (e) {
-        if (nextUrl.includes('/items?')) {
-          nextUrl = `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100`
-          page = await fetchJson(nextUrl)
-        } else {
-          throw e
+    const runEndpoint = async (initialUrl: string): Promise<boolean> => {
+      let nextUrl: string | null = initialUrl
+      while (nextUrl && !seenUrls.has(nextUrl) && items.length < 5000) {
+        seenUrls.add(nextUrl)
+        const page = await fetchJson(nextUrl)
+        for (const entry of page?.items ?? []) {
+          if (items.length >= 5000) break
+          if (!entry || entry.is_local === true) continue
+          const t = entry.item ?? entry.track
+          if (!t || t.is_local === true || (t.type && t.type !== 'track') || !t.name) continue
+          const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
+          const addedAt = parseAddedTimestampMs(entry.added_at)
+          items.push({ artist, title: String(t.name), album: t.album?.name, addedAt })
         }
+        nextUrl = normalizeSpotifyNextUrl(page?.next)
       }
-      if (firstRaw === null) firstRaw = page
-      for (const entry of page?.items ?? []) {
-        if (!entry || entry.is_local === true) continue
-        const t = entry.item ?? entry.track
-        if (!t || t.is_local === true || (t.type && t.type !== 'track') || !t.name) continue
-        const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
-        const addedAt = parseAddedTimestampMs(entry.added_at)
-        items.push({ artist, title: String(t.name), album: t.album?.name, addedAt })
+      return items.length > 0
+    }
+
+    try {
+      const ok = await runEndpoint(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/items?limit=100&offset=0`)
+      if (!ok) {
+        await runEndpoint(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100&offset=0`)
       }
-      nextUrl = typeof page?.next === 'string' && page.next ? page.next : null
+    } catch {
+      if (items.length === 0) {
+        await runEndpoint(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}/tracks?limit=100&offset=0`)
+      }
     }
   } else if (kind === 'album') {
     const meta = await fetchJson(`https://api.spotify.com/v1/albums/${encodeURIComponent(id)}`)
     if (meta?.name) title = String(meta.name)
     let page = meta?.tracks
-    while (page) {
+    while (page && items.length < 5000) {
       for (const t of page.items ?? []) {
+        if (items.length >= 5000) break
         if (!t?.name) continue
         const artist = (t.artists ?? []).map((a: any) => a?.name).filter(Boolean).join(', ')
         items.push({ artist, title: String(t.name), album: title })
       }
-      if (typeof page.next === 'string' && page.next) {
-        page = await fetchJson(page.next)
+      const nextUrl = normalizeSpotifyNextUrl(page?.next)
+      if (nextUrl && !seenUrls.has(nextUrl)) {
+        seenUrls.add(nextUrl)
+        page = await fetchJson(nextUrl)
       } else {
         page = null
       }
@@ -231,21 +272,22 @@ async function fetchSpotifyApiAll(
   return { title, items }
 }
 
-async function parseSpotify(url: string): Promise<{ title: string; items: RawItem[] }> {
-  const m = url.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track)\/([A-Za-z0-9]+)/i)
+async function parseSpotify(url: string): Promise<{ title: string; items: RawItem[]; usedEmbedFallback: boolean }> {
+  const m = url.match(SPOTIFY_URL_RE)
   const kind = m?.[1]?.toLowerCase() ?? 'playlist'
   const id = m?.[2]
   const items: RawItem[] = []
   let title = 'Плейлист Spotify'
   let embedHtml = ''
+  let usedEmbedFallback = false
 
   if (id) {
-    // 0. If user signed in via Spotify OAuth PKCE, use spotifyFetch (with automatic 401 refresh & retry!)
+    // 0. If user signed in via Spotify OAuth PKCE, use spotifyFetch (with automatic 401 refresh, 429 retry & full pagination!)
     if (getSpotifyStatus().connected) {
       try {
         const apiRes = await fetchSpotifyApiAll(kind, id)
         if (apiRes.title) title = apiRes.title
-        if (apiRes.items.length) return { title, items: apiRes.items }
+        if (apiRes.items.length) return { title, items: apiRes.items, usedEmbedFallback: false }
       } catch {
         /* fallback to embed */
       }
@@ -258,19 +300,19 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
       /* ignore */
     }
 
-    // 2. Try full paginated Spotify Web API using anonymous token (gets ALL tracks, even >100)
+    // 2. Try full paginated Spotify Web API using anonymous token (gets ALL tracks if Spotify allows it)
     try {
       const token = await getSpotifyWebToken(embedHtml)
       if (token) {
         const apiRes = await fetchSpotifyApiAll(kind, id, token)
         if (apiRes.title) title = apiRes.title
-        if (apiRes.items.length) return { title, items: apiRes.items }
+        if (apiRes.items.length) return { title, items: apiRes.items, usedEmbedFallback: false }
       }
     } catch {
       /* fallback to embed __NEXT_DATA__ */
     }
 
-    // 3. Fallback: parse __NEXT_DATA__ from embed HTML
+    // 3. Fallback: parse __NEXT_DATA__ from embed HTML (hard-capped at 100 tracks by Spotify)
     if (embedHtml) {
       try {
         const nextMatch = embedHtml.match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i)
@@ -285,6 +327,9 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
           if (kind === 'track' && entity?.name && !items.length) {
             const artists = (entity.artists ?? []).map((a: any) => a.name).join(', ')
             items.push({ artist: artists, title: String(entity.name) })
+          }
+          if (items.length > 0 && kind === 'playlist') {
+            usedEmbedFallback = true
           }
         }
       } catch {
@@ -317,7 +362,7 @@ async function parseSpotify(url: string): Promise<{ title: string; items: RawIte
     }
   }
 
-  return { title, items }
+  return { title, items, usedEmbedFallback }
 }
 
 async function parseYtDlpPlaylist(url: string): Promise<{ title: string; items: RawItem[] }> {
@@ -551,16 +596,79 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
     }
   }
 
-  let parsed: { title: string; items: RawItem[] }
-  if (/open\.spotify\.com/i.test(extractedUrl)) {
-    parsed = await parseSpotify(extractedUrl)
-  } else if (/youtube\.com|youtu\.be/i.test(extractedUrl)) {
-    parsed = await parseYtDlpPlaylist(extractedUrl)
+  // Expand Spotify short links (spotify.link/... / spoti.fi/...) before routing
+  const resolvedUrl = SPOTIFY_SHORT_URL_RE.test(extractedUrl)
+    ? await resolveSpotifyShortUrl(extractedUrl)
+    : extractedUrl
+
+  // Direct Spotify URL: when signed in, ALWAYS use authorized Web API with full pagination (up to 5000 tracks)
+  // directly without dropping metadata or truncating via anonymous 100-track embed!
+  const spotifyMatch = resolvedUrl.match(SPOTIFY_URL_RE)
+  if (spotifyMatch && getSpotifyStatus().connected) {
+    const kind = spotifyMatch[1].toLowerCase()
+    const spId = spotifyMatch[2]
+    try {
+      if (kind === 'playlist') {
+        const plTitle = (await fetchSpotifyPlaylistTitle(spId)) || 'Плейлист Spotify'
+        const detailed = await fetchSpotifyPlaylistTracksDetailed(spId, { onProgress, title: plTitle })
+        if (detailed.tracks.length > 0) {
+          const playlist = saveLocalPlaylist(plTitle, detailed.tracks, resolvedUrl)
+          onProgress({
+            stage: 'done',
+            done: detailed.tracks.length,
+            total: detailed.tracks.length,
+            found: detailed.tracks.length,
+            title: plTitle
+          })
+          return {
+            playlist,
+            total: detailed.tracks.length,
+            matched: detailed.tracks.length,
+            tracks: detailed.tracks,
+            ...(detailed.usedEmbedFallback ? { warning: SPOTIFY_DEVMODE_EMBED_WARNING } : {})
+          }
+        }
+      } else if (kind === 'album') {
+        const album = await fetchSpotifyAlbumTracks(spId, onProgress)
+        if (album.tracks.length > 0) {
+          const playlist = saveLocalPlaylist(album.title, album.tracks, resolvedUrl)
+          onProgress({
+            stage: 'done',
+            done: album.tracks.length,
+            total: album.tracks.length,
+            found: album.tracks.length,
+            title: album.title
+          })
+          return {
+            playlist,
+            total: album.tracks.length,
+            matched: album.tracks.length,
+            tracks: album.tracks
+          }
+        }
+      } else if (kind === 'track') {
+        const single = await fetchSpotifySingleTrack(spId)
+        if (single.tracks.length > 0) {
+          const playlist = saveLocalPlaylist(single.title, single.tracks, resolvedUrl)
+          onProgress({ stage: 'done', done: 1, total: 1, found: 1, title: single.title })
+          return { playlist, total: 1, matched: 1, tracks: single.tracks }
+        }
+      }
+    } catch {
+      /* fall through to guest Spotify parser if Web API rejected this specific resource */
+    }
+  }
+
+  let parsed: { title: string; items: RawItem[]; usedEmbedFallback?: boolean }
+  if (/open\.spotify\.com/i.test(resolvedUrl)) {
+    parsed = await parseSpotify(resolvedUrl)
+  } else if (/youtube\.com|youtu\.be/i.test(resolvedUrl)) {
+    parsed = await parseYtDlpPlaylist(resolvedUrl)
   } else {
     try {
-      parsed = await parseYtDlpPlaylist(extractedUrl)
+      parsed = await parseYtDlpPlaylist(resolvedUrl)
     } catch {
-      const html = await fetchText(extractedUrl)
+      const html = await fetchText(resolvedUrl)
       const ld = itemsFromJsonLd(extractJsonLd(html))
       parsed = { title: ld.title || extractMeta(html, 'og:title')[0] || 'Импортированный плейлист', items: ld.items }
     }
@@ -569,7 +677,11 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
   if (!parsed.items.length) {
     throw new Error('Не удалось извлечь треки по этой ссылке. Убедитесь, что плейлист публичный, или используйте импорт CSV/JSON.')
   }
-  return matchAndSave(parsed.title, parsed.items, extractedUrl, onProgress)
+  const result = await matchAndSave(parsed.title, parsed.items, resolvedUrl, onProgress)
+  if (parsed.usedEmbedFallback) {
+    result.warning = getSpotifyStatus().connected ? SPOTIFY_DEVMODE_EMBED_WARNING : SPOTIFY_ANON_EMBED_WARNING
+  }
+  return result
 }
 
 export async function importFromFile(
@@ -598,12 +710,26 @@ export async function importSpotifyPersonalPlaylist(
   const finalTitle = title || (id === 'liked' ? 'Любимые треки Spotify' : 'Плейлист Spotify')
   const sourceUrl = id === 'liked' ? 'spotify:collection:tracks' : `https://open.spotify.com/playlist/${id}`
 
-  const tracks = id === 'liked' ? await fetchSpotifyLikedTracks(true) : await fetchSpotifyPlaylistTracks(id)
+  let tracks: Track[]
+  let usedEmbedFallback = false
+  if (id === 'liked') {
+    tracks = await fetchSpotifyLikedTracks(true, onProgress, finalTitle)
+  } else {
+    const detailed = await fetchSpotifyPlaylistTracksDetailed(id, { onProgress, title: finalTitle })
+    tracks = detailed.tracks
+    usedEmbedFallback = detailed.usedEmbedFallback
+  }
   if (!tracks.length) {
     throw new Error('В выбранном плейлисте Spotify нет доступных треков (подробности в консоли).')
   }
 
   const playlist = saveLocalPlaylist(finalTitle, tracks, sourceUrl)
   onProgress({ stage: 'done', done: tracks.length, total: tracks.length, found: tracks.length, title: finalTitle })
-  return { playlist, total: tracks.length, matched: tracks.length, tracks }
+  return {
+    playlist,
+    total: tracks.length,
+    matched: tracks.length,
+    tracks,
+    ...(usedEmbedFallback ? { warning: SPOTIFY_DEVMODE_EMBED_WARNING } : {})
+  }
 }

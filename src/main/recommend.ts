@@ -30,6 +30,8 @@ import * as dz from './deezer'
 import { fetchSoundCloudWaveTracks, getSoundCloudToken } from './soundcloudAuth'
 import { fetchSpotifyWaveTracks, getSpotifyStatus } from './spotifyAuth'
 import { fetchYandexWaveTracks, getYandexToken } from './yandexAuth'
+import { fetchUpNextRadio, fetchYouTubeMusicWaveTracks } from './youtubeMusicApi'
+import { isYouTubeMusicConnected } from './youtubeMusicAuth'
 import { getTracksInCooldown, getArtistAffinityByTod } from './listeningProfile'
 
 const ANTI_REPEAT_WINDOW = 45
@@ -857,6 +859,13 @@ export async function waveNext(
     if (seed.genre) addWeight('genre', seed.genre, 3, seed.genre)
 
     const seedPool: Track[] = []
+    if (isYouTubeMusicConnected() && (seed.source === 'youtube' || seed.youtubeId)) {
+      const ytVid = seed.youtubeId || seed.ref
+      if (ytVid) {
+        const ytRadio = await fetchUpNextRadio(ytVid, 12).catch(() => [] as Track[])
+        seedPool.push(...ytRadio)
+      }
+    }
     try {
       const artistId = seed.artistId ?? (await dz.artistIdByName(seed.artist))
       if (artistId) {
@@ -919,7 +928,8 @@ export async function waveNext(
   const hasYandex = Boolean(getYandexToken())
   const hasSpotify = getSpotifyStatus().connected
   const hasSoundCloud = Boolean(getSoundCloudToken())
-  const connectedCount = Number(hasYandex) + Number(hasSpotify) + Number(hasSoundCloud)
+  const hasYouTube = isYouTubeMusicConnected()
+  const connectedCount = Number(hasYandex) + Number(hasSpotify) + Number(hasSoundCloud) + Number(hasYouTube)
 
   // Reserve discoveryTarget slots for fresh similar artists/tracks when filling from external services
   const serviceQuota = Math.max(0, remainingNeeded - discoveryTarget)
@@ -930,22 +940,27 @@ export async function waveNext(
     const wY = hasYandex ? Math.max(0, mix.yandex) : 0
     const wS = hasSpotify ? Math.max(0, mix.spotify) : 0
     const wSC = hasSoundCloud ? Math.max(0, mix.soundcloud) : 0
+    const wYT = hasYouTube ? Math.max(20, Math.round((wY + wS + wSC) / Math.max(1, connectedCount - 1) || 35)) : 0
     const wL = Math.max(0, mix.local)
-    const sum = wY + wS + wSC + wL || 1
+    const sum = wY + wS + wSC + wYT + wL || 1
     const yNeed = Math.round((serviceQuota * wY) / sum)
     const sNeed = Math.round((serviceQuota * wS) / sum)
     const scNeed = Math.round((serviceQuota * wSC) / sum)
+    const ytNeed = hasYouTube ? Math.max(2, Math.round((serviceQuota * wYT) / sum)) : 0
 
-    const [yTracks, sTracks, scTracks] = await Promise.all([
+    const [yTracks, sTracks, scTracks, ytTracks] = await Promise.all([
       yNeed > 0 ? fetchYandexWaveTracks([...ctx.excludedIds]).catch(() => [] as Track[]) : Promise.resolve([]),
       sNeed > 0 ? fetchSpotifyWaveTracks(sNeed + 4, [...ctx.excludedIds]).catch(() => [] as Track[]) : Promise.resolve([]),
       scNeed > 0
         ? fetchSoundCloudWaveTracks(scNeed + 4, [...ctx.excludedIds]).catch(() => [] as Track[])
+        : Promise.resolve([]),
+      ytNeed > 0
+        ? fetchYouTubeMusicWaveTracks(ytNeed + 4, [...ctx.excludedIds]).catch(() => [] as Track[])
         : Promise.resolve([])
     ])
 
     const interleaved: Track[] = []
-    const buckets = [yTracks, sTracks, scTracks]
+    const buckets = [yTracks, sTracks, scTracks, ytTracks]
     let more = true
     while (more) {
       more = false
@@ -966,7 +981,7 @@ export async function waveNext(
     } catch {
       /* fallback below */
     }
-  } else if (serviceQuota > 0 && (source === 'soundcloud' || (source === 'auto' && !hasYandex && !hasSpotify)) && hasSoundCloud) {
+  } else if (serviceQuota > 0 && (source === 'soundcloud' || (source === 'auto' && !hasYandex && !hasSpotify && !hasYouTube)) && hasSoundCloud) {
     try {
       const scNeed = source === 'soundcloud' ? serviceQuota : Math.max(2, Math.round(serviceQuota * 0.65))
       const scTracks = await fetchSoundCloudWaveTracks(scNeed + 4, [...ctx.excludedIds])
@@ -974,7 +989,15 @@ export async function waveNext(
     } catch {
       /* fallback below */
     }
-  } else if (serviceQuota > 0 && source === 'auto' && hasSpotify && !hasYandex && !hasSoundCloud) {
+  } else if (serviceQuota > 0 && source === 'auto' && hasYouTube && !hasYandex && !hasSpotify && !hasSoundCloud) {
+    try {
+      const ytNeed = Math.max(2, Math.round(serviceQuota * 0.6))
+      const ytTracks = await fetchYouTubeMusicWaveTracks(ytNeed + 4, [...ctx.excludedIds])
+      provenAdded += pushFiltered(ytTracks, ytNeed, { requireUnheard })
+    } catch {
+      /* fallback below */
+    }
+  } else if (serviceQuota > 0 && source === 'auto' && hasSpotify && !hasYandex && !hasSoundCloud && !hasYouTube) {
     try {
       const spNeed = Math.max(2, Math.round(serviceQuota * 0.6))
       const spTracks = await fetchSpotifyWaveTracks(spNeed + 4, [...ctx.excludedIds])

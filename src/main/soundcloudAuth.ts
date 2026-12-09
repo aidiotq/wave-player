@@ -6,12 +6,22 @@ import { pipeline } from 'stream/promises'
 import type {
   CloudIntegrationRecord,
   ImportProgress,
+  ServiceImportSummary,
   SoundCloudPlaylistItem,
   SoundCloudProfile,
   SoundCloudStatus,
   Track
 } from '../shared/types'
-import { addPreferenceWeight, db, hydrateTracks, splitArtistNames, upsertTracks } from './db'
+import {
+  addPreferenceWeight,
+  db,
+  hydrateTracks,
+  listLocalPlaylists,
+  saveLocalPlaylist,
+  splitArtistNames,
+  updateLocalPlaylist,
+  upsertTracks
+} from './db'
 import { getAppIconPath } from './icon'
 import { isSafeHttpUrl, resolveSafeChildPath, sanitizeFileBase } from './security'
 
@@ -51,11 +61,14 @@ interface StoredSoundCloudAuth {
 }
 
 let auth: StoredSoundCloudAuth | null = null
+let sessionExpired = false
 let cachedClientId = ''
+let cachedClientIdLoadedFromDisk = false
 let clientIdRefreshInFlight: Promise<string> | null = null
 let statusListener: ((s: SoundCloudStatus) => void) | null = null
 let loginWin: BrowserWindow | null = null
 
+const CLIENT_ID_CACHE_TTL_MS = 24 * 60 * 60 * 1000 // 24h persistent disk cache
 const MIN_FULL_TRACK_BYTES = 250 * 1024 // 250 KB minimum for full tracks (>45s)
 const MIN_FULL_TRACK_DURATION_SEC = 25
 const HLS_BUFFER_CACHE_MAX = 4
@@ -80,6 +93,56 @@ function tokenFilePath(): string {
   return join(app.getPath('userData'), 'soundcloud-auth.bin')
 }
 
+function clientIdCacheFilePath(): string {
+  return join(app.getPath('userData'), 'soundcloud-client-id.json')
+}
+
+function loadCachedClientIdFromDisk(): string {
+  if (cachedClientIdLoadedFromDisk) return cachedClientId
+  cachedClientIdLoadedFromDisk = true
+  try {
+    const fp = clientIdCacheFilePath()
+    if (!existsSync(fp)) return ''
+    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as { clientId?: unknown; savedAt?: unknown } | null
+    const cid = typeof parsed?.clientId === 'string' ? parsed.clientId.trim() : ''
+    const savedAt = Number(parsed?.savedAt ?? 0)
+    if (cid.length >= 16 && Number.isFinite(savedAt) && Date.now() - savedAt < CLIENT_ID_CACHE_TTL_MS) {
+      cachedClientId = cid
+      return cid
+    }
+  } catch {
+    /* ignore corrupt cache */
+  }
+  return ''
+}
+
+function persistClientIdToDisk(cid: string): void {
+  const clean = cid.trim()
+  if (clean.length < 16) return
+  cachedClientId = clean
+  cachedClientIdLoadedFromDisk = true
+  try {
+    writeFileSync(
+      clientIdCacheFilePath(),
+      JSON.stringify({ clientId: clean, savedAt: Date.now() }),
+      { encoding: 'utf-8', mode: 0o600 }
+    )
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function clearCachedClientId(): void {
+  cachedClientId = ''
+  cachedClientIdLoadedFromDisk = true
+  try {
+    const fp = clientIdCacheFilePath()
+    if (existsSync(fp)) unlinkSync(fp)
+  } catch {
+    /* ignore */
+  }
+}
+
 function scSession(): Electron.Session {
   const ses = session.fromPartition(SC_PARTITION)
   ses.setUserAgent(SC_UA, 'ru-RU,ru,en-US,en')
@@ -95,8 +158,15 @@ export function onSoundCloudStatusChange(cb: (s: SoundCloudStatus) => void): voi
 }
 
 export function getSoundCloudStatus(): SoundCloudStatus {
-  if (!auth) return { connected: false }
+  if (!auth) return sessionExpired ? { connected: false, sessionExpired: true } : { connected: false }
   return { connected: true, profile: auth.profile }
+}
+
+function handleExpiredOAuthToken(): void {
+  if (!auth) return
+  sessionExpired = true
+  streamCache.clear()
+  saveAuth(null)
 }
 
 export function getSoundCloudToken(): string | null {
@@ -111,7 +181,8 @@ export function invalidateSoundCloudUrl(id: string): void {
 
 function saveAuth(next: StoredSoundCloudAuth | null): void {
   auth = next
-  if (next?.clientId) cachedClientId = next.clientId
+  if (next) sessionExpired = false
+  if (next?.clientId) persistClientIdToDisk(next.clientId)
   const fp = tokenFilePath()
   if (!next) {
     if (existsSync(fp)) {
@@ -172,18 +243,22 @@ function loadAuth(): StoredSoundCloudAuth | null {
   return null
 }
 
-/** Scrape a working SoundCloud API v2 client_id from SoundCloud's web bundles. */
+/** Scrape a working SoundCloud API v2 client_id from SoundCloud's web bundles (with 24h persistent disk cache). */
 async function discoverClientId(forceRefresh = false): Promise<string> {
   if (!forceRefresh) {
     if (auth?.clientId) return auth.clientId
     if (cachedClientId) return cachedClientId
+    const diskCid = loadCachedClientIdFromDisk()
+    if (diskCid) return diskCid
+  } else {
+    clearCachedClientId()
   }
   if (clientIdRefreshInFlight) return clientIdRefreshInFlight
 
   clientIdRefreshInFlight = (async (): Promise<string> => {
     const htmlRes = await fetch('https://soundcloud.com', {
       headers: { 'User-Agent': SC_UA },
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout(10000)
     })
     if (!htmlRes.ok) throw new Error('Не удалось получить SoundCloud client_id')
     const html = await htmlRes.text()
@@ -192,24 +267,33 @@ async function discoverClientId(forceRefresh = false): Promise<string> {
       .reverse()
       .slice(0, 8)
 
-    for (const scriptUrl of scriptUrls) {
-      try {
-        const r = await fetch(scriptUrl, {
-          headers: { 'User-Agent': SC_UA },
-          signal: AbortSignal.timeout(10000)
-        })
-        if (!r.ok) continue
-        const js = await r.text()
-        const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/) || js.match(/client_id=([a-zA-Z0-9]{20,40})/)
-        if (m?.[1]) {
-          cachedClientId = m[1]
-          if (auth && m[1] !== auth.clientId) {
-            saveAuth({ ...auth, clientId: m[1] })
+    // Probe bundles in small parallel batches of 3 to minimize cold-start latency
+    for (let i = 0; i < scriptUrls.length; i += 3) {
+      const batch = scriptUrls.slice(i, i + 3)
+      const foundList = await Promise.all(
+        batch.map(async (scriptUrl): Promise<string | null> => {
+          try {
+            const r = await fetch(scriptUrl, {
+              headers: { 'User-Agent': SC_UA },
+              signal: AbortSignal.timeout(8000)
+            })
+            if (!r.ok) return null
+            const js = await r.text()
+            const m =
+              js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/) || js.match(/client_id=([a-zA-Z0-9]{20,40})/)
+            return m?.[1] ?? null
+          } catch {
+            return null
           }
-          return cachedClientId
+        })
+      )
+      const hit = foundList.find((x): x is string => Boolean(x))
+      if (hit) {
+        persistClientIdToDisk(hit)
+        if (auth && hit !== auth.clientId) {
+          saveAuth({ ...auth, clientId: hit })
         }
-      } catch {
-        /* try next bundle */
+        return hit
       }
     }
     throw new Error('Не удалось определить client_id SoundCloud')
@@ -228,8 +312,10 @@ async function scFetch(
   oauthToken: string,
   clientId: string,
   init: RequestInit = {},
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
+  if (externalSignal?.aborted) throw new Error('Aborted')
   const u = new URL(pathOrUrl.startsWith('http') ? pathOrUrl : SC_API + pathOrUrl)
   if (clientId) {
     // Always apply the current client_id (overwriting any stale client_id in URLs on 401/403 retry)
@@ -247,10 +333,12 @@ async function scFetch(
   if (oauthToken) {
     headers.Authorization = `OAuth ${oauthToken}`
   }
+  const signals: AbortSignal[] = [AbortSignal.timeout(timeoutMs)]
+  if (externalSignal) signals.push(externalSignal)
   return scSession().fetch(u.toString(), {
     ...init,
     headers,
-    signal: AbortSignal.timeout(timeoutMs)
+    signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]
   })
 }
 
@@ -259,16 +347,63 @@ async function scFetchWithRefresh(
   oauthToken: string,
   clientId: string,
   init: RequestInit = {},
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  opts?: { allowGuestFallback?: boolean; signal?: AbortSignal }
 ): Promise<Response> {
+  const allowGuestFallback = opts?.allowGuestFallback !== false
+  const signal = opts?.signal
   let cid = clientId || cachedClientId || (await discoverClientId(false))
-  let r = await scFetch(pathOrUrl, oauthToken, cid, init, timeoutMs)
-  if (r.status === 401 || r.status === 403) {
-    // Auto-refresh client_id once if SoundCloud rotated web client_id
+  let r = await scFetch(pathOrUrl, oauthToken, cid, init, timeoutMs, signal)
+  let refreshedClientId = false
+
+  // Hybrid 401 fallback: if OAuth token expired, auto-disable broken token, notify UI,
+  // and retry at most once in guest client_id mode (with at most 1 client_id refresh — never loops).
+  if (r.status === 401 && oauthToken && allowGuestFallback) {
+    const isAuthOnlyEndpoint = /\/me(?:\/|\?|$)|\/stream(?:\/|\?|$)/i.test(pathOrUrl)
+    if (!isAuthOnlyEndpoint) {
+      let guestRes = await scFetch(pathOrUrl, '', cid, init, timeoutMs, signal)
+      if ((guestRes.status === 401 || guestRes.status === 403) && !refreshedClientId) {
+        refreshedClientId = true
+        try {
+          cid = await discoverClientId(true)
+          guestRes = await scFetch(pathOrUrl, '', cid, init, timeoutMs, signal)
+        } catch {
+          /* keep guestRes */
+        }
+      }
+      if (guestRes.ok) {
+        handleExpiredOAuthToken()
+        return guestRes
+      }
+      return guestRes
+    } else {
+      refreshedClientId = true
+      try {
+        cid = await discoverClientId(true)
+        r = await scFetch(pathOrUrl, oauthToken, cid, init, timeoutMs, signal)
+        if (r.status === 401) {
+          handleExpiredOAuthToken()
+        }
+        return r
+      } catch {
+        handleExpiredOAuthToken()
+        return r
+      }
+    }
+  }
+
+  if ((r.status === 401 || r.status === 403) && !refreshedClientId) {
+    refreshedClientId = true
     try {
-      cachedClientId = ''
       cid = await discoverClientId(true)
-      r = await scFetch(pathOrUrl, oauthToken, cid, init, timeoutMs)
+      r = await scFetch(pathOrUrl, oauthToken, cid, init, timeoutMs, signal)
+      if (r.status === 401 && oauthToken && allowGuestFallback) {
+        const guestRes = await scFetch(pathOrUrl, '', cid, init, timeoutMs, signal)
+        if (guestRes.ok) {
+          handleExpiredOAuthToken()
+          return guestRes
+        }
+      }
     } catch {
       /* keep original response */
     }
@@ -276,10 +411,22 @@ async function scFetchWithRefresh(
   return r
 }
 
-async function scJson(pathOrUrl: string, oauthToken: string, clientId: string, init: RequestInit = {}): Promise<any> {
-  const r = await scFetchWithRefresh(pathOrUrl, oauthToken, clientId, init)
+async function scJson(
+  pathOrUrl: string,
+  oauthToken: string,
+  clientId: string,
+  init: RequestInit = {},
+  opts?: { allowGuestFallback?: boolean; signal?: AbortSignal; timeoutMs?: number }
+): Promise<any> {
+  const r = await scFetchWithRefresh(pathOrUrl, oauthToken, clientId, init, opts?.timeoutMs ?? 15000, opts)
   if (!r.ok) throw new Error(`SoundCloud API HTTP ${r.status}`)
-  return r.json()
+  const text = await r.text().catch(() => '')
+  if (!text.trim()) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error('SoundCloud API returned invalid JSON')
+  }
 }
 
 function mapCover(url?: string): string {
@@ -306,7 +453,7 @@ export function mapSoundCloudTrack(raw: any): Track | null {
 }
 
 async function fetchMe(oauthToken: string, clientId: string): Promise<{ uid: number; profile: SoundCloudProfile }> {
-  const j = await scJson('/me', oauthToken, clientId)
+  const j = await scJson('/me', oauthToken, clientId, {}, { allowGuestFallback: false })
   if (!j?.id) throw new Error('Не удалось получить профиль SoundCloud')
   const uid = Number(j.id)
   return {
@@ -321,10 +468,35 @@ async function fetchMe(oauthToken: string, clientId: string): Promise<{ uid: num
   }
 }
 
+function normalizeSoundCloudTokenInput(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^(?:OAuth|Bearer)\s+/i, '')
+    .replace(/^oauth_token=/i, '')
+    .replace(/^["'\s]+|["'\s]+$/g, '')
+}
+
+export async function loginSoundCloudWithToken(rawToken: string): Promise<SoundCloudStatus> {
+  const oauthToken = normalizeSoundCloudTokenInput(rawToken)
+  if (!oauthToken || oauthToken.length < 8) {
+    throw new Error('Введите корректный oauth_token SoundCloud')
+  }
+  const clientId = cachedClientId || (await discoverClientId(false))
+  let me: { uid: number; profile: SoundCloudProfile }
+  try {
+    me = await fetchMe(oauthToken, clientId)
+  } catch {
+    throw new Error('Токен SoundCloud недействителен или истёк (GET /me)')
+  }
+  saveAuth({ oauthToken, clientId: cachedClientId || clientId, uid: me.uid, profile: me.profile })
+  return getSoundCloudStatus()
+}
+
 export function initSoundCloudAuth(): void {
+  loadCachedClientIdFromDisk()
   auth = loadAuth()
   if (auth) {
-    cachedClientId = auth.clientId
+    if (auth.clientId) persistClientIdToDisk(auth.clientId)
     void fetchMe(auth.oauthToken, auth.clientId)
       .then(({ uid, profile }) => {
         if (auth) saveAuth({ ...auth, uid, profile })
@@ -334,7 +506,6 @@ export function initSoundCloudAuth(): void {
         const msg = String(err?.message || '')
         if (/HTTP (401|403)/.test(msg) && auth) {
           try {
-            cachedClientId = ''
             const freshClientId = await discoverClientId(true)
             if (auth) {
               const { uid, profile } = await fetchMe(auth.oauthToken, freshClientId)
@@ -349,6 +520,7 @@ export function initSoundCloudAuth(): void {
 }
 
 export function logoutSoundCloud(): void {
+  sessionExpired = false
   streamCache.clear()
   hlsBufferCache.clear()
   hlsAssemblyInFlight.clear()
@@ -368,7 +540,7 @@ export function getStoredSoundCloudCredentials(): CloudIntegrationRecord | null 
     // Store client_id in refreshToken column so cloud restore preserves both oauth_token & client_id
     refreshToken: auth.clientId,
     providerUserId: String(auth.uid),
-    providerUsername: auth.profile.name || auth.profile.username,
+    providerUsername: auth.profile.username || auth.profile.name,
     expiresAt: null
   }
 }
@@ -407,8 +579,9 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
   const captured = await new Promise<{ oauthToken: string; clientId: string }>((resolve, reject) => {
     let settled = false
     let foundToken = ''
-    let foundClientId = cachedClientId || ''
+    let foundClientId = cachedClientId || loadCachedClientIdFromDisk() || ''
     let clientIdFallbackTimer: ReturnType<typeof setTimeout> | undefined
+    const childWins = new Set<BrowserWindow>()
 
     const ses = scSession()
     const stealthPreload = join(__dirname, '../preload/scStealth.js')
@@ -462,6 +635,8 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
       }
     })
     win.webContents.on('did-create-window', (childWin) => {
+      childWins.add(childWin)
+      childWin.on('closed', () => childWins.delete(childWin))
       childWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       childWin.webContents.on('will-navigate', (event, url) => {
         if (!isSafeHttpUrl(url, { httpsOnly: true })) {
@@ -527,6 +702,16 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
         clearTimeout(clientIdFallbackTimer)
         clientIdFallbackTimer = undefined
       }
+      for (const cw of childWins) {
+        if (!cw.isDestroyed()) {
+          try {
+            cw.destroy()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      childWins.clear()
       try {
         ses.cookies.removeListener('changed', onCookieChanged)
       } catch {
@@ -602,7 +787,9 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
       if (!settled) done(() => reject(new Error('Окно входа SoundCloud закрыто')))
     })
 
-    void win.loadURL(SC_SIGNIN_URL, { userAgent: SC_UA })
+    void win.loadURL(SC_SIGNIN_URL, { userAgent: SC_UA }).catch(() => {
+      if (!settled) done(() => reject(new Error('Не удалось загрузить страницу входа SoundCloud')))
+    })
   })
 
   const { uid, profile } = await fetchMe(captured.oauthToken, captured.clientId)
@@ -610,21 +797,35 @@ export async function loginSoundCloud(parent: BrowserWindow | null): Promise<Sou
   return getSoundCloudStatus()
 }
 
-export async function fetchSoundCloudLikes(syncToDb = true): Promise<Track[]> {
+export async function fetchSoundCloudLikes(syncToDb = true, maxTracks = 500): Promise<Track[]> {
   if (!auth) throw new Error('Сначала войдите в SoundCloud')
-  const tracks: Track[] = []
-  let nextUrl: string | null = `${SC_API}/users/${auth.uid}/track_likes?limit=200&linked_partitioning=1`
-  let pages = 0
+  const byId = new Map<string, Track>()
+  const endpoints = [
+    `${SC_API}/me/likes/tracks?limit=100&linked_partitioning=1`,
+    `${SC_API}/users/${auth.uid}/track_likes?limit=200&linked_partitioning=1`
+  ]
 
-  while (nextUrl && pages < 5) {
-    pages++
-    const data = await scJson(nextUrl, auth.oauthToken, auth.clientId)
-    for (const entry of Array.isArray(data?.collection) ? data.collection : []) {
-      const t = mapSoundCloudTrack(entry?.track ?? entry)
-      if (t) tracks.push(t)
+  for (const startUrl of endpoints) {
+    let nextUrl: string | null = startUrl
+    let pages = 0
+    while (nextUrl && byId.size < maxTracks && pages < 8) {
+      pages++
+      try {
+        const data = await scJson(nextUrl, auth.oauthToken, auth.clientId)
+        for (const entry of Array.isArray(data?.collection) ? data.collection : []) {
+          if (byId.size >= maxTracks) break
+          const t = mapSoundCloudTrack(entry?.track ?? entry)
+          if (t && !byId.has(t.id)) byId.set(t.id, t)
+        }
+        nextUrl = typeof data?.next_href === 'string' && data.next_href ? data.next_href : null
+      } catch {
+        break
+      }
     }
-    nextUrl = typeof data?.next_href === 'string' && data.next_href ? data.next_href : null
+    if (byId.size > 0) break
   }
+
+  const tracks = [...byId.values()]
 
   if (syncToDb && tracks.length) {
     upsertTracks(tracks)
@@ -657,6 +858,21 @@ export async function fetchSoundCloudLikes(syncToDb = true): Promise<Track[]> {
   return hydrateTracks(tracks)
 }
 
+export async function fetchSoundCloudStreamFeed(limit = 40): Promise<Track[]> {
+  if (!auth) throw new Error('Сначала войдите в SoundCloud')
+  const safeLimit = Math.max(10, Math.min(80, limit))
+  const data = await scJson(`/stream?limit=${safeLimit}`, auth.oauthToken, auth.clientId)
+  const out = new Map<string, Track>()
+  for (const entry of Array.isArray(data?.collection) ? data.collection : []) {
+    if (out.size >= safeLimit) break
+    const rawTrack = entry?.track ?? (entry?.kind === 'track' ? entry : null)
+    if (!rawTrack || isSoundCloudPreviewOnly(rawTrack, 0)) continue
+    const t = mapSoundCloudTrack(rawTrack)
+    if (t && !out.has(t.id)) out.set(t.id, t)
+  }
+  return hydrateTracks([...out.values()])
+}
+
 export async function listSoundCloudPlaylists(): Promise<SoundCloudPlaylistItem[]> {
   if (!auth) return []
   const out: SoundCloudPlaylistItem[] = []
@@ -680,27 +896,93 @@ export async function listSoundCloudPlaylists(): Promise<SoundCloudPlaylistItem[
     })
   }
 
-  try {
-    const data = await scJson(
-      `/users/${auth.uid}/playlists_without_albums?limit=50&linked_partitioning=1`,
-      auth.oauthToken,
-      auth.clientId
-    )
-    for (const p of Array.isArray(data?.collection) ? data.collection : []) {
-      if (!p?.id) continue
-      const cover = mapCover(p.artwork_url || p.tracks?.[0]?.artwork_url)
-      out.push({
-        id: String(p.id),
-        title: String(p.title || 'Плейлист SoundCloud'),
-        cover,
-        count: Number(p.track_count ?? p.tracks?.length ?? 0)
-      })
+  out.push({
+    id: 'stream',
+    title: 'SoundCloud Stream',
+    cover: '',
+    count: 40,
+    isStream: true
+  })
+
+  const seenIds = new Set<string>(['likes', 'stream'])
+  const playlistEndpoints = [
+    '/me/playlists?limit=50&linked_partitioning=1',
+    `/users/${auth.uid}/playlists_without_albums?limit=50&linked_partitioning=1`
+  ]
+  for (const ep of playlistEndpoints) {
+    try {
+      const data = await scJson(ep, auth.oauthToken, auth.clientId)
+      const col = Array.isArray(data?.collection) ? data.collection : Array.isArray(data) ? data : []
+      for (const p of col) {
+        if (!p?.id) continue
+        const pid = String(p.id)
+        if (seenIds.has(pid)) continue
+        seenIds.add(pid)
+        const cover = mapCover(p.artwork_url || p.tracks?.[0]?.artwork_url)
+        out.push({
+          id: pid,
+          title: String(p.title || 'Плейлист SoundCloud'),
+          cover,
+          count: Number(p.track_count ?? p.tracks?.length ?? 0)
+        })
+      }
+      if (seenIds.size > 2) break
+    } catch {
+      /* try next endpoint */
     }
-  } catch {
-    /* ignore */
   }
 
   return out
+}
+
+export async function importSoundCloudLibrary(): Promise<ServiceImportSummary> {
+  if (!auth) throw new Error('Сначала войдите в SoundCloud')
+  const likedTracks = await fetchSoundCloudLikes(true, 500)
+  const playlists = (await listSoundCloudPlaylists()).filter((p) => !p.isLikes && !p.isStream).slice(0, 20)
+  const streamTracks = await fetchSoundCloudStreamFeed(35).catch(() => [] as Track[])
+  const existingBySource = new Map(listLocalPlaylists().map((p) => [p.sourceUrl, p]))
+
+  let playlistsCount = 0
+  for (const pl of playlists) {
+    try {
+      const tracks = await fetchSoundCloudPlaylistTracks(pl.id)
+      if (!tracks.length) continue
+      const sourceUrl = `https://soundcloud.com/playlists/${encodeURIComponent(pl.id)}`
+      if (!existingBySource.has(sourceUrl)) {
+        const created = saveLocalPlaylist(pl.title, tracks, sourceUrl, 'Импортировано из SoundCloud')
+        const cover = pl.cover || tracks[0]?.cover || ''
+        if (cover) {
+          updateLocalPlaylist(created.id, { title: created.title, description: created.description ?? '', cover })
+        }
+      }
+      playlistsCount++
+    } catch {
+      /* skip broken playlist */
+    }
+  }
+
+  if (streamTracks.length) {
+    const streamSource = 'https://soundcloud.com/stream'
+    const existingStream = existingBySource.get(streamSource)
+    if (!existingStream) {
+      const created = saveLocalPlaylist(
+        'SoundCloud Stream',
+        streamTracks,
+        streamSource,
+        'Лента подписок SoundCloud'
+      )
+      const cover = streamTracks[0]?.cover || ''
+      if (cover) {
+        updateLocalPlaylist(created.id, { title: created.title, description: created.description ?? '', cover })
+      }
+    }
+  }
+
+  return {
+    likedCount: likedTracks.length,
+    playlistsCount,
+    streamCount: streamTracks.length
+  }
 }
 
 async function fetchSoundCloudTracksByIdsWithCreds(
@@ -955,6 +1237,7 @@ export async function importSoundCloudUrl(
 export async function fetchSoundCloudPlaylistTracks(playlistId: string): Promise<Track[]> {
   if (!auth) throw new Error('Сначала войдите в SoundCloud')
   if (playlistId === 'likes') return fetchSoundCloudLikes(true)
+  if (playlistId === 'stream') return fetchSoundCloudStreamFeed(40)
 
   const pl = await scJson(`/playlists/${encodeURIComponent(playlistId)}`, auth.oauthToken, auth.clientId)
   const rawTracks: any[] = Array.isArray(pl?.tracks) ? pl.tracks : []
@@ -1027,8 +1310,10 @@ export async function searchSoundCloudTracks(
   artist: string,
   title: string,
   limit = 5,
-  expectedDurationSec = 0
+  expectedDurationSec = 0,
+  signal?: AbortSignal
 ): Promise<Track[]> {
+  if (signal?.aborted) return []
   const q = `${artist} ${title}`.trim()
   if (!q) return []
   const safeLimit = Math.max(1, Math.min(15, limit))
@@ -1038,7 +1323,9 @@ export async function searchSoundCloudTracks(
     const data = await scJson(
       `/search/tracks?q=${encodeURIComponent(q)}&limit=${Math.min(30, Math.max(20, safeLimit * 3))}`,
       oauthToken,
-      clientId
+      clientId,
+      {},
+      { signal, timeoutMs: 6000 }
     )
     const items: any[] = Array.isArray(data?.collection) ? data.collection : []
     return items
@@ -1450,13 +1737,18 @@ export async function resolveSoundCloudStream(
   trackId: string,
   forceFresh = false,
   expectedDurationSec = 0,
-  opts?: { allowFmp4?: boolean }
+  opts?: { allowFmp4?: boolean; progressiveOnly?: boolean; signal?: AbortSignal }
 ): Promise<{ url: string; protocol: 'progressive' | 'hls'; mimeType: string; durationSec: number; isFmp4: boolean }> {
   const allowFmp4 = opts?.allowFmp4 !== false
+  const progressiveOnly = Boolean(opts?.progressiveOnly)
+  const signal = opts?.signal
 
   if (!forceFresh) {
     const hit = streamCache.get(trackId)
     if (hit && hit.exp > Date.now()) {
+      if (progressiveOnly && hit.protocol !== 'progressive') {
+        throw new Error('SOUNDCLOUD_FMP4_ONLY')
+      }
       if (!allowFmp4 && hit.isFmp4) {
         throw new Error('SOUNDCLOUD_FMP4_ONLY')
       }
@@ -1475,8 +1767,8 @@ export async function resolveSoundCloudStream(
   const oauthToken = auth?.oauthToken ?? ''
   const clientId = auth?.clientId || cachedClientId || (await discoverClientId(false))
 
-  const data = await scJson(`/tracks/${encodeURIComponent(trackId)}`, oauthToken, clientId)
-  if (isSoundCloudPreviewOnly(data, expectedDurationSec)) {
+  const data = await scJson(`/tracks/${encodeURIComponent(trackId)}`, oauthToken, clientId, {}, { signal, timeoutMs: 8000 })
+  if (!data || typeof data !== 'object' || isSoundCloudPreviewOnly(data, expectedDurationSec)) {
     throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
   }
   const durationSec = Math.round(Number(data?.duration ?? 0) / 1000)
@@ -1534,6 +1826,10 @@ export async function resolveSoundCloudStream(
       /audio\/ogg/i.test(String(tr?.format?.mime_type || ''))
   )
 
+  if (progressiveOnly && !progressiveMp3 && !progressiveOther) {
+    throw new Error('SOUNDCLOUD_FMP4_ONLY')
+  }
+
   const mp3Choice = progressiveMp3 ?? progressiveOther ?? hlsMp3
   if (!mp3Choice && !allowFmp4) {
     if (hlsAac || hlsOgg) {
@@ -1542,8 +1838,8 @@ export async function resolveSoundCloudStream(
     throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
   }
 
-  const chosen = mp3Choice ?? hlsAac ?? hlsOgg
-  if (!chosen) throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
+  const chosen = progressiveOnly ? (progressiveMp3 ?? progressiveOther) : (mp3Choice ?? hlsAac ?? hlsOgg)
+  if (!chosen || typeof chosen.url !== 'string') throw new Error('SOUNDCLOUD_PREVIEW_ONLY')
 
   const rawMime = String(chosen?.format?.mime_type || '').toLowerCase()
   const mimeType = rawMime.includes('audio/mp4')
@@ -1551,21 +1847,22 @@ export async function resolveSoundCloudStream(
     : rawMime.includes('audio/ogg')
       ? 'audio/ogg'
       : 'audio/mpeg'
-  const isFmp4 = chosen.format.protocol === 'hls' && mimeType === 'audio/mp4'
+  const chosenProto = String(chosen?.format?.protocol || '').toLowerCase()
+  const isFmp4 = chosenProto === 'hls' && mimeType === 'audio/mp4'
 
   const trackAuth = typeof data?.track_authorization === 'string' ? data.track_authorization : ''
   const transUrl = new URL(chosen.url)
   if (trackAuth) transUrl.searchParams.set('track_authorization', trackAuth)
-  const streamMeta = await scJson(transUrl.toString(), oauthToken, clientId)
+  const streamMeta = await scJson(transUrl.toString(), oauthToken, clientId, {}, { signal, timeoutMs: 8000 })
   if (!streamMeta?.url) throw new Error('UNAVAILABLE')
 
   const entry = {
     url: String(streamMeta.url),
-    protocol: (chosen.format.protocol === 'progressive' ? 'progressive' : 'hls') as 'progressive' | 'hls',
+    protocol: (chosenProto === 'progressive' ? 'progressive' : 'hls') as 'progressive' | 'hls',
     mimeType,
     durationSec,
     isFmp4,
-    exp: Date.now() + 14 * 60 * 1000
+    exp: Date.now() + 20 * 60 * 1000
   }
   streamCache.set(trackId, entry)
   return {
@@ -1583,20 +1880,25 @@ export async function fetchSoundCloudStreamResponse(
   forceFresh = false,
   externalSignal?: AbortSignal,
   expectedDurationSec = 0,
-  opts?: { allowFmp4?: boolean }
+  opts?: { allowFmp4?: boolean; progressiveOnly?: boolean }
 ): Promise<Response> {
   const allowFmp4 = opts?.allowFmp4 !== false
+  const progressiveOnly = Boolean(opts?.progressiveOnly)
 
   if (forceFresh) {
     invalidateSoundCloudUrl(trackId)
-  } else {
+  } else if (!progressiveOnly) {
     const bufHit = hlsBufferCache.get(trackId)
     if (bufHit && bufHit.exp > Date.now() && (allowFmp4 || !bufHit.isFmp4)) {
       return serveBufferWithRange(bufHit.buf, bufHit.mimeType, rangeHeader)
     }
   }
 
-  const resolved = await resolveSoundCloudStream(trackId, forceFresh, expectedDurationSec, { allowFmp4 })
+  const resolved = await resolveSoundCloudStream(trackId, forceFresh, expectedDurationSec, {
+    allowFmp4,
+    progressiveOnly,
+    signal: externalSignal
+  })
   const { url, protocol, mimeType, durationSec, isFmp4 } = resolved
   if (!isSafeHttpUrl(url, { httpsOnly: true })) {
     throw new Error('Blocked unsafe SoundCloud stream URL')
@@ -1616,7 +1918,7 @@ export async function fetchSoundCloudStreamResponse(
     })
     if ((res.status === 401 || res.status === 403) && !forceFresh) {
       void res.body?.cancel().catch(() => undefined)
-      cachedClientId = ''
+      clearCachedClientId()
       invalidateSoundCloudUrl(trackId)
       return fetchSoundCloudStreamResponse(trackId, rangeHeader, true, externalSignal, expectedDurationSec, opts)
     }
@@ -1645,7 +1947,7 @@ export async function fetchSoundCloudStreamResponse(
       })
       if (!m3u8Res.ok) {
         if (m3u8Res.status === 401 || m3u8Res.status === 403) {
-          cachedClientId = ''
+          clearCachedClientId()
           streamCache.delete(trackId)
         }
         throw new Error(`SoundCloud HLS HTTP ${m3u8Res.status}`)
@@ -1740,7 +2042,7 @@ export async function fetchSoundCloudStreamResponse(
     return serveBufferWithRange(assembled.buf, assembled.mimeType, rangeHeader)
   } catch (err) {
     if (!forceFresh && err instanceof Error && /HTTP (401|403)/.test(err.message)) {
-      cachedClientId = ''
+      clearCachedClientId()
       invalidateSoundCloudUrl(trackId)
       return fetchSoundCloudStreamResponse(trackId, rangeHeader, true, externalSignal, expectedDurationSec, opts)
     }

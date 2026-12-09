@@ -157,6 +157,10 @@ function TopProfileMenuPopover({
     soundcloudBusy,
     loginSoundCloud,
     logoutSoundCloud,
+    youtube,
+    youtubeBusy,
+    loginYouTubeMusic,
+    logoutYouTubeMusic,
     updateStatus,
     installUpdate
   } = useStore(
@@ -183,6 +187,10 @@ function TopProfileMenuPopover({
       soundcloudBusy: s.soundcloudBusy,
       loginSoundCloud: s.loginSoundCloud,
       logoutSoundCloud: s.logoutSoundCloud,
+      youtube: s.youtube,
+      youtubeBusy: s.youtubeBusy,
+      loginYouTubeMusic: s.loginYouTubeMusic,
+      logoutYouTubeMusic: s.logoutYouTubeMusic,
       updateStatus: s.updateStatus,
       installUpdate: s.installUpdate
     }))
@@ -484,7 +492,7 @@ function TopProfileMenuPopover({
               )}
               <div className="min-w-0">
                 <div className="text-[11.5px] font-semibold text-white truncate">
-                  {soundcloud.profile?.name ?? 'SoundCloud'}
+                  @{soundcloud.profile?.username ?? soundcloud.profile?.name ?? 'SoundCloud'}
                 </div>
                 <div className="text-[10px] text-[#FF7733] truncate">SoundCloud подключён</div>
               </div>
@@ -503,21 +511,63 @@ function TopProfileMenuPopover({
             type="button"
             onClick={() => {
               onClose()
-              if (servicesUnlocked) void loginSoundCloud()
-              else setUnlockModalOpen(true)
+              void loginSoundCloud()
             }}
             disabled={soundcloudBusy}
             className="bg-[#FF5500]/90 hover:bg-[#FF661A] disabled:opacity-60 text-white rounded-xl px-2.5 py-1.5 flex items-center justify-center gap-1.5 font-bold text-xs active:scale-[0.98] transition-all"
           >
-            {soundcloudBusy ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : servicesUnlocked ? (
-              <LogIn size={13} />
-            ) : (
-              <Lock size={12} />
-            )}
+            {soundcloudBusy ? <Loader2 size={13} className="animate-spin" /> : <LogIn size={13} />}
             <span className="truncate">
-              {soundcloudBusy ? 'Вход в SoundCloud…' : servicesUnlocked ? 'Войти через SoundCloud' : 'SoundCloud · Открыть'}
+              {soundcloudBusy ? 'Вход в SoundCloud…' : 'SoundCloud · Войти (гостевой активен)'}
+            </span>
+          </button>
+        )}
+
+        {youtube.connected ? (
+          <div className="rounded-xl bg-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2 border border-[#FF0033]/30">
+            <div className="flex items-center gap-2 min-w-0">
+              {youtube.profile?.avatar ? (
+                <img
+                  src={youtube.profile.avatar}
+                  alt="YouTube Music"
+                  className="w-6 h-6 rounded-full object-cover shrink-0"
+                  loading="lazy"
+                  decoding="async"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-[#FF0033] text-white font-bold text-[10px] flex items-center justify-center shrink-0">
+                  YT
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-semibold text-white truncate">
+                  {youtube.profile?.name ?? 'YouTube Music'}
+                </div>
+                <div className="text-[10px] text-[#FF5577] truncate">YouTube Music подключён</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void logoutYouTubeMusic()}
+              className="text-zinc-400 hover:text-rose-400 p-1 rounded-lg hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              title="Выйти из YouTube Music"
+            >
+              <LogOut size={13} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              void loginYouTubeMusic()
+            }}
+            disabled={youtubeBusy}
+            className="bg-[#FF0033]/90 hover:bg-[#ff1a47] disabled:opacity-60 text-white rounded-xl px-2.5 py-1.5 flex items-center justify-center gap-1.5 font-bold text-xs active:scale-[0.98] transition-all"
+          >
+            {youtubeBusy ? <Loader2 size={13} className="animate-spin" /> : <LogIn size={13} />}
+            <span className="truncate">
+              {youtubeBusy ? 'Вход в YouTube Music…' : 'Войти в YouTube Music'}
             </span>
           </button>
         )}
@@ -886,8 +936,19 @@ export function TitleBar() {
 }
 
 export function JamPanel() {
-  const { jam, jamOpen, toggleJamPanel, createJamRoom, joinJamRoom, leaveJamRoom, yandex, spotify, notify } =
-    useStore()
+  const { jam, jamOpen, toggleJamPanel, createJamRoom, joinJamRoom, leaveJamRoom, yandex, spotify, notify } = useStore(
+    useShallow((s) => ({
+      jam: s.jam,
+      jamOpen: s.jamOpen,
+      toggleJamPanel: s.toggleJamPanel,
+      createJamRoom: s.createJamRoom,
+      joinJamRoom: s.joinJamRoom,
+      leaveJamRoom: s.leaveJamRoom,
+      yandex: s.yandex,
+      spotify: s.spotify,
+      notify: s.notify
+    }))
+  )
   const defaultNick = yandex.profile?.name || spotify.profile?.name || ''
   const [nick, setNick] = useState(defaultNick)
   const [codeInput, setCodeInput] = useState('')
@@ -1525,7 +1586,15 @@ function SupportModal({ onClose }: { onClose: () => void }) {
 }
 
 function CreatePlaylistModal({ onClose }: { onClose: () => void }) {
-  const { current, liked, localPlaylists, createLocalPlaylist, setView } = useStore()
+  const { current, liked, localPlaylists, createLocalPlaylist, setView } = useStore(
+    useShallow((s) => ({
+      current: s.current,
+      liked: s.liked,
+      localPlaylists: s.localPlaylists,
+      createLocalPlaylist: s.createLocalPlaylist,
+      setView: s.setView
+    }))
+  )
   const [title, setTitle] = useState(() => `Мой плейлист #${localPlaylists.length + 1}`)
   const [allLibraryTracks, setAllLibraryTracks] = useState<Track[]>([])
   const [searchQuery, setSearchQuery] = useState('')
@@ -1858,7 +1927,17 @@ function CreateMenuPopover({
   onClose: () => void
   onOpenPlaylistModal: () => void
 }) {
-  const { current, recentRadios, setView, setDjAlbumModalOpen, openTrackRadio, openRecentRadio, notify } = useStore()
+  const { current, recentRadios, setView, setDjAlbumModalOpen, openTrackRadio, openRecentRadio, notify } = useStore(
+    useShallow((s) => ({
+      current: s.current,
+      recentRadios: s.recentRadios,
+      setView: s.setView,
+      setDjAlbumModalOpen: s.setDjAlbumModalOpen,
+      openTrackRadio: s.openTrackRadio,
+      openRecentRadio: s.openRecentRadio,
+      notify: s.notify
+    }))
+  )
   const popoverRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({ left: 276, top: 88, ready: false })
 
@@ -2010,7 +2089,13 @@ function ArtistSidebarContextMenu({
   anchor: { x: number; y: number }
   onClose: () => void
 }) {
-  const { playFollowedArtist, unfollowArtistById, openArtistRadio } = useStore()
+  const { playFollowedArtist, unfollowArtistById, openArtistRadio } = useStore(
+    useShallow((s) => ({
+      playFollowedArtist: s.playFollowedArtist,
+      unfollowArtistById: s.unfollowArtistById,
+      openArtistRadio: s.openArtistRadio
+    }))
+  )
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
     left: anchor.x,
@@ -2821,7 +2906,25 @@ export function TrackContextMenu({
     suggestTrackToJamQueue,
     download,
     deleteOfflineTrack
-  } = useStore()
+  } = useStore(
+    useShallow((s) => ({
+      liked: s.liked,
+      cached: s.cached,
+      offlineKeys: s.offlineKeys,
+      social: s.social,
+      addToWaveFlow: s.addToWaveFlow,
+      tuneWaveByTrack: s.tuneWaveByTrack,
+      playOriginalUncensored: s.playOriginalUncensored,
+      openTrackRadio: s.openTrackRadio,
+      openArtistPage: s.openArtistPage,
+      toggleLike: s.toggleLike,
+      dislikeTrack: s.dislikeTrack,
+      addTrackToSharedPlaylist: s.addTrackToSharedPlaylist,
+      suggestTrackToJamQueue: s.suggestTrackToJamQueue,
+      download: s.download,
+      deleteOfflineTrack: s.deleteOfflineTrack
+    }))
+  )
   const isLiked = liked.has(track.id)
   const offlineKey = getOfflineTrackKey(track)
   const isCached = track.source === 'local' || cached.has(track.id) || offlineKeys.has(offlineKey)
@@ -3364,7 +3467,18 @@ export function Visualizer() {
 }
 
 function EqPanel({ onClose }: { onClose: () => void }) {
-  const { eq, eqEnabled, setEqEnabled, setEq, crossfade, setCrossfade, settings, updateSettings } = useStore()
+  const { eq, eqEnabled, setEqEnabled, setEq, crossfade, setCrossfade, settings, updateSettings } = useStore(
+    useShallow((s) => ({
+      eq: s.eq,
+      eqEnabled: s.eqEnabled,
+      setEqEnabled: s.setEqEnabled,
+      setEq: s.setEq,
+      crossfade: s.crossfade,
+      setCrossfade: s.setCrossfade,
+      settings: s.settings,
+      updateSettings: s.updateSettings
+    }))
+  )
   const levels: { id: AutoGainLevel; label: string }[] = [
     { id: 'quiet', label: 'Тихий' },
     { id: 'standard', label: 'Стандарт' },
@@ -3479,7 +3593,13 @@ function EqPanel({ onClose }: { onClose: () => void }) {
 }
 
 function EffectsPanel({ onClose }: { onClose: () => void }) {
-  const { audioEffects, setAudioEffect, resetAudioEffects } = useStore()
+  const { audioEffects, setAudioEffect, resetAudioEffects } = useStore(
+    useShallow((s) => ({
+      audioEffects: s.audioEffects,
+      setAudioEffect: s.setAudioEffect,
+      resetAudioEffects: s.resetAudioEffects
+    }))
+  )
   const anyActive = audioEffects.slowedReverb || audioEffects.nightcore || audioEffects.audio8d
 
   const items: {
@@ -3566,7 +3686,14 @@ function EffectsPanel({ onClose }: { onClose: () => void }) {
 }
 
 export function LyricsView({ ambient }: { ambient: [string, string] }) {
-  const { current, progress, seek, toggleLyrics } = useStore()
+  const { current, progress, seek, toggleLyrics } = useStore(
+    useShallow((s) => ({
+      current: s.current,
+      progress: s.progress,
+      seek: s.seek,
+      toggleLyrics: s.toggleLyrics
+    }))
+  )
   const [data, setData] = useState<LyricsData | null>(null)
   const [loading, setLoading] = useState(false)
   const activeRef = useRef<HTMLButtonElement>(null)
@@ -3764,7 +3891,12 @@ export function CompactPlayer({ ambient }: { ambient: [string, string] }) {
 }
 
 function SleepTimerPanel({ onClose }: { onClose: () => void }) {
-  const { sleepTimer, setSleepTimer } = useStore()
+  const { sleepTimer, setSleepTimer } = useStore(
+    useShallow((s) => ({
+      sleepTimer: s.sleepTimer,
+      setSleepTimer: s.setSleepTimer
+    }))
+  )
   const options: { id: 'off' | 15 | 30 | 60 | 'trackEnd'; label: string }[] = [
     { id: 15, label: '15 минут' },
     { id: 30, label: '30 минут' },

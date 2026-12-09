@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { execFile } from 'child_process'
+import { execFile, type ChildProcess } from 'child_process'
 import { existsSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import type { Track } from '../shared/types'
@@ -16,6 +16,28 @@ import {
 } from './trackResolver'
 import { db, getTrack } from './db'
 import { isPathInsideDir, isSafeHttpUrl, sanitizeFileBase } from './security'
+import { ensureTempYtDlpCookiesFile } from './youtubeMusicAuth'
+import { resolveInnerTubeAudioUrl, searchInnerTubeSongsFast } from './youtubeMusicApi'
+
+const activeYtDlpProcesses = new Set<ChildProcess>()
+
+function killChildSafe(child: ChildProcess): void {
+  try {
+    if (!child.killed) {
+      child.kill('SIGTERM')
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Immediately terminates all in-flight yt-dlp.exe child processes (called on app quit). */
+export function killAllYtDlpProcesses(): void {
+  for (const child of activeYtDlpProcesses) {
+    killChildSafe(child)
+  }
+  activeYtDlpProcesses.clear()
+}
 
 export function binPath(): string {
   return app.isPackaged
@@ -29,18 +51,65 @@ export function cacheDir(): string {
   return d
 }
 
-export function runYtDlp(args: string[], timeoutMs = 180000): Promise<string> {
+export function runYtDlp(args: string[], timeoutMs = 180000, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' }))
+  }
   return new Promise((resolve, reject) => {
-    execFile(
+    let settled = false
+    const child = execFile(
       binPath(),
       args,
       { maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: timeoutMs },
-      (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+      (err, stdout, stderr) => {
+        activeYtDlpProcesses.delete(child)
+        signal?.removeEventListener('abort', onAbort)
+        if (settled) return
+        settled = true
+        if (signal?.aborted) {
+          reject(Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' }))
+          return
+        }
+        if (err) reject(new Error(stderr || err.message))
+        else resolve(stdout)
+      }
     )
+    activeYtDlpProcesses.add(child)
+
+    const onAbort = (): void => {
+      activeYtDlpProcesses.delete(child)
+      killChildSafe(child)
+      if (!settled) {
+        settled = true
+        reject(Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' }))
+      }
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-const run = runYtDlp
+/**
+ * Executes `yt-dlp`, automatically attaching `--cookies <tempFile>` when the user is signed in
+ * to YouTube Music (prevents `Sign in to confirm you're not a bot` / `LOGIN_REQUIRED` under VPN).
+ * If the cookie-authenticated attempt fails (e.g. expired cookies), safely retries once without `--cookies`.
+ * Never retries if aborted via `signal`.
+ */
+async function run(args: string[], timeoutMs = 180000, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
+  }
+  const cookiesPath = ensureTempYtDlpCookiesFile()
+  if (!cookiesPath) {
+    return runYtDlp(args, timeoutMs, signal)
+  }
+  try {
+    return await runYtDlp(['--cookies', cookiesPath, ...args], timeoutMs, signal)
+  } catch (err) {
+    if (signal?.aborted) throw err
+    // Expired or rejected cookies must never break unauthenticated playback — retry cleanly without --cookies
+    return runYtDlp(args, timeoutMs, signal)
+  }
+}
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export async function searchYoutube(q: string): Promise<Track[]> {
@@ -107,9 +176,14 @@ export function invalidateUrl(id: string): void {
   }
 }
 
-async function fetchYtSearchCandidates(searchExpr: string): Promise<YtCandidate[]> {
+async function fetchYtSearchCandidates(searchExpr: string, signal?: AbortSignal): Promise<YtCandidate[]> {
+  if (signal?.aborted) return []
   try {
-    const metadata = await run(['--flat-playlist', '-J', '--no-warnings', '--', searchExpr], 22000)
+    const metadata = await run(
+      ['--flat-playlist', '-J', '--no-warnings', '--socket-timeout', '5', '--extractor-retries', '1', '--', searchExpr],
+      14000,
+      signal
+    )
     const entries = JSON.parse(metadata).entries ?? []
     return entries
       .filter((e: any) => YT_ID_RE.test(e?.id ?? ''))
@@ -125,7 +199,12 @@ async function fetchYtSearchCandidates(searchExpr: string): Promise<YtCandidate[
   }
 }
 
-async function findYoutubeCandidateUrls(t: Track, preferOriginal: boolean): Promise<string[]> {
+async function findYoutubeCandidateUrls(
+  t: Track,
+  preferOriginal: boolean,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (signal?.aborted) return []
   const cleanArtist = cleanQueryPart(
     String(t.artist || '')
       .split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|×|;)\s*/i)[0] || t.artist
@@ -139,24 +218,38 @@ async function findYoutubeCandidateUrls(t: Track, preferOriginal: boolean): Prom
     duration: t.duration
   }
 
-  // Stage 1: direct "Artist - Title" search (surfaces YouTube Music Topic + Official Audio + Official Video)
+  // Stage 0 (FAST HTTP ~180ms, zero yt-dlp.exe): YouTube Music InnerTube song search
+  const innerTubeHits = await searchInnerTubeSongsFast(
+    cleanArtist || t.artist,
+    cleanTitle,
+    t.duration,
+    signal,
+    preferOriginal || true
+  ).catch(() => [] as Track[])
+  if (signal?.aborted) return []
+  if (innerTubeHits.length > 0) {
+    const validIds = innerTubeHits
+      .map((hit) => String(hit.ref || '').trim())
+      .filter((vid) => YT_ID_RE.test(vid))
+      .slice(0, 3)
+    if (validIds.length > 0) {
+      return validIds.map((vid) => `https://www.youtube.com/watch?v=${vid}`)
+    }
+  }
+
+  // Stage 1: direct "Artist - Title" search via yt-dlp (only when InnerTube search returned nothing)
   const primaryQuery = cleanArtist ? `${cleanArtist} - ${cleanTitle}` : cleanTitle
   const byId = new Map<string, YtCandidate>()
-  const firstBatch = await fetchYtSearchCandidates(`ytsearch8:${primaryQuery}`)
+  const firstBatch = await fetchYtSearchCandidates(`ytsearch6:${primaryQuery}`, signal)
+  if (signal?.aborted) return []
   for (const c of firstBatch) byId.set(c.id, c)
 
   let matches = matchTracks([...byId.values()], matchExpected, true, { preferUncensored: true })
 
-  // Check if we already have a strong Topic / ±12s studio match
-  const topMatch = matches[0]
-  const hasStrongStudioMatch =
-    Boolean(topMatch) &&
-    ((t.duration > 0 && topMatch.duration > 0 && Math.abs(topMatch.duration - t.duration) <= 12) ||
-      /\s+-\s+Topic$/i.test(topMatch.artist))
-
-  // Stage 2: targeted studio/official audio search if Stage 1 had no strong ±12s/Topic match
-  if (!hasStrongStudioMatch) {
-    const secondBatch = await fetchYtSearchCandidates(`ytsearch5:${primaryQuery} official audio`)
+  // Only trigger Stage 2 if Stage 1 yielded NO confident match at all (avoids slow 2-stage restart!)
+  if (matches.length === 0 && !signal?.aborted) {
+    const secondBatch = await fetchYtSearchCandidates(`ytsearch4:${primaryQuery} official audio`, signal)
+    if (signal?.aborted) return []
     for (const c of secondBatch) {
       if (!byId.has(c.id)) byId.set(c.id, c)
     }
@@ -182,14 +275,40 @@ async function findYoutubeCandidateUrls(t: Track, preferOriginal: boolean): Prom
 
   return matches
     .filter((m) => !(t.duration > 45 && m.duration > 0 && m.duration < 25))
-    .slice(0, 4)
+    .slice(0, 3)
     .map((m) => `https://www.youtube.com/watch?v=${m.id}`)
 }
 
-async function extractDirectAudioUrl(streamTarget: string): Promise<string | null> {
+async function extractDirectAudioUrl(streamTarget: string, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null
+  // Fast native HTTP InnerTube /player attempt (~200ms, zero yt-dlp.exe) when streamTarget has a videoId
+  const vidMatch = streamTarget.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/)
+  if (vidMatch?.[1]) {
+    const native = await resolveInnerTubeAudioUrl(vidMatch[1], signal).catch(() => null)
+    if (native?.url && isSafeHttpUrl(native.url, { httpsOnly: true })) {
+      return native.url
+    }
+    if (signal?.aborted) return null
+  }
+
   const out = await run(
-    ['-f', 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio', '-g', '--no-playlist', '--no-warnings', '--', streamTarget],
-    25000
+    [
+      '-f',
+      'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
+      '-g',
+      '--no-playlist',
+      '--no-warnings',
+      '--socket-timeout',
+      '5',
+      '--extractor-retries',
+      '1',
+      '--retries',
+      '1',
+      '--',
+      streamTarget
+    ],
+    18000,
+    signal
   )
   const url = out
     .split(/\r?\n/)
@@ -201,10 +320,14 @@ async function extractDirectAudioUrl(streamTarget: string): Promise<string | nul
 
 export async function resolveStreamUrl(
   t: Track,
-  opts?: { forceFresh?: boolean; preferOriginal?: boolean }
+  opts?: { forceFresh?: boolean; preferOriginal?: boolean; signal?: AbortSignal; hintVideoIds?: string[] }
 ): Promise<string> {
   const forceFresh = Boolean(opts?.forceFresh)
   const preferOriginal = Boolean(opts?.preferOriginal)
+  const signal = opts?.signal
+  if (signal?.aborted) {
+    throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
+  }
   const cacheId = preferOriginal ? `${t.id}:orig` : t.id
   const baseTrackKey = makeTrackKey(t.artist, preferOriginal ? stripCensoredTagsForSearch(t.title) || t.title : t.title, t.duration)
   const trackKey = preferOriginal ? `${baseTrackKey}::orig` : baseTrackKey
@@ -221,19 +344,21 @@ export async function resolveStreamUrl(
   const triedTargets = new Set<string>()
   const tryTargets = async (targets: string[]): Promise<string | null> => {
     for (const streamTarget of targets) {
+      if (signal?.aborted) return null
       if (triedTargets.has(streamTarget)) continue
       triedTargets.add(streamTarget)
       try {
-        const url = await extractDirectAudioUrl(streamTarget)
+        const url = await extractDirectAudioUrl(streamTarget, signal)
         if (!url) continue
         const vidMatch = streamTarget.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/)
         if (vidMatch?.[1]) {
           cacheResolverResult(trackKey, `yt:${vidMatch[1]}`, url)
         }
-        if (urlCache.size >= 256) urlCache.delete(urlCache.keys().next().value!)
-        urlCache.set(cacheId, { url, exp: Date.now() + 15 * 60 * 1000 })
+        if (urlCache.size >= 384) urlCache.delete(urlCache.keys().next().value!)
+        urlCache.set(cacheId, { url, exp: Date.now() + 20 * 60 * 1000 })
         return url
       } catch (err) {
+        if (signal?.aborted) return null
         // Fast handoff to SoundCloud / next provider if YouTube gates this IP for sign-in
         const msg = err instanceof Error ? err.message : String(err || '')
         if (/sign in to confirm|not a bot/i.test(msg)) {
@@ -245,10 +370,23 @@ export async function resolveStreamUrl(
     return null
   }
 
+  // 0. Caller-supplied videoId hints (already found via fast InnerTube search)
+  if (opts?.hintVideoIds?.length) {
+    const hintUrls = opts.hintVideoIds
+      .filter((vid) => YT_ID_RE.test(vid))
+      .map((vid) => `https://www.youtube.com/watch?v=${vid}`)
+    if (hintUrls.length) {
+      const hintUrl = await tryTargets(hintUrls)
+      if (hintUrl) return hintUrl
+      if (signal?.aborted) throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
+    }
+  }
+
   // 1. Direct YouTube track ID (unless user explicitly requested re-resolving original)
   if (t.source === 'youtube' && !preferOriginal && YT_ID_RE.test(t.ref)) {
     const directUrl = await tryTargets([`https://www.youtube.com/watch?v=${String(t.ref).trim()}`])
     if (directUrl) return directUrl
+    if (signal?.aborted) throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
   }
 
   // 2. Cached YouTube video ID from TrackResolverCache (fast path; automatically falls through to fresh search if stale/blocked)
@@ -259,13 +397,15 @@ export async function resolveStreamUrl(
       if (YT_ID_RE.test(vid)) {
         const cachedUrl = await tryTargets([`https://www.youtube.com/watch?v=${vid}`])
         if (cachedUrl) return cachedUrl
+        if (signal?.aborted) throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
         invalidateResolverCache(trackKey)
       }
     }
   }
 
-  // 3. Fresh multi-stage YouTube Music / Topic search (never negatively caches failures)
-  const searchTargets = await findYoutubeCandidateUrls(t, preferOriginal)
+  // 3. Fast InnerTube -> yt-dlp search fallback (never negatively caches failures)
+  const searchTargets = await findYoutubeCandidateUrls(t, preferOriginal, signal)
+  if (signal?.aborted) throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
   if (!searchTargets.length) throw new Error('resolver: empty search')
 
   const resolved = await tryTargets(searchTargets)

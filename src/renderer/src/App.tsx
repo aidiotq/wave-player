@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Ban, Mic, RotateCcw, SkipForward, Sparkles, Square, X } from 'lucide-react'
+import { Ban, Mic, Play, RotateCcw, SkipForward, Smartphone, Sparkles, Square, X } from 'lucide-react'
 import { extractAmbientColors } from './ambient'
 import { AgentAvatar } from './agent/AgentAvatar'
 import { AgentWaveDrawer } from './agent/AgentWaveDrawer'
@@ -31,6 +31,9 @@ export default function App() {
   const djChatOpen = useStore((s) => s.djChatOpen)
   const agentBusState = useSyncExternalStore(subscribeAgentState, getAgentStateSnapshot, getAgentStateSnapshot)
   const dislikePrompt = useStore((s) => s.dislikePrompt)
+  const remoteHandoff = useStore((s) => s.social.remoteHandoff)
+  const acceptRemoteHandoff = useStore((s) => s.acceptRemoteHandoff)
+  const dismissRemoteHandoff = useStore((s) => s.dismissRemoteHandoff)
   const blacklistDislikedArtist = useStore((s) => s.blacklistDislikedArtist)
   const undoDislikeTrack = useStore((s) => s.undoDislikeTrack)
   const dismissDislikePrompt = useStore((s) => s.dismissDislikePrompt)
@@ -391,6 +394,49 @@ export default function App() {
               title="Закрыть"
             >
               <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {remoteHandoff && !djSpeaking && !dislikePrompt && (
+        <div className="wave-glass-modal fixed bottom-[104px] left-1/2 -translate-x-1/2 max-w-xl w-[92vw] sm:w-auto bg-zinc-900/94 backdrop-blur-2xl border border-emerald-400/45 text-white px-4 py-2.5 rounded-2xl shadow-2xl z-50 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
+              <Smartphone size={17} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                <span>
+                  {remoteHandoff.platform === 'android'
+                    ? 'Продолжить с Android'
+                    : `Продолжить с ${remoteHandoff.deviceName}`}
+                </span>
+                <span className="text-zinc-400">
+                  · {Math.floor(Math.max(0, remoteHandoff.positionSec) / 60)}:
+                  {String(Math.floor(Math.max(0, remoteHandoff.positionSec) % 60)).padStart(2, '0')}
+                </span>
+              </div>
+              <div className="text-xs sm:text-sm text-white/95 truncate max-w-[260px] sm:max-w-[320px]">
+                {remoteHandoff.track.artist} — {remoteHandoff.track.title}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void acceptRemoteHandoff()}
+              className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+            >
+              <Play size={12} fill="currentColor" /> Продолжить здесь
+            </button>
+            <button
+              type="button"
+              onClick={dismissRemoteHandoff}
+              className="p-1.5 rounded-xl text-zinc-400 hover:text-white active:scale-95 transition-all"
+              title="Скрыть"
+            >
+              <X size={14} />
             </button>
           </div>
         </div>

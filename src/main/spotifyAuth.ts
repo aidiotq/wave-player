@@ -5,6 +5,7 @@ import http from 'http'
 import { join } from 'path'
 import type {
   CloudIntegrationRecord,
+  ImportProgress,
   SpotifyPlaylistItem,
   SpotifyProfile,
   SpotifyStatus,
@@ -36,6 +37,63 @@ const SPOTIFY_SCOPES = [
 ].join(' ')
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000 // Refresh 5 minutes before expiration
+const SPOTIFY_MAX_TRACKS = 5000 // Support large playlists & liked libraries (well above 3000+)
+const SPOTIFY_API_ORIGIN = 'https://api.spotify.com'
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+function parseRetryAfterMs(res: Response): number {
+  const raw = res.headers.get('retry-after')?.trim()
+  if (!raw) return 1500
+  const sec = Number(raw)
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(5000, Math.max(500, Math.ceil(sec * 1000)))
+  }
+  const dateMs = Date.parse(raw)
+  if (Number.isFinite(dateMs)) {
+    return Math.min(5000, Math.max(500, dateMs - Date.now()))
+  }
+  return 1500
+}
+
+export function normalizeSpotifyNextUrl(rawNext: unknown): string | null {
+  if (typeof rawNext !== 'string') return null
+  const trimmed = rawNext.trim()
+  if (!trimmed) return null
+  try {
+    const resolved = /^https?:\/\//i.test(trimmed) ? new URL(trimmed) : new URL(trimmed, SPOTIFY_API_ORIGIN)
+    if (resolved.protocol !== 'https:' || resolved.hostname.toLowerCase() !== 'api.spotify.com') {
+      return null
+    }
+    return resolved.toString()
+  } catch {
+    return null
+  }
+}
+
+function computeFallbackNextUrl(
+  currentUrl: string,
+  data: any,
+  rawPageCount: number,
+  maxTracks: number
+): string | null {
+  if (rawPageCount <= 0) return null
+  const total = Number(data?.total)
+  if (!Number.isFinite(total) || total <= 0) return null
+  try {
+    const u = new URL(currentUrl)
+    const currentOffset = Number(data?.offset ?? u.searchParams.get('offset') ?? 0)
+    const limit = Number(data?.limit ?? u.searchParams.get('limit') ?? rawPageCount)
+    if (!Number.isFinite(currentOffset) || !Number.isFinite(limit) || limit <= 0) return null
+    const nextOffset = currentOffset + rawPageCount
+    if (nextOffset >= Math.min(total, maxTracks)) return null
+    u.searchParams.set('offset', String(nextOffset))
+    u.searchParams.set('limit', String(limit))
+    return u.toString()
+  } catch {
+    return null
+  }
+}
 
 interface StoredTokens {
   accessToken: string
@@ -435,7 +493,8 @@ export async function spotifyFetch(
   init: RequestInit = {},
   timeoutMs = 15000
 ): Promise<Response> {
-  const token = await getSpotifyAccessToken()
+  const targetUrl = /^https?:\/\//i.test(url) ? url : new URL(url, SPOTIFY_API_ORIGIN).toString()
+  let token = await getSpotifyAccessToken()
   if (!token) throw new Error('Сначала войдите в аккаунт Spotify')
 
   const buildHeaders = (accessToken: string): Headers => {
@@ -444,26 +503,54 @@ export async function spotifyFetch(
     return h
   }
 
-  let res = await fetch(url, {
-    ...init,
-    headers: buildHeaders(token),
-    signal: AbortSignal.timeout(timeoutMs)
-  })
+  let refreshedOnce = false
+  let rateLimitRetries = 0
+  let transientRetries = 0
 
-  if (res.status === 401) {
-    const freshToken = await refreshAccessToken()
-    if (freshToken) {
-      res = await fetch(url, {
+  for (;;) {
+    let res: Response
+    try {
+      res = await fetch(targetUrl, {
         ...init,
-        headers: buildHeaders(freshToken),
+        headers: buildHeaders(token),
         signal: AbortSignal.timeout(timeoutMs)
       })
-    } else {
-      console.error('[Spotify] Token refresh failed after HTTP 401')
+    } catch (err) {
+      if (transientRetries < 2) {
+        transientRetries++
+        await sleep(500 * transientRetries)
+        continue
+      }
+      throw err
     }
-  }
 
-  return res
+    if (res.status === 401 && !refreshedOnce) {
+      refreshedOnce = true
+      const freshToken = await refreshAccessToken()
+      if (freshToken) {
+        token = freshToken
+        continue
+      }
+      console.error('[Spotify] Token refresh failed after HTTP 401')
+      return res
+    }
+
+    if (res.status === 429 && rateLimitRetries < 3) {
+      rateLimitRetries++
+      const waitMs = parseRetryAfterMs(res)
+      console.warn(`[Spotify] HTTP 429 rate limited — retrying page in ${waitMs}ms (attempt ${rateLimitRetries}/3)`)
+      await sleep(waitMs)
+      continue
+    }
+
+    if ((res.status === 502 || res.status === 503 || res.status === 504) && transientRetries < 2) {
+      transientRetries++
+      await sleep(600 * transientRetries)
+      continue
+    }
+
+    return res
+  }
 }
 
 export async function listUserSpotifyPlaylists(): Promise<SpotifyPlaylistItem[]> {
@@ -488,15 +575,20 @@ export async function listUserSpotifyPlaylists(): Promise<SpotifyPlaylistItem[]>
     /* ignore transient count error */
   }
 
-  let nextUrl: string | null = 'https://api.spotify.com/v1/me/playlists?limit=50'
-  while (nextUrl) {
+  let nextUrl: string | null = 'https://api.spotify.com/v1/me/playlists?limit=50&offset=0'
+  const seenUrls = new Set<string>()
+  let pages = 0
+  while (nextUrl && !seenUrls.has(nextUrl) && pages < 40) {
+    seenUrls.add(nextUrl)
+    pages++
     const r = await spotifyFetch(nextUrl, {}, 15000)
     if (!r.ok) {
       console.error('[Spotify] /v1/me/playlists failed: HTTP', r.status)
       break
     }
     const j = (await r.json()) as any
-    for (const p of j.items ?? []) {
+    const rawItems = Array.isArray(j?.items) ? j.items : []
+    for (const p of rawItems) {
       if (!p?.id) continue
       out.push({
         id: String(p.id),
@@ -505,7 +597,7 @@ export async function listUserSpotifyPlaylists(): Promise<SpotifyPlaylistItem[]>
         count: Number(p.items?.total ?? p.tracks?.total ?? 0)
       })
     }
-    nextUrl = typeof j.next === 'string' && j.next ? j.next : null
+    nextUrl = normalizeSpotifyNextUrl(j?.next) ?? computeFallbackNextUrl(nextUrl, j, rawItems.length, 2000)
   }
   return out
 }
@@ -625,31 +717,56 @@ function applySpotifyLikesToDb(tracks: Track[]): Track[] {
   return hydrateTracks(stamped)
 }
 
-export async function fetchSpotifyLikedTracks(syncToDb = true): Promise<Track[]> {
+export async function fetchSpotifyLikedTracks(
+  syncToDb = true,
+  onProgress?: (p: ImportProgress) => void,
+  title = 'Любимые треки Spotify',
+  maxTracks = SPOTIFY_MAX_TRACKS
+): Promise<Track[]> {
   const tracks: Track[] = []
-  let nextUrl: string | null = 'https://api.spotify.com/v1/me/tracks?limit=50'
-  let firstPageRaw: unknown = null
+  const seenIds = new Set<string>()
+  const seenUrls = new Set<string>()
+  const safeMax = Math.max(100, Math.min(SPOTIFY_MAX_TRACKS, maxTracks))
+  let nextUrl: string | null = 'https://api.spotify.com/v1/me/tracks?limit=50&offset=0'
+  let reportedTotal = 0
   const baseNow = Date.now()
 
-  while (nextUrl) {
-    const r = await spotifyFetch(nextUrl, {}, 15000)
+  while (nextUrl && !seenUrls.has(nextUrl) && tracks.length < safeMax) {
+    seenUrls.add(nextUrl)
+    const r = await spotifyFetch(nextUrl, {}, 18000)
     if (!r.ok) {
+      if (tracks.length > 0 && r.status !== 401) {
+        console.warn(`[Spotify] Liked tracks pagination stopped at ${tracks.length} tracks (HTTP ${r.status})`)
+        break
+      }
       console.error(`[Spotify] Liked tracks request failed (HTTP ${r.status})`)
       throw new Error(`Spotify API HTTP ${r.status}`)
     }
     const data = (await r.json()) as any
-    if (firstPageRaw === null) firstPageRaw = data
-    for (const item of data?.items ?? []) {
+    if (typeof data?.total === 'number' && data.total > 0) {
+      reportedTotal = Math.min(data.total, safeMax)
+    }
+    const rawItems = Array.isArray(data?.items) ? data.items : []
+    for (const item of rawItems) {
+      if (tracks.length >= safeMax) break
       if (!item || item.is_local === true) continue
       const rawTrack = item.track ?? item.item
       if (!rawTrack || rawTrack.is_local === true) continue
       const mapped = mapSpotifyTrack(rawTrack)
-      if (mapped) {
+      if (mapped && !seenIds.has(mapped.id)) {
+        seenIds.add(mapped.id)
         mapped.addedAt = parseIsoTimestampMs(item.added_at) ?? baseNow - tracks.length * 1000
         tracks.push(mapped)
       }
     }
-    nextUrl = typeof data?.next === 'string' && data.next ? data.next : null
+    onProgress?.({
+      stage: 'parsing',
+      done: tracks.length,
+      total: Math.max(reportedTotal, tracks.length),
+      found: tracks.length,
+      title
+    })
+    nextUrl = normalizeSpotifyNextUrl(data?.next) ?? computeFallbackNextUrl(nextUrl, data, rawItems.length, safeMax)
   }
 
   return syncToDb ? applySpotifyLikesToDb(tracks) : hydrateTracks(tracks)
@@ -660,55 +777,111 @@ export async function fetchAllSpotifyLikedTracks(): Promise<{ artist: string; ti
   return tracks.map((t) => ({ artist: t.artist, title: t.title, album: t.album || undefined }))
 }
 
-export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Track[]> {
+export async function fetchSpotifyPlaylistTitle(playlistId: string): Promise<string | undefined> {
+  try {
+    const r = await spotifyFetch(
+      `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}?fields=name`,
+      {},
+      10000
+    )
+    if (!r.ok) return undefined
+    const j = (await r.json()) as any
+    return typeof j?.name === 'string' && j.name.trim() ? j.name.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export interface SpotifyPlaylistTracksResult {
+  tracks: Track[]
+  usedEmbedFallback: boolean
+  totalReported: number
+}
+
+export async function fetchSpotifyPlaylistTracksDetailed(
+  playlistId: string,
+  opts?: { onProgress?: (p: ImportProgress) => void; title?: string; maxTracks?: number }
+): Promise<SpotifyPlaylistTracksResult> {
+  const safeMax = Math.max(100, Math.min(SPOTIFY_MAX_TRACKS, opts?.maxTracks ?? SPOTIFY_MAX_TRACKS))
   if (playlistId === 'liked') {
-    return fetchSpotifyLikedTracks(true)
+    const liked = await fetchSpotifyLikedTracks(true, opts?.onProgress, opts?.title || 'Любимые треки Spotify', safeMax)
+    return { tracks: liked, usedEmbedFallback: false, totalReported: liked.length }
   }
 
   const fetchPaginated = async (
     initialUrl: string
-  ): Promise<{ ok: boolean; status: number; errBody: string; tracks: Track[]; firstRaw: unknown }> => {
+  ): Promise<{ ok: boolean; status: number; errBody: string; tracks: Track[]; totalReported: number }> => {
     const tracks: Track[] = []
+    const seenIds = new Set<string>()
+    const seenUrls = new Set<string>()
     let nextUrl: string | null = initialUrl
-    let firstRaw: unknown = null
+    let totalReported = 0
     const baseNow = Date.now()
-    while (nextUrl) {
-      const r = await spotifyFetch(nextUrl, {}, 15000)
+    while (nextUrl && !seenUrls.has(nextUrl) && tracks.length < safeMax) {
+      seenUrls.add(nextUrl)
+      const r = await spotifyFetch(nextUrl, {}, 18000)
       if (!r.ok) {
         const errBody = await r.text().catch(() => '')
-        return { ok: false, status: r.status, errBody, tracks, firstRaw }
+        return { ok: false, status: r.status, errBody, tracks, totalReported }
       }
       const data = (await r.json()) as any
-      if (firstRaw === null) firstRaw = data
-      for (const entry of data?.items ?? []) {
+      if (typeof data?.total === 'number' && data.total > 0) {
+        totalReported = Math.min(data.total, safeMax)
+      }
+      const rawItems = Array.isArray(data?.items) ? data.items : []
+      for (const entry of rawItems) {
+        if (tracks.length >= safeMax) break
         if (!entry || entry.is_local === true) continue
         // Feb 2026 Spotify Web API renamed entry.track -> entry.item on /items endpoint
         const rawTrack = entry.item ?? entry.track
         if (!rawTrack || rawTrack.is_local === true) continue
         const mapped = mapSpotifyTrack(rawTrack)
-        if (mapped) {
+        if (mapped && !seenIds.has(mapped.id)) {
+          seenIds.add(mapped.id)
           mapped.addedAt = parseIsoTimestampMs(entry.added_at) ?? baseNow - tracks.length * 1000
           tracks.push(mapped)
         }
       }
-      nextUrl = typeof data?.next === 'string' && data.next ? data.next : null
+      opts?.onProgress?.({
+        stage: 'parsing',
+        done: tracks.length,
+        total: Math.max(totalReported, tracks.length),
+        found: tracks.length,
+        title: opts?.title
+      })
+      nextUrl = normalizeSpotifyNextUrl(data?.next) ?? computeFallbackNextUrl(nextUrl, data, rawItems.length, safeMax)
     }
-    return { ok: true, status: 200, errBody: '', tracks, firstRaw }
+    return { ok: true, status: 200, errBody: '', tracks, totalReported: Math.max(totalReported, tracks.length) }
   }
 
-  // 1. Feb 2026 Spotify Web API primary endpoint: /v1/playlists/{id}/items?limit=100
+  // 1. Primary Spotify Web API endpoint (Feb 2026+): /v1/playlists/{id}/items?limit=100&offset=0
   const encId = encodeURIComponent(playlistId)
-  let res = await fetchPaginated(`https://api.spotify.com/v1/playlists/${encId}/items?limit=100`)
+  let res = await fetchPaginated(`https://api.spotify.com/v1/playlists/${encId}/items?limit=100&offset=0`)
 
-  // 2. Fallback to legacy /tracks endpoint only if /items returned 404 (older Extended Quota behavior)
-  if (!res.ok && res.status === 404) {
-    res = await fetchPaginated(`https://api.spotify.com/v1/playlists/${encId}/tracks?limit=100`)
+  // 2. Fallback to standard /v1/playlists/{id}/tracks?limit=100&offset=0 whenever /items failed on page 1 or yielded 0 tracks
+  if ((!res.ok && res.tracks.length === 0 && (res.status === 404 || res.status === 400 || res.status === 403 || res.status === 405)) || (res.ok && res.tracks.length === 0)) {
+    const legacyRes = await fetchPaginated(`https://api.spotify.com/v1/playlists/${encId}/tracks?limit=100&offset=0`)
+    if (legacyRes.ok || legacyRes.tracks.length > res.tracks.length) {
+      res = legacyRes
+    }
   }
 
-  // 3. Fallback for 403 on third-party/followed public playlists restricted in Development Mode
+  // If page 1+ already fetched API tracks and a later page failed, keep ALL fetched API tracks instead of discarding them
+  if (!res.ok && res.tracks.length > 0) {
+    console.warn(`[Spotify] Playlist ${playlistId} partial pagination (${res.tracks.length} tracks, last HTTP ${res.status})`)
+    return {
+      tracks: hydrateTracks(res.tracks),
+      usedEmbedFallback: false,
+      totalReported: Math.max(res.totalReported, res.tracks.length)
+    }
+  }
+
+  // 3. Fallback for 403 on third-party/followed public playlists restricted in Development Mode (hard-capped at 100 tracks by Spotify embed)
   if (!res.ok && res.status === 403) {
     const embedTracks = await fetchSpotifyEmbedPlaylistTracks(playlistId)
-    if (embedTracks.length) return hydrateTracks(embedTracks)
+    if (embedTracks.length) {
+      return { tracks: hydrateTracks(embedTracks), usedEmbedFallback: true, totalReported: embedTracks.length }
+    }
     console.error(`[Spotify] Playlist ${playlistId} failed (HTTP 403)`)
     throw new Error(
       'Spotify API вернул 403 (в Development Mode доступны только ваши плейлисты или публичные плейлисты). Попробуйте перелогиниться в Spotify.'
@@ -720,7 +893,78 @@ export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Tr
     throw new Error(`Ошибка Spotify API (HTTP ${res.status})`)
   }
 
-  return hydrateTracks(res.tracks)
+  return {
+    tracks: hydrateTracks(res.tracks),
+    usedEmbedFallback: false,
+    totalReported: Math.max(res.totalReported, res.tracks.length)
+  }
+}
+
+export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Track[]> {
+  const res = await fetchSpotifyPlaylistTracksDetailed(playlistId)
+  return res.tracks
+}
+
+export async function fetchSpotifyAlbumTracks(
+  albumId: string,
+  onProgress?: (p: ImportProgress) => void
+): Promise<{ title: string; tracks: Track[] }> {
+  const encId = encodeURIComponent(albumId)
+  const metaRes = await spotifyFetch(`https://api.spotify.com/v1/albums/${encId}`, {}, 15000)
+  if (!metaRes.ok) throw new Error(`Spotify API HTTP ${metaRes.status}`)
+  const meta = (await metaRes.json()) as any
+  const albumTitle = String(meta?.name || 'Альбом Spotify')
+  const albumCover = meta?.images?.[0]?.url ?? ''
+  const tracks: Track[] = []
+  const seenIds = new Set<string>()
+  const seenUrls = new Set<string>()
+  const baseNow = Date.now()
+
+  let page = meta?.tracks
+  let pageUrl = `https://api.spotify.com/v1/albums/${encId}/tracks?limit=50&offset=0`
+  while (page && tracks.length < SPOTIFY_MAX_TRACKS) {
+    const rawItems = Array.isArray(page.items) ? page.items : []
+    for (const raw of rawItems) {
+      if (tracks.length >= SPOTIFY_MAX_TRACKS) break
+      if (!raw || raw.is_local === true) continue
+      const mapped = mapSpotifyTrack({
+        ...raw,
+        album: raw.album ?? { name: albumTitle, images: albumCover ? [{ url: albumCover }] : [] }
+      })
+      if (mapped && !seenIds.has(mapped.id)) {
+        seenIds.add(mapped.id)
+        mapped.addedAt = baseNow - tracks.length * 1000
+        tracks.push(mapped)
+      }
+    }
+    const reportedTotal = Number(page?.total) || tracks.length
+    onProgress?.({
+      stage: 'parsing',
+      done: tracks.length,
+      total: Math.max(reportedTotal, tracks.length),
+      found: tracks.length,
+      title: albumTitle
+    })
+    const nextUrl =
+      normalizeSpotifyNextUrl(page?.next) ?? computeFallbackNextUrl(pageUrl, page, rawItems.length, SPOTIFY_MAX_TRACKS)
+    if (!nextUrl || seenUrls.has(nextUrl)) break
+    seenUrls.add(nextUrl)
+    pageUrl = nextUrl
+    const nextRes = await spotifyFetch(nextUrl, {}, 15000)
+    if (!nextRes.ok) break
+    page = (await nextRes.json()) as any
+  }
+
+  return { title: albumTitle, tracks: hydrateTracks(tracks) }
+}
+
+export async function fetchSpotifySingleTrack(trackId: string): Promise<{ title: string; tracks: Track[] }> {
+  const r = await spotifyFetch(`https://api.spotify.com/v1/tracks/${encodeURIComponent(trackId)}`, {}, 15000)
+  if (!r.ok) throw new Error(`Spotify API HTTP ${r.status}`)
+  const data = (await r.json()) as any
+  const mapped = mapSpotifyTrack(data)
+  if (!mapped) return { title: 'Трек Spotify', tracks: [] }
+  return { title: mapped.title, tracks: hydrateTracks([mapped]) }
 }
 
 export async function searchSpotifyTrackId(artist: string, title: string): Promise<string | null> {

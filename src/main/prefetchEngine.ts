@@ -1,34 +1,150 @@
 /**
- * Lightweight Pre-fetch Engine
+ * Stream URL LRU Cache & Lightweight Background Pre-fetch Engine
  *
  * Features:
- * - Resolve stream URL for next track ~20 seconds before current ends
- * - No RAM bloat: only resolves link, doesn't buffer full audio
- * - Integrates with existing renderer prefetch.ts for memory management
- * - Fallback chain: Yandex → SoundCloud → yt-dlp
+ * - Unified 20-minute LRU stream URL cache (max 500 entries) used directly by wave://stream for 0ms hits
+ * - Fast HTTP-first resolution (Yandex -> SoundCloud progressive MP3 / YouTube InnerTube native -> yt-dlp fallback)
+ * - No RAM bloat: resolves & caches stream URLs only, without eagerly downloading heavy HLS/fMP4 blobs
+ * - Deduplicates in-flight prefetches cleanly
  */
 
-import type { Track, AudioQuality } from '../shared/types'
+import type { AudioQuality, Track } from '../shared/types'
 import { resolveYandexStreamUrl, getYandexToken, searchYandexTracks } from './yandexAuth'
-import { resolveSoundCloudStream, getSoundCloudToken, searchSoundCloudTracks } from './soundcloudAuth'
-import { matchTracks } from './trackResolver'
+import { resolveSoundCloudStream, searchSoundCloudTracks } from './soundcloudAuth'
+import { resolveInnerTubeAudioUrl, searchInnerTubeSongsFast } from './youtubeMusicApi'
+import { isCensoredVariant, matchTracks, stripCensoredTagsForSearch } from './trackResolver'
+import { getSettings } from './db'
 import * as yt from './ytdlp'
 
-interface PreFetchEntry {
+export interface CachedStreamEntry {
   trackId: string
-  resolvedUrl?: string
+  resolvedUrl: string
+  source: 'yandex' | 'soundcloud' | 'youtube'
+  /** SoundCloud progressive streams vs HLS playlists (only direct progressive/HTTP streams are proxied verbatim) */
+  protocol?: 'direct' | 'progressive' | 'hls'
+  /** SoundCloud track ref when resolved via SoundCloud so HLS/fMP4 can still serve cleanly */
+  scRef?: string
+  /** Yandex track ref when resolved via Yandex */
+  ymRef?: string
   resolvingAt: number
   expireAt: number
-  source: 'yandex' | 'soundcloud' | 'youtube' | 'local'
 }
 
-const preFetchCache = new Map<string, PreFetchEntry>()
+const STREAM_CACHE_MAX = 500
+const STREAM_CACHE_TTL_MS = 20 * 60 * 1000 // 20 min LRU TTL
+
+const preFetchCache = new Map<string, CachedStreamEntry>()
 const inFlightPrefetches = new Map<string, Promise<boolean>>()
-const PRE_FETCH_TTL_MS = 14 * 60 * 1000 // 14 min (aligned with SoundCloud/yt-dlp signed stream TTL)
+
+function cacheKey(trackId: string, forceOriginal = false): string {
+  return forceOriginal ? `${trackId}::orig` : trackId
+}
+
+/** Inserts/updates a resolved stream URL in the 20-minute LRU cache. */
+export function cacheStreamEntry(
+  trackId: string,
+  entry: Omit<CachedStreamEntry, 'trackId' | 'resolvingAt' | 'expireAt'>,
+  forceOriginal = false,
+  ttlMs = STREAM_CACHE_TTL_MS
+): void {
+  if (!trackId || !entry.resolvedUrl) return
+  const key = cacheKey(trackId, forceOriginal)
+  if (preFetchCache.has(key)) preFetchCache.delete(key)
+  while (preFetchCache.size >= STREAM_CACHE_MAX) {
+    const oldest = preFetchCache.keys().next().value
+    if (!oldest) break
+    preFetchCache.delete(oldest)
+  }
+  const now = Date.now()
+  preFetchCache.set(key, {
+    ...entry,
+    trackId,
+    resolvingAt: now,
+    expireAt: now + ttlMs
+  })
+}
+
+/** Returns a valid cached stream entry in 0ms (refreshes LRU recency). */
+export function getCachedStreamEntry(trackId: string, forceOriginal = false): CachedStreamEntry | null {
+  const key = cacheKey(trackId, forceOriginal)
+  const entry = preFetchCache.get(key)
+  if (!entry) return null
+  if (entry.expireAt <= Date.now()) {
+    preFetchCache.delete(key)
+    return null
+  }
+  // Bump LRU recency
+  preFetchCache.delete(key)
+  preFetchCache.set(key, entry)
+  return entry
+}
+
+/** Fast HTTP race between YouTube InnerTube native audio & SoundCloud progressive MP3 (zero yt-dlp.exe). */
+async function resolveFastHttpForTrack(
+  track: Track,
+  searchTitle: string,
+  preferUncensored: boolean,
+  forceFresh: boolean
+): Promise<{
+  entry?: Omit<CachedStreamEntry, 'trackId' | 'resolvingAt' | 'expireAt'>
+  hintVideoIds: string[]
+}> {
+  const hintVideoIds: string[] = []
+
+  const ytFast = (async (): Promise<Omit<CachedStreamEntry, 'trackId' | 'resolvingAt' | 'expireAt'>> => {
+    const directVid = track.source === 'youtube' && /^[a-zA-Z0-9_-]{6,20}$/.test(track.ref) ? track.ref : ''
+    let candidateVids: string[] = directVid ? [directVid] : []
+    if (!candidateVids.length) {
+      const songs = await searchInnerTubeSongsFast(
+        track.artist,
+        searchTitle,
+        track.duration,
+        undefined,
+        preferUncensored
+      )
+      candidateVids = songs
+        .map((s) => String(s.ref || '').trim())
+        .filter((v) => /^[a-zA-Z0-9_-]{6,20}$/.test(v))
+        .slice(0, 2)
+    }
+    for (const v of candidateVids) {
+      if (!hintVideoIds.includes(v)) hintVideoIds.push(v)
+    }
+    for (const vid of candidateVids) {
+      const native = await resolveInnerTubeAudioUrl(vid)
+      if (native?.url) {
+        return { resolvedUrl: native.url, source: 'youtube', protocol: 'direct' }
+      }
+    }
+    throw new Error('no-native-innertube')
+  })()
+
+  const scFast = (async (): Promise<Omit<CachedStreamEntry, 'trackId' | 'resolvingAt' | 'expireAt'>> => {
+    const scList = await searchSoundCloudTracks(track.artist, searchTitle, 6, track.duration)
+    const matched = matchTracks(scList, { ...track, title: searchTitle }, true, { preferUncensored })
+    for (const bestSc of matched.slice(0, 2)) {
+      const res = await resolveSoundCloudStream(bestSc.ref, forceFresh, track.duration, {
+        allowFmp4: false,
+        progressiveOnly: true
+      }).catch(() => null)
+      if (res?.url && res.protocol === 'progressive') {
+        return { resolvedUrl: res.url, source: 'soundcloud', protocol: 'progressive', scRef: bestSc.ref }
+      }
+    }
+    throw new Error('no-sc-progressive')
+  })()
+
+  try {
+    const winner = await Promise.any([ytFast, scFast])
+    return { entry: winner, hintVideoIds }
+  } catch {
+    return { hintVideoIds }
+  }
+}
 
 /**
- * Pre-resolve next track stream URL (~15 sec before current ends)
- * Deduplicates in-flight resolves and respects provider fallback chain: Yandex -> SoundCloud -> yt-dlp
+ * Pre-resolves the next track's direct stream URL in the background (~2s after current track starts)
+ * and stores it in the 20-min LRU cache so switching to the next track starts in < 200ms.
  */
 export async function prefetchNextTrackUrl(
   track: Track,
@@ -39,98 +155,87 @@ export async function prefetchNextTrackUrl(
   if (track.source === 'local') return true
 
   if (!forceFresh) {
-    const cached = preFetchCache.get(track.id)
-    if (cached && cached.expireAt > Date.now() && cached.resolvedUrl) {
+    if (getCachedStreamEntry(track.id, false)) {
       return true
     }
     const existing = inFlightPrefetches.get(track.id)
     if (existing) return existing
   } else {
-    preFetchCache.delete(track.id)
+    invalidatePrefetch(track.id)
   }
 
   const job = (async (): Promise<boolean> => {
-    const entry: PreFetchEntry = {
-      trackId: track.id,
-      resolvingAt: Date.now(),
-      expireAt: Date.now() + PRE_FETCH_TTL_MS,
-      source: 'youtube'
-    }
-
     try {
-      // 1. Primary Yandex Music
-      if (track.source === 'yandex' && getYandexToken()) {
+      const preferUncensored = Boolean(getSettings().preferGlobalUncensored)
+      const searchTitle = preferUncensored ? stripCensoredTagsForSearch(track.title) || track.title : track.title
+      const skipYandexForCensored = track.source === 'yandex' && preferUncensored && isCensoredVariant(track.title)
+
+      // 1. Primary Yandex Music (instant HTTP, zero yt-dlp)
+      if (track.source === 'yandex' && !skipYandexForCensored && getYandexToken()) {
         const url = await resolveYandexStreamUrl(track.ref, quality, forceFresh).catch(() => null)
         if (url) {
-          entry.resolvedUrl = url
-          entry.source = 'yandex'
-          preFetchCache.set(track.id, entry)
+          cacheStreamEntry(track.id, { resolvedUrl: url, source: 'yandex', protocol: 'direct', ymRef: track.ref })
           return true
         }
       }
 
-      // 2. Primary SoundCloud (prefer progressive/HLS MP3; fMP4-only tracks cascade to Yandex / yt-dlp first)
+      // 2. Primary SoundCloud (prefer progressive MP3 / HLS MP3 URL only — never downloads heavy fMP4 during prefetch)
       if (track.source === 'soundcloud') {
         const result = await resolveSoundCloudStream(track.ref, forceFresh, track.duration, { allowFmp4: false }).catch(
           () => null
         )
         if (result?.url) {
-          entry.resolvedUrl = result.url
-          entry.source = 'soundcloud'
-          preFetchCache.set(track.id, entry)
+          cacheStreamEntry(track.id, {
+            resolvedUrl: result.url,
+            source: 'soundcloud',
+            protocol: result.protocol,
+            scRef: track.ref
+          })
           return true
         }
         if (getYandexToken()) {
-          const ymList = await searchYandexTracks(track.artist, track.title, 5).catch(() => [])
-          const bestYm = matchTracks(ymList, track, false)[0]
+          const ymList = await searchYandexTracks(track.artist, searchTitle, 5).catch(() => [])
+          const bestYm = matchTracks(ymList, { ...track, title: searchTitle }, false, { preferUncensored })[0]
           if (bestYm) {
             const url = await resolveYandexStreamUrl(bestYm.ref, quality, forceFresh).catch(() => null)
             if (url) {
-              entry.resolvedUrl = url
-              entry.source = 'yandex'
-              preFetchCache.set(track.id, entry)
+              cacheStreamEntry(track.id, { resolvedUrl: url, source: 'yandex', protocol: 'direct', ymRef: bestYm.ref })
               return true
             }
           }
         }
       }
 
-      // 3. Spotify: warm up best matched Yandex or SoundCloud candidate
-      if (track.source === 'spotify') {
-        if (getYandexToken()) {
-          const ymList = await searchYandexTracks(track.artist, track.title, 5).catch(() => [])
-          const bestYm = matchTracks(ymList, track, false)[0]
-          if (bestYm) {
-            const url = await resolveYandexStreamUrl(bestYm.ref, quality, forceFresh).catch(() => null)
-            if (url) {
-              entry.resolvedUrl = url
-              entry.source = 'yandex'
-              preFetchCache.set(track.id, entry)
-              return true
-            }
-          }
-        }
-        if (getSoundCloudToken()) {
-          const scList = await searchSoundCloudTracks(track.artist, track.title, 5, track.duration).catch(() => [])
-          const bestSc = matchTracks(scList, track, false)[0]
-          if (bestSc) {
-            const result = await resolveSoundCloudStream(bestSc.ref, forceFresh, track.duration).catch(() => null)
-            if (result?.url) {
-              entry.resolvedUrl = result.url
-              entry.source = 'soundcloud'
-              preFetchCache.set(track.id, entry)
-              return true
-            }
+      // 3. Spotify: warm up Yandex (if connected) or race fast HTTP sources
+      if (track.source === 'spotify' && getYandexToken()) {
+        const ymList = await searchYandexTracks(track.artist, searchTitle, 5).catch(() => [])
+        const bestYm = matchTracks(ymList, { ...track, title: searchTitle }, false, { preferUncensored })[0]
+        if (bestYm) {
+          const url = await resolveYandexStreamUrl(bestYm.ref, quality, forceFresh).catch(() => null)
+          if (url) {
+            cacheStreamEntry(track.id, { resolvedUrl: url, source: 'yandex', protocol: 'direct', ymRef: bestYm.ref })
+            return true
           }
         }
       }
 
-      // 4. Fallback to yt-dlp (global studio audio)
-      const url = await yt.resolveStreamUrl(track, { forceFresh, preferOriginal: true }).catch(() => null)
+      // 4. Fast HTTP race (YouTube InnerTube native + SoundCloud progressive MP3) before spawning yt-dlp.exe
+      const fast = await resolveFastHttpForTrack(track, searchTitle, preferUncensored, forceFresh)
+      if (fast.entry) {
+        cacheStreamEntry(track.id, fast.entry)
+        return true
+      }
+
+      // 5. Fallback to yt-dlp (reusing any videoId already found by InnerTube search!)
+      const url = await yt
+        .resolveStreamUrl(track, {
+          forceFresh,
+          preferOriginal: preferUncensored,
+          hintVideoIds: fast.hintVideoIds
+        })
+        .catch(() => null)
       if (url) {
-        entry.resolvedUrl = url
-        entry.source = 'youtube'
-        preFetchCache.set(track.id, entry)
+        cacheStreamEntry(track.id, { resolvedUrl: url, source: 'youtube', protocol: 'direct' })
         return true
       }
 
@@ -146,56 +251,42 @@ export async function prefetchNextTrackUrl(
   return job
 }
 
-/**
- * Get pre-fetched URL for track if available & valid
- */
+/** Get pre-fetched URL for track if available & valid */
 export function getPrefetchedUrl(trackId: string): string | null {
-  const entry = preFetchCache.get(trackId)
-  if (!entry || entry.expireAt < Date.now()) {
-    if (entry) preFetchCache.delete(trackId)
-    return null
-  }
-  return entry.resolvedUrl ?? null
+  return getCachedStreamEntry(trackId, false)?.resolvedUrl ?? null
 }
 
-/**
- * Invalidate pre-fetch cache for track (e.g., on 403/404)
- */
+/** Invalidate cached stream URL for track (e.g., on 403/404) */
 export function invalidatePrefetch(trackId: string): void {
-  preFetchCache.delete(trackId)
+  preFetchCache.delete(cacheKey(trackId, false))
+  preFetchCache.delete(cacheKey(trackId, true))
 }
 
-/**
- * Get pre-fetch cache stats
- */
+/** Get pre-fetch cache stats */
 export function getPrefetchStats(): {
   cachedTracks: number
   resolvedTracks: number
   pendingTracks: number
 } {
   let resolved = 0
-  let pending = 0
-
+  const now = Date.now()
   for (const entry of preFetchCache.values()) {
-    if (entry.expireAt < Date.now()) continue
+    if (entry.expireAt <= now) continue
     if (entry.resolvedUrl) resolved++
-    else pending++
   }
 
   return {
     cachedTracks: preFetchCache.size,
     resolvedTracks: resolved,
-    pendingTracks: pending
+    pendingTracks: inFlightPrefetches.size
   }
 }
 
-/**
- * Clean up expired pre-fetch cache entries
- */
+/** Clean up expired pre-fetch cache entries */
 export function cleanupExpiredPrefetch(): void {
   const now = Date.now()
   for (const [id, entry] of preFetchCache.entries()) {
-    if (entry.expireAt < now) {
+    if (entry.expireAt <= now) {
       preFetchCache.delete(id)
     }
   }

@@ -16,7 +16,7 @@ interface NetworkInformationLike {
 
 const MAX_TRACK_BYTES = 25 * 1024 * 1024 // 25 MB cap per buffered track
 const MIN_FULL_TRACK_BYTES = 250 * 1024 // 250 KB minimum for full tracks (>45s)
-const MAX_CONCURRENT = 2
+const MAX_CONCURRENT = 1 // Low-priority background prefetch never steals bandwidth from active track
 
 class AdaptivePrefetchManager {
   private ready = new Map<string, { blobUrl: string; bytes: number }>()
@@ -24,6 +24,7 @@ class AdaptivePrefetchManager {
   private pendingOrder: Track[] = []
   private lastQueue: Track[] = []
   private lastIndex = -1
+  private priorityNextTrack: Track | null = null
   private pinnedIds = new Set<string>()
   private measuredMbps: number | null = null
   private listener: ((info: PrefetchInfo) => void) | null = null
@@ -134,23 +135,32 @@ class AdaptivePrefetchManager {
     this.pump()
   }
 
-  /** Updates the active prefetch window and immediately frees RAM for played/dropped tracks. */
-  public sync(queue: Track[], currentIndex: number, pinned: Iterable<string>): void {
-    const prevNextId = this.lastQueue[this.lastIndex + 1]?.id
-    const nextNextId = queue[currentIndex + 1]?.id
+  /** Updates the active prefetch window (shuffle-aware via `priorityNext`) and immediately frees RAM for dropped tracks. */
+  public sync(queue: Track[], currentIndex: number, pinned: Iterable<string>, priorityNext?: Track | null): void {
+    const prevNextId = this.priorityNextTrack?.id ?? this.lastQueue[this.lastIndex + 1]?.id
+    const nextNextId = priorityNext?.id ?? queue[currentIndex + 1]?.id
     if (prevNextId !== nextNextId) {
       this.generation++
     }
     this.lastQueue = queue
     this.lastIndex = currentIndex
+    this.priorityNextTrack = priorityNext ?? null
     this.pinnedIds = new Set(pinned)
 
     const depth = this.getDepth()
     const upcoming: Track[] = []
+    const seen = new Set<string>()
+    if (priorityNext && !seen.has(priorityNext.id)) {
+      upcoming.push(priorityNext)
+      seen.add(priorityNext.id)
+    }
     if (currentIndex >= 0 && queue.length > 0) {
       for (let offset = 1; offset <= depth; offset++) {
         const next = queue[currentIndex + offset]
-        if (next) upcoming.push(next)
+        if (next && !seen.has(next.id)) {
+          upcoming.push(next)
+          seen.add(next.id)
+        }
       }
     }
 
@@ -184,9 +194,11 @@ class AdaptivePrefetchManager {
   /** Unpins a finished track (e.g., after crossfade ends) and releases its memory buffer. */
   public releaseTrack(id: string): void {
     this.pinnedIds.delete(id)
-    const inUpcoming = this.lastQueue
-      .slice(Math.max(0, this.lastIndex + 1), Math.max(0, this.lastIndex + 1 + this.getDepth()))
-      .some((t) => t.id === id)
+    const inUpcoming =
+      this.priorityNextTrack?.id === id ||
+      this.lastQueue
+        .slice(Math.max(0, this.lastIndex + 1), Math.max(0, this.lastIndex + 1 + this.getDepth()))
+        .some((t) => t.id === id)
     if (!inUpcoming) {
       const entry = this.ready.get(id)
       if (entry) {
@@ -229,9 +241,9 @@ class AdaptivePrefetchManager {
       // Local & offline-cached files play directly from disk at 0ms — no RAM Blob duplication or network calls needed
       if (track.source === 'local' || track.cached) return
 
-      // Stage 2: buffer audio stream into Blob RAM cache & measure real first-chunk speed
+      // Stage 2: buffer audio stream into Blob RAM cache (tagged prefetch=1 so it never cancels foreground playback)
       const startedAt = performance.now()
-      const res = await fetch(streamUrl(track), { signal: ctrl.signal })
+      const res = await fetch(streamUrl(track, false, false, true), { signal: ctrl.signal })
       if (!res.ok || !res.body || isStale()) return
 
       const contentType = res.headers.get('content-type') || 'audio/mpeg'
@@ -287,6 +299,7 @@ class AdaptivePrefetchManager {
       const stillNeeded =
         !isStale() &&
         (this.pinnedIds.has(track.id) ||
+          this.priorityNextTrack?.id === track.id ||
           this.lastQueue
             .slice(Math.max(0, this.lastIndex + 1), Math.max(0, this.lastIndex + 1 + this.getDepth()))
             .some((t) => t.id === track.id))

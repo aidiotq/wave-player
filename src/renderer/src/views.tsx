@@ -75,7 +75,8 @@ import type {
   SoundCloudPlaylistItem,
   SpotifyPlaylistItem,
   Track,
-  YandexPlaylistItem
+  YandexPlaylistItem,
+  YouTubeMusicPlaylistItem
 } from '../../shared/types'
 import { enumerateAudioOutputDevices, fmt } from './audio'
 import { ContrastSlider, Cover, PlayingBars, PlaylistCard, SourceBadge, TrackList } from './components'
@@ -113,6 +114,7 @@ function PlaylistActionBar({
     offlineKeys,
     spotify,
     yandex,
+    youtube,
     settings,
     updateSettings,
     downloadProgress,
@@ -120,7 +122,24 @@ function PlaylistActionBar({
     cancelDownloadPlaylist,
     transferProgress,
     transferPlaylistTo
-  } = useStore()
+  } = useStore(
+    useShallow((s) => ({
+      playList: s.playList,
+      likeAll: s.likeAll,
+      cached: s.cached,
+      offlineKeys: s.offlineKeys,
+      spotify: s.spotify,
+      yandex: s.yandex,
+      youtube: s.youtube,
+      settings: s.settings,
+      updateSettings: s.updateSettings,
+      downloadProgress: s.downloadProgress,
+      downloadPlaylistOffline: s.downloadPlaylistOffline,
+      cancelDownloadPlaylist: s.cancelDownloadPlaylist,
+      transferProgress: s.transferProgress,
+      transferPlaylistTo: s.transferPlaylistTo
+    }))
+  )
   const dlBusy = Boolean(downloadProgress && !downloadProgress.finished)
   const dlThis = Boolean(dlBusy && downloadProgress?.title === title)
   const trBusy = Boolean(transferProgress && !transferProgress.finished)
@@ -211,6 +230,16 @@ function PlaylistActionBar({
                 <ArrowLeftRight size={13} /> В Яндекс
               </button>
             )}
+            {youtube.connected && (
+              <button
+                disabled={trBusy}
+                onClick={() => void transferPlaylistTo('youtube', title, tracks)}
+                className="bg-[#FF0033]/15 hover:bg-[#FF0033]/25 disabled:opacity-50 text-[#FF5577] border border-[#FF0033]/35 font-semibold text-xs rounded-full px-3.5 py-2 flex items-center gap-1.5 active:scale-95 transition-all"
+                title="Экспортировать этот плейлист в подключённый аккаунт YouTube Music"
+              >
+                <ArrowLeftRight size={13} /> Экспорт в YouTube Music
+              </button>
+            )}
           </>
         )}
         {localId != null && onDelete && (
@@ -264,8 +293,20 @@ function PlaylistActionBar({
           <div className="flex items-center justify-between gap-2 text-xs mb-2">
             <span className="truncate font-medium text-white">
               {transferProgress.finished
-                ? `Перенесено в ${transferProgress.target === 'spotify' ? 'Spotify' : 'Яндекс Музыку'}: ${transferProgress.matched} из ${transferProgress.total}`
-                : `Переношу «${transferProgress.title}» в ${transferProgress.target === 'spotify' ? 'Spotify' : 'Яндекс Музыку'}…`}
+                ? `Перенесено в ${
+                    transferProgress.target === 'spotify'
+                      ? 'Spotify'
+                      : transferProgress.target === 'youtube'
+                        ? 'YouTube Music'
+                        : 'Яндекс Музыку'
+                  }: ${transferProgress.matched} из ${transferProgress.total}`
+                : `Переношу «${transferProgress.title}» в ${
+                    transferProgress.target === 'spotify'
+                      ? 'Spotify'
+                      : transferProgress.target === 'youtube'
+                        ? 'YouTube Music'
+                        : 'Яндекс Музыку'
+                  }…`}
             </span>
             <span className="text-accent font-semibold tabular-nums shrink-0">
               {transferProgress.done} / {transferProgress.total} (найдено: {transferProgress.matched})
@@ -1086,10 +1127,11 @@ export function SearchView() {
   )
 }
 
-function playlistBadgeSource(url: string): 'spotify' | 'yandex' | 'soundcloud' | 'local' {
+function playlistBadgeSource(url: string): 'spotify' | 'yandex' | 'soundcloud' | 'youtube' | 'local' {
   if (/spotify/i.test(url)) return 'spotify'
   if (/yandex/i.test(url)) return 'yandex'
   if (/soundcloud/i.test(url)) return 'soundcloud'
+  if (/youtube|youtu\.be|ytm:/i.test(url)) return 'youtube'
   return 'local'
 }
 
@@ -1102,7 +1144,12 @@ function PlaylistHeaderMorePopover({
   playlist: LocalPlaylist
   onClose: () => void
 }) {
-  const { openEditPlaylistModal, openDeletePlaylistModal } = useStore()
+  const { openEditPlaylistModal, openDeletePlaylistModal } = useStore(
+    useShallow((s) => ({
+      openEditPlaylistModal: s.openEditPlaylistModal,
+      openDeletePlaylistModal: s.openDeletePlaylistModal
+    }))
+  )
   const left = Math.max(12, Math.min(anchorRect.right - 224, window.innerWidth - 236))
   const top =
     anchorRect.bottom + 8 + 112 <= window.innerHeight - 96
@@ -1389,7 +1436,7 @@ export function LibraryView() {
   const [headerMoreRect, setHeaderMoreRect] = useState<DOMRect | null>(null)
   const [openPl, setOpenPl] = useState<{
     title: string
-    source: 'local' | 'yandex' | 'spotify' | 'soundcloud'
+    source: 'local' | 'yandex' | 'spotify' | 'soundcloud' | 'youtube'
     isLikes?: boolean
     tracks: Track[]
   } | null>(null)
@@ -1409,14 +1456,17 @@ export function LibraryView() {
     yandexPlaylists,
     spotifyPlaylists,
     soundcloudPlaylists,
+    youtubePlaylists,
     spotify,
     yandex,
     soundcloud,
+    youtube,
     social,
     refreshPlaylists,
     syncSpotifyLikes,
     syncYandexLikes,
     syncSoundCloudLikes,
+    syncYouTubeMusicLikes,
     playList,
     likeAll,
     notify
@@ -1437,14 +1487,17 @@ export function LibraryView() {
       yandexPlaylists: s.yandexPlaylists,
       spotifyPlaylists: s.spotifyPlaylists,
       soundcloudPlaylists: s.soundcloudPlaylists,
+      youtubePlaylists: s.youtubePlaylists,
       spotify: s.spotify,
       yandex: s.yandex,
       soundcloud: s.soundcloud,
+      youtube: s.youtube,
       social: s.social,
       refreshPlaylists: s.refreshPlaylists,
       syncSpotifyLikes: s.syncSpotifyLikes,
       syncYandexLikes: s.syncYandexLikes,
       syncSoundCloudLikes: s.syncSoundCloudLikes,
+      syncYouTubeMusicLikes: s.syncYouTubeMusicLikes,
       playList: s.playList,
       likeAll: s.likeAll,
       notify: s.notify
@@ -1454,7 +1507,15 @@ export function LibraryView() {
     void window.api.library().then(setAll)
     void refreshPlaylists()
   }, [refreshPlaylists])
-  useEffect(reload, [reload, liked, cached, yandex.connected, spotify.connected, soundcloud.connected])
+  useEffect(reload, [
+    reload,
+    liked,
+    cached,
+    yandex.connected,
+    spotify.connected,
+    soundcloud.connected,
+    youtube.connected
+  ])
   useEffect(() => window.api.onScanProgress(setScan), [])
 
   // When a local playlist is opened (from Sidebar, HomeView or card), jump straight to Playlists -> Personal
@@ -1473,8 +1534,10 @@ export function LibraryView() {
   )
 
   const list = useMemo(() => {
+    if (tab === 'spotify') return all.filter((t) => t.source === 'spotify')
     if (tab === 'yandex') return all.filter((t) => t.source === 'yandex')
     if (tab === 'soundcloud') return all.filter((t) => t.source === 'soundcloud')
+    if (tab === 'youtube') return all.filter((t) => t.source === 'youtube')
     if (tab === 'local') return all.filter((t) => t.source === 'local')
     return deduplicateAllTabTracks(all, cached)
   }, [all, tab, cached])
@@ -1531,9 +1594,14 @@ export function LibraryView() {
   }
   const doScan = async (): Promise<void> => {
     setScan(0)
-    await window.api.scanFolder()
-    setScan(null)
-    reload()
+    try {
+      await window.api.scanFolder()
+      reload()
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Ошибка сканирования папки')
+    } finally {
+      setScan(null)
+    }
   }
   const showLocalPlaylist = async (pl: LocalPlaylist): Promise<void> => {
     setOpenPl(null)
@@ -1598,18 +1666,42 @@ export function LibraryView() {
       setLoadingPl(false)
     }
   }
+  const openYouTubePlaylist = async (pl: YouTubeMusicPlaylistItem, autoPlay = false): Promise<void> => {
+    clearOpenedLocalPlaylist()
+    setLoadingPl(true)
+    try {
+      const tracks = await window.api.youtubePlaylistTracks(pl.isLikes ? 'likes' : pl.browseId)
+      setOpenPl({ title: pl.title, source: 'youtube', isLikes: pl.isLikes, tracks })
+      if (pl.isLikes) {
+        const f = await window.api.flags()
+        useStore.setState({ liked: new Set(f.liked), cached: new Set(f.cached) })
+      }
+      if (!tracks.length) {
+        notify('В плейлисте YouTube Music нет доступных треков')
+      } else if (autoPlay) {
+        playList(tracks, 0)
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Ошибка загрузки плейлиста YouTube Music')
+    } finally {
+      setLoadingPl(false)
+    }
+  }
 
   const totalPlaylists =
     yandexPlaylists.length +
     spotifyPlaylists.length +
     soundcloudPlaylists.length +
+    youtubePlaylists.length +
     localPlaylists.length +
     social.sharedPlaylists.length
   const tabs = [
     ['all', 'Все'],
     ['playlists', `Плейлисты (${totalPlaylists})`],
+    ['spotify', 'Spotify'],
     ['yandex', 'Яндекс'],
     ['soundcloud', 'SoundCloud'],
+    ['youtube', 'YouTube'],
     ['local', 'Локальные']
   ] as const
 
@@ -1640,6 +1732,14 @@ export function LibraryView() {
               className="flex items-center gap-2 bg-[#FF5500]/15 hover:bg-[#FF5500]/25 text-[#FF7733] border border-[#FF5500]/35 font-semibold rounded-full px-4 py-2 text-sm active:scale-95 transition-all"
             >
               <RefreshCw size={15} /> Синхронизировать SoundCloud
+            </button>
+          )}
+          {youtube.connected && (
+            <button
+              onClick={() => void syncYouTubeMusicLikes()}
+              className="flex items-center gap-2 bg-[#FF0033]/15 hover:bg-[#FF0033]/25 text-[#FF5577] border border-[#FF0033]/35 font-semibold rounded-full px-4 py-2 text-sm active:scale-95 transition-all"
+            >
+              <RefreshCw size={15} /> Синхронизировать YouTube
             </button>
           )}
           <button
@@ -1684,7 +1784,7 @@ export function LibraryView() {
                   : 'bg-white/5 hover:bg-white/10 text-zinc-300 border-white/10'
               }`}
             >
-              Мои плейлисты ({yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + localPlaylists.length})
+              Мои плейлисты ({yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + youtubePlaylists.length + localPlaylists.length})
             </button>
             <button
               onClick={() => setPlSubTab('shared')}
@@ -1700,9 +1800,9 @@ export function LibraryView() {
 
           {plSubTab === 'shared' ? (
             <SharedPlaylistsSection />
-          ) : yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + localPlaylists.length === 0 ? (
+          ) : yandexPlaylists.length + spotifyPlaylists.length + soundcloudPlaylists.length + youtubePlaylists.length + localPlaylists.length === 0 ? (
             <p className="text-zinc-400 mt-4">
-              Плейлистов пока нет. Войдите в Яндекс Музыку, Spotify или SoundCloud в левой панели, либо импортируйте плейлист в разделе «Импорт музыки».
+              Плейлистов пока нет. Войдите в Яндекс Музыку, Spotify, SoundCloud или YouTube Music в настройках, либо импортируйте плейлист в разделе «Импорт музыки».
             </p>
           ) : (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">
@@ -1753,7 +1853,7 @@ export function LibraryView() {
                 <PlaylistCard
                   key={`sc-${pl.id}`}
                   title={pl.title}
-                  subtitle={`${pl.count} треков`}
+                  subtitle={pl.isStream ? 'Лента подписок' : `${pl.count} треков`}
                   cover={pl.cover}
                   badge="soundcloud"
                   borderClass="border-[#FF5500]/25"
@@ -1762,10 +1862,34 @@ export function LibraryView() {
                       <div className="w-full aspect-square rounded-xl bg-gradient-to-br from-[#FF5500] via-orange-600 to-zinc-950 flex items-center justify-center shadow-md">
                         <Heart size={42} className="fill-white text-white drop-shadow" />
                       </div>
+                    ) : pl.isStream ? (
+                      <div className="w-full aspect-square rounded-xl bg-gradient-to-br from-orange-500 via-[#FF5500] to-zinc-950 flex items-center justify-center shadow-md">
+                        <Radio size={42} className="text-white drop-shadow" />
+                      </div>
                     ) : undefined
                   }
                   onOpen={() => void openSoundCloudPlaylist(pl, false)}
                   onPlay={() => void openSoundCloudPlaylist(pl, true)}
+                />
+              ))}
+
+              {youtubePlaylists.map((pl) => (
+                <PlaylistCard
+                  key={`yt-${pl.browseId}`}
+                  title={pl.title}
+                  subtitle={pl.subtitle || (pl.count > 0 ? `${pl.count} треков` : 'YouTube Music')}
+                  cover={pl.cover}
+                  badge="youtube"
+                  borderClass="border-[#FF0033]/25"
+                  customCover={
+                    pl.isLikes ? (
+                      <div className="w-full aspect-square rounded-xl bg-gradient-to-br from-[#FF0033] via-rose-600 to-zinc-950 flex items-center justify-center shadow-md">
+                        <Heart size={42} className="fill-white text-white drop-shadow" />
+                      </div>
+                    ) : undefined
+                  }
+                  onOpen={() => void openYouTubePlaylist(pl, false)}
+                  onPlay={() => void openYouTubePlaylist(pl, true)}
                 />
               ))}
 
@@ -2474,12 +2598,22 @@ export function ImportView() {
       setSpLists([])
       return
     }
+    let alive = true
     setSpLoading(true)
     window.api
       .spotifyPlaylists()
-      .then(setSpLists)
-      .catch(() => setSpLists([]))
-      .finally(() => setSpLoading(false))
+      .then((lists) => {
+        if (alive) setSpLists(lists)
+      })
+      .catch(() => {
+        if (alive) setSpLists([])
+      })
+      .finally(() => {
+        if (alive) setSpLoading(false)
+      })
+    return () => {
+      alive = false
+    }
   }, [spotify.connected])
 
   const runSpotifyImport = async (pl: SpotifyPlaylistItem): Promise<void> => {
@@ -2491,7 +2625,7 @@ export function ImportView() {
       const res = await window.api.spotifyImportPlaylist(pl.id, pl.title)
       setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       await refreshPlaylists()
-      notify(`Импортировано ${res.matched} из ${res.total} треков`)
+      notify(res.warning || `Импортировано ${res.matched} из ${res.total} треков`)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -2509,7 +2643,7 @@ export function ImportView() {
       setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       setUrl('')
       await refreshPlaylists()
-      notify(`Импортировано ${res.matched} из ${res.total} треков`)
+      notify(res.warning || `Импортировано ${res.matched} из ${res.total} треков`)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -2696,7 +2830,14 @@ export function ImportView() {
           <div className="w-full h-2 rounded-full bg-white/15 overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#1DB954] to-[#00F5D4] shadow-[0_0_8px_rgba(29,185,84,0.6)] transition-all duration-200"
-              style={{ width: progress.stage === 'parsing' ? '20%' : `${pct}%` }}
+              style={{
+                width:
+                  progress.stage === 'parsing'
+                    ? progress.total > 0
+                      ? `${Math.max(8, pct)}%`
+                      : '20%'
+                    : `${pct}%`
+              }}
             />
           </div>
         </div>
@@ -3505,8 +3646,18 @@ export function SettingsView() {
     logoutSpotify,
     soundcloud,
     soundcloudBusy,
+    soundcloudImporting,
     loginSoundCloud,
+    loginSoundCloudWithToken,
     logoutSoundCloud,
+    importSoundCloudLibrary,
+    youtube,
+    youtubeBusy,
+    youtubeImporting,
+    loginYouTubeMusic,
+    loginYouTubeMusicWithCookie,
+    logoutYouTubeMusic,
+    importYouTubeMusicLibrary,
     social,
     cloudSync,
     setAuthModalOpen,
@@ -3524,8 +3675,65 @@ export function SettingsView() {
     setView,
     notify,
     windowHidden
-  } = useStore()
+  } = useStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      updateSettings: s.updateSettings,
+      selectCustomBg: s.selectCustomBg,
+      clearCustomBg: s.clearCustomBg,
+      toggleNewYearTheme: s.toggleNewYearTheme,
+      discordStatus: s.discordStatus,
+      updateStatus: s.updateStatus,
+      checkUpdates: s.checkUpdates,
+      installUpdate: s.installUpdate,
+      crossfade: s.crossfade,
+      setCrossfade: s.setCrossfade,
+      yandex: s.yandex,
+      yandexBusy: s.yandexBusy,
+      loginYandex: s.loginYandex,
+      logoutYandex: s.logoutYandex,
+      spotify: s.spotify,
+      spotifyBusy: s.spotifyBusy,
+      loginSpotify: s.loginSpotify,
+      logoutSpotify: s.logoutSpotify,
+      soundcloud: s.soundcloud,
+      soundcloudBusy: s.soundcloudBusy,
+      soundcloudImporting: s.soundcloudImporting,
+      loginSoundCloud: s.loginSoundCloud,
+      loginSoundCloudWithToken: s.loginSoundCloudWithToken,
+      logoutSoundCloud: s.logoutSoundCloud,
+      importSoundCloudLibrary: s.importSoundCloudLibrary,
+      youtube: s.youtube,
+      youtubeBusy: s.youtubeBusy,
+      youtubeImporting: s.youtubeImporting,
+      loginYouTubeMusic: s.loginYouTubeMusic,
+      loginYouTubeMusicWithCookie: s.loginYouTubeMusicWithCookie,
+      logoutYouTubeMusic: s.logoutYouTubeMusic,
+      importYouTubeMusicLibrary: s.importYouTubeMusicLibrary,
+      social: s.social,
+      cloudSync: s.cloudSync,
+      setAuthModalOpen: s.setAuthModalOpen,
+      setUnlockModalOpen: s.setUnlockModalOpen,
+      waveSignOut: s.waveSignOut,
+      syncCloudNow: s.syncCloudNow,
+      waveBlacklist: s.waveBlacklist,
+      removeFromBlacklist: s.removeFromBlacklist,
+      refreshBlacklist: s.refreshBlacklist,
+      offlineCacheStats: s.offlineCacheStats,
+      refreshOfflineCache: s.refreshOfflineCache,
+      clearOfflineCache: s.clearOfflineCache,
+      sinkId: s.sinkId,
+      setOutputDevice: s.setOutputDevice,
+      setView: s.setView,
+      notify: s.notify,
+      windowHidden: s.windowHidden
+    }))
+  )
   const [confirmCacheClear, setConfirmCacheClear] = useState(false)
+  const [ytCookieOpen, setYtCookieOpen] = useState(false)
+  const [ytCookieInput, setYtCookieInput] = useState('')
+  const [scTokenOpen, setScTokenOpen] = useState(false)
+  const [scTokenInput, setScTokenInput] = useState('')
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([])
   const [audioDevicesLoading, setAudioDevicesLoading] = useState(false)
   const [bgBusy, setBgBusy] = useState(false)
@@ -4570,42 +4778,231 @@ export function SettingsView() {
         </div>
 
         <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-black/35 border border-white/10">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="font-semibold text-sm text-[#FF7733]">SoundCloud (API v2 OAuth)</div>
-              <div className="text-xs text-zinc-400">
-                {soundcloud.connected
-                  ? `Подключён: ${soundcloud.profile?.name ?? soundcloud.profile?.username}`
-                  : servicesUnlocked
-                    ? 'Не подключён — войдите для Likes, плейлистов, прямого стриминга HLS/progressive и «Моей волны»'
-                    : 'Заблокировано — войдите в Wave аккаунт и подтвердите подписку на @aidiotq'}
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-sm text-[#FF5577]">YouTube Music (InnerTube)</span>
+                {youtube.connected && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FF0033]/15 text-[#FF6688] border border-[#FF0033]/30 text-[10px] font-semibold">
+                    <Check size={10} /> Подключён
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                {youtube.connected
+                  ? `Подключён: ${youtube.profile?.name ?? 'YouTube Music'}${
+                      youtube.profile?.handle ? ` (${youtube.profile.handle})` : ''
+                    } · cookies защищают yt-dlp от анти-бота`
+                  : 'Не подключён — лайки, плейлисты, экспорт, «Моя волна» и cookies для yt-dlp против анти-бота'}
               </div>
             </div>
-            {soundcloud.connected ? (
-              <button
-                onClick={() => void logoutSoundCloud()}
-                className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all shrink-0"
-              >
-                Выйти
-              </button>
-            ) : servicesUnlocked ? (
-              <button
-                disabled={soundcloudBusy}
-                onClick={() => void loginSoundCloud()}
-                className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-50 text-white active:scale-95 transition-all shrink-0"
-              >
-                {soundcloudBusy ? 'Вход…' : 'Войти в SoundCloud'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setUnlockModalOpen(true)}
-                className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-white/10 hover:bg-[#00F5D4]/20 text-zinc-200 hover:text-[#00F5D4] border border-white/15 hover:border-[#00F5D4]/40 flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
-              >
-                <Lock size={12} /> Разблокировать доступ
-              </button>
-            )}
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              {youtube.connected ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={youtubeImporting}
+                    onClick={() => void importYouTubeMusicLibrary()}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#FF0033]/15 hover:bg-[#FF0033]/25 text-[#FF6688] border border-[#FF0033]/35 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    {youtubeImporting ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <CloudDownload size={12} />
+                    )}
+                    {youtubeImporting ? 'Импорт…' : 'Импорт медиатеки'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void logoutYouTubeMusic()}
+                    className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all"
+                  >
+                    Выйти
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={youtubeBusy}
+                    onClick={() => void loginYouTubeMusic()}
+                    className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF0033] hover:bg-[#ff1a47] disabled:opacity-50 text-white active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    {youtubeBusy && <Loader2 size={12} className="animate-spin" />}
+                    {youtubeBusy ? 'Вход…' : 'Войти'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={youtubeBusy}
+                    onClick={() => setYtCookieOpen((v) => !v)}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 text-zinc-200 border border-white/15 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    <KeyRound size={12} /> Вставить Cookie
+                  </button>
+                </>
+              )}
+            </div>
           </div>
+
+          {!youtube.connected && ytCookieOpen && (
+            <div className="flex flex-col gap-2 pt-2 border-t border-white/10">
+              <div className="text-[11px] text-zinc-400">
+                Вставьте строку Cookie из music.youtube.com (должна содержать SAPISID или __Secure-3PAPISID). Хранится зашифрованно через safeStorage.
+              </div>
+              <textarea
+                rows={2}
+                value={ytCookieInput}
+                onChange={(e) => setYtCookieInput(e.target.value)}
+                placeholder="SAPISID=...; SID=...; __Secure-3PAPISID=..."
+                className="w-full rounded-xl bg-black/50 border border-white/15 focus:border-[#FF5577]/60 px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none resize-none font-mono"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setYtCookieOpen(false)
+                    setYtCookieInput('')
+                  }}
+                  className="px-3 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 text-zinc-300 active:scale-95 transition-all"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={youtubeBusy || !ytCookieInput.trim()}
+                  onClick={async () => {
+                    const ok = await loginYouTubeMusicWithCookie(ytCookieInput)
+                    if (ok) {
+                      setYtCookieInput('')
+                      setYtCookieOpen(false)
+                    }
+                  }}
+                  className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF0033] hover:bg-[#ff1a47] disabled:opacity-50 text-white active:scale-95 transition-all"
+                >
+                  Сохранить Cookie
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-black/35 border border-white/10">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-sm text-[#FF7733]">SoundCloud (гибридный режим)</span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                    soundcloud.connected
+                      ? 'bg-[#FF5500]/15 text-[#FF8844] border-[#FF5500]/35'
+                      : 'bg-white/10 text-zinc-300 border-white/15'
+                  }`}
+                >
+                  {soundcloud.connected
+                    ? `@${soundcloud.profile?.username ?? soundcloud.profile?.name ?? 'user'}`
+                    : 'Гостевой режим · без логина'}
+                </span>
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                {soundcloud.connected
+                  ? `Подключён: @${soundcloud.profile?.username ?? soundcloud.profile?.name}${
+                      soundcloud.profile?.name && soundcloud.profile.name !== soundcloud.profile.username
+                        ? ` (${soundcloud.profile.name})`
+                        : ''
+                    } · доступны лайки, плейлисты и лента Stream`
+                  : soundcloud.sessionExpired
+                    ? 'Токен истёк — работает гостевой режим. Войдите снова для лайков, плейлистов и ленты Stream'
+                    : 'Поиск и стриминг работают без логина. Опциональный вход открывает Likes, плейлисты, Stream и более стабильные потоки'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              {soundcloud.connected ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={soundcloudImporting}
+                    onClick={() => void importSoundCloudLibrary()}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#FF5500]/15 hover:bg-[#FF5500]/25 text-[#FF8844] border border-[#FF5500]/35 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    {soundcloudImporting ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <CloudDownload size={12} />
+                    )}
+                    {soundcloudImporting ? 'Импорт…' : 'Импорт медиатеки'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void logoutSoundCloud()}
+                    className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-rose-500/20 hover:text-rose-300 active:scale-95 transition-all"
+                  >
+                    Выйти
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={soundcloudBusy}
+                    onClick={() => void loginSoundCloud()}
+                    className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-50 text-white active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    {soundcloudBusy && <Loader2 size={12} className="animate-spin" />}
+                    {soundcloudBusy ? 'Вход…' : 'Войти'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={soundcloudBusy}
+                    onClick={() => setScTokenOpen((v) => !v)}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 text-zinc-200 border border-white/15 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
+                  >
+                    <KeyRound size={12} /> Токен вручную
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {!soundcloud.connected && scTokenOpen && (
+            <div className="flex flex-col gap-2 pt-2 border-t border-white/10">
+              <div className="text-[11px] text-zinc-400">
+                Вставьте значение cookie <code className="text-zinc-200">oauth_token</code> с soundcloud.com. Токен проверяется через <code className="text-zinc-200">/me</code> и шифруется через safeStorage.
+              </div>
+              <input
+                type="password"
+                value={scTokenInput}
+                onChange={(e) => setScTokenInput(e.target.value)}
+                placeholder="2-298431-..."
+                className="w-full rounded-xl bg-black/50 border border-white/15 focus:border-[#FF7733]/60 px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none font-mono"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScTokenOpen(false)
+                    setScTokenInput('')
+                  }}
+                  className="px-3 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 text-zinc-300 active:scale-95 transition-all"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={soundcloudBusy || !scTokenInput.trim()}
+                  onClick={async () => {
+                    const ok = await loginSoundCloudWithToken(scTokenInput)
+                    if (ok) {
+                      setScTokenInput('')
+                      setScTokenOpen(false)
+                    }
+                  }}
+                  className="px-4 py-1.5 rounded-full text-xs font-bold bg-[#FF5500] hover:bg-[#FF661A] disabled:opacity-50 text-white active:scale-95 transition-all"
+                >
+                  Сохранить токен
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </section>
 

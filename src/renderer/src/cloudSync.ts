@@ -1,12 +1,61 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type {
   AppSettings,
+  CloudIntegrationRecord,
   CloudMomentInput,
   CloudPlaylistPayload,
   CloudTasteProfilePayload,
+  IntegrationProvider,
   Track,
   TrackMoment
 } from '../../shared/types'
+
+const SUPPORTED_INTEGRATION_PROVIDERS: readonly IntegrationProvider[] = [
+  'spotify',
+  'yandex',
+  'soundcloud',
+  'youtube'
+]
+
+function isSupportedIntegrationProvider(raw: string): raw is IntegrationProvider {
+  return (SUPPORTED_INTEGRATION_PROVIDERS as readonly string[]).includes(raw)
+}
+
+function parseFlexibleExpiresAt(raw: unknown): number | null {
+  if (raw == null || raw === '') return null
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 10_000_000_000 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    const num = Number(trimmed)
+    if (Number.isFinite(num) && num > 0) {
+      return num < 10_000_000_000 ? Math.round(num * 1000) : Math.round(num)
+    }
+    const parsed = Date.parse(trimmed)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+
+function isIgnorableIntegrationWriteError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { code?: unknown; status?: unknown; message?: unknown; details?: unknown }
+  const code = String(rec.code ?? '')
+  const status = Number(rec.status ?? 0)
+  const msg = `${String(rec.message ?? '')} ${String(rec.details ?? '')}`.toLowerCase()
+  return (
+    status === 400 ||
+    status === 403 ||
+    code === '23514' ||
+    code === '42501' ||
+    msg.includes('23514') ||
+    msg.includes('row-level security') ||
+    msg.includes('check constraint') ||
+    msg.includes('permission denied')
+  )
+}
 
 export type CloudSyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error'
 
@@ -15,6 +64,20 @@ export interface CloudSyncState {
   lastSyncedAt: number | null
   pendingChanges: number
   error: string | null
+}
+
+/** Unified PC <-> Android Handoff payload stored in Realtime Broadcast and user_preferences.prefs["handoff"]. */
+export interface HandoffPayload {
+  deviceId: string
+  deviceName: string
+  platform: 'windows' | 'android'
+  track: Track
+  queue: Track[]
+  queueIndex: number
+  positionSec: number
+  playing: boolean
+  effectPreset: string
+  updatedAtMs: number
 }
 
 /** Portable cross-device settings (strictly excludes local Windows paths, audio devices, hotkeys, and API keys). */
@@ -131,6 +194,9 @@ class WaveCloudSyncManager {
 
   private stateListeners = new Set<(s: CloudSyncState) => void>()
   private hydratedListeners = new Set<() => void>()
+  private integrationsSyncedListeners = new Set<() => void>()
+  private handoffHydratedListeners = new Set<(h: HandoffPayload) => void>()
+  private cachedHandoff: HandoffPayload | null | undefined = undefined
 
   constructor() {
     this.bindNetworkListeners()
@@ -170,6 +236,44 @@ class WaveCloudSyncManager {
     return () => this.hydratedListeners.delete(cb)
   }
 
+  onIntegrationsSynced(cb: () => void): () => void {
+    this.integrationsSyncedListeners.add(cb)
+    return () => this.integrationsSyncedListeners.delete(cb)
+  }
+
+  onHandoffHydrated(cb: (h: HandoffPayload) => void): () => void {
+    this.handoffHydratedListeners.add(cb)
+    return () => this.handoffHydratedListeners.delete(cb)
+  }
+
+  async saveHandoffToPrefs(handoff: HandoffPayload): Promise<void> {
+    const sb = this.client
+    const userId = this.userId
+    if (!sb || !userId || !isOnline()) return
+    this.cachedHandoff = handoff
+    try {
+      const { data } = await sb
+        .from('user_preferences')
+        .select('prefs')
+        .eq('user_id', userId)
+        .maybeSingle()
+      const existing =
+        data?.prefs && typeof data.prefs === 'object' && !Array.isArray(data.prefs)
+          ? (data.prefs as Record<string, unknown>)
+          : {}
+      await sb.from('user_preferences').upsert(
+        {
+          user_id: userId,
+          prefs: { ...existing, handoff },
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'user_id' }
+      )
+    } catch {
+      /* non-fatal offline handoff save */
+    }
+  }
+
   private emit(patch: Partial<CloudSyncState>): void {
     this.state = { ...this.state, ...patch }
     for (const fn of this.stateListeners) fn(this.state)
@@ -177,6 +281,66 @@ class WaveCloudSyncManager {
 
   private notifyHydrated(): void {
     for (const fn of this.hydratedListeners) fn()
+  }
+
+  private notifyIntegrationsSynced(): void {
+    for (const fn of this.integrationsSyncedListeners) fn()
+  }
+
+  /**
+   * Upserts a single provider integration row (`spotify`, `yandex`, `soundcloud`, `youtube`) into
+   * `public.user_integrations` in the same schema as Wave Android.
+   * Silently ignores RLS / constraint errors (`400`, `403`, `23514`) so local encrypted auth stays intact.
+   */
+  private async upsertIntegrationSafe(
+    sb: SupabaseClient,
+    userId: string,
+    rec: CloudIntegrationRecord
+  ): Promise<void> {
+    if (!rec?.accessToken || !isSupportedIntegrationProvider(rec.provider)) return
+    try {
+      const { error } = await sb.from('user_integrations').upsert(
+        {
+          user_id: userId,
+          provider: rec.provider,
+          access_token: rec.accessToken,
+          refresh_token: rec.refreshToken ?? null,
+          provider_user_id: rec.providerUserId ?? null,
+          provider_username: rec.providerUsername ?? null,
+          expires_at: rec.expiresAt && Number.isFinite(rec.expiresAt) ? Math.round(rec.expiresAt) : null,
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'user_id,provider' }
+      )
+      if (error && !isIgnorableIntegrationWriteError(error)) {
+        /* non-fatal cloud integration sync error; never log tokens */
+      }
+    } catch {
+      /* silently keep local session working */
+    }
+  }
+
+  async pushIntegration(provider: IntegrationProvider): Promise<void> {
+    const sb = this.client
+    const userId = this.userId
+    if (!sb || !userId || !isOnline()) return
+    try {
+      const rec = await window.api.exportServiceCredentials(provider)
+      if (rec) await this.upsertIntegrationSafe(sb, userId, rec)
+    } catch {
+      /* silently keep local session working */
+    }
+  }
+
+  async removeIntegration(provider: IntegrationProvider): Promise<void> {
+    const sb = this.client
+    const userId = this.userId
+    if (!sb || !userId || !isOnline()) return
+    try {
+      await sb.from('user_integrations').delete().eq('user_id', userId).eq('provider', provider)
+    } catch {
+      /* silent */
+    }
   }
 
   private countPending(): number {
@@ -213,6 +377,7 @@ class WaveCloudSyncManager {
 
   detach(): void {
     this.clearQueues()
+    this.cachedHandoff = undefined
     this.client = null
     this.userId = null
     this.emit({
@@ -328,8 +493,25 @@ class WaveCloudSyncManager {
         await this.flushPendingInternal(sb, userId)
       }
 
-      const [likesRes, playlistsRes, momentsRes, tasteRes, prefsRes] = await Promise.all([
-        sb.from('user_likes').select('track_id, track_meta, created_at').eq('user_id', userId),
+      const fetchAllCloudLikes = async (): Promise<{ data: any[]; error: any }> => {
+        const allRows: any[] = []
+        const PAGE = 1000
+        for (let from = 0; from < 10000; from += PAGE) {
+          const res = await sb
+            .from('user_likes')
+            .select('track_id, track_meta, created_at')
+            .eq('user_id', userId)
+            .range(from, from + PAGE - 1)
+          if (res.error) return { data: allRows, error: res.error }
+          const chunk = res.data ?? []
+          allRows.push(...chunk)
+          if (chunk.length < PAGE) break
+        }
+        return { data: allRows, error: null }
+      }
+
+      const [likesRes, playlistsRes, momentsRes, tasteRes, prefsRes, integrationsRes] = await Promise.all([
+        fetchAllCloudLikes(),
         sb
           .from('user_playlists')
           .select('client_key, title, description, cover_url, source_url, tracks, created_at, updated_at')
@@ -340,7 +522,11 @@ class WaveCloudSyncManager {
           .select('artists, genres, tags, blacklist, listening_tod, updated_at')
           .eq('user_id', userId)
           .maybeSingle(),
-        sb.from('user_preferences').select('prefs, updated_at').eq('user_id', userId).maybeSingle()
+        sb.from('user_preferences').select('prefs, updated_at').eq('user_id', userId).maybeSingle(),
+        sb
+          .from('user_integrations')
+          .select('provider, access_token, refresh_token, provider_user_id, provider_username, expires_at')
+          .eq('user_id', userId)
       ])
 
       const firstErr =
@@ -457,21 +643,71 @@ class WaveCloudSyncManager {
         )
       }
 
-      // 5. PREFERENCES: apply cloud portable preferences if present, otherwise upload local portable preferences
+      // 5. PREFERENCES: apply cloud portable preferences while strictly preserving prefs["handoff"]
       const cloudPrefsRow = prefsRes.data as any
-      const remotePrefs = sanitizeRemotePreferences(cloudPrefsRow?.prefs)
+      const rawRemotePrefs =
+        cloudPrefsRow?.prefs && typeof cloudPrefsRow.prefs === 'object' && !Array.isArray(cloudPrefsRow.prefs)
+          ? (cloudPrefsRow.prefs as Record<string, unknown>)
+          : {}
+      const remoteHandoff = rawRemotePrefs.handoff as HandoffPayload | undefined
+      if (remoteHandoff && typeof remoteHandoff === 'object' && remoteHandoff.track?.title && remoteHandoff.deviceId) {
+        this.cachedHandoff = remoteHandoff
+        for (const fn of this.handoffHydratedListeners) fn(remoteHandoff)
+      }
+      const remotePrefs = sanitizeRemotePreferences(rawRemotePrefs)
       if (Object.keys(remotePrefs).length > 0) {
         await window.api.updateSettings(remotePrefs)
       } else {
         const localSettings = await window.api.getSettings()
+        const mergedPrefs: Record<string, unknown> = {
+          ...rawRemotePrefs,
+          ...extractSyncablePreferences(localSettings),
+          ...(this.cachedHandoff ? { handoff: this.cachedHandoff } : {})
+        }
         await sb.from('user_preferences').upsert(
           {
             user_id: userId,
-            prefs: extractSyncablePreferences(localSettings),
+            prefs: mergedPrefs,
             updated_at: new Date().toISOString()
           },
           { onConflict: 'user_id' }
         )
+      }
+
+      // 6. USER_INTEGRATIONS: bidirectional sync for all 4 services (spotify, yandex, soundcloud, youtube)
+      //    Compatible with Wave Android; RLS/constraint errors (400/403/23514) are silently ignored.
+      if (!integrationsRes.error) {
+        try {
+          const cloudIntegrations: CloudIntegrationRecord[] = []
+          for (const r of (integrationsRes.data ?? []) as any[]) {
+            const provider = String(r.provider || '').trim().toLowerCase()
+            const accessToken = String(r.access_token || '').trim()
+            if (!isSupportedIntegrationProvider(provider) || !accessToken) continue
+            cloudIntegrations.push({
+              provider,
+              accessToken,
+              refreshToken: r.refresh_token ? String(r.refresh_token) : null,
+              providerUserId: r.provider_user_id ? String(r.provider_user_id) : null,
+              providerUsername: r.provider_username ? String(r.provider_username) : null,
+              expiresAt: parseFlexibleExpiresAt(r.expires_at)
+            })
+          }
+
+          if (cloudIntegrations.length > 0) {
+            await window.api.restoreCloudIntegrations(cloudIntegrations).catch(() => undefined)
+          }
+
+          const cloudProviders = new Set(cloudIntegrations.map((r) => r.provider))
+          const localIntegrations = await window.api.exportAllServiceCredentials().catch(() => [] as CloudIntegrationRecord[])
+          for (const localRec of localIntegrations) {
+            if (!cloudProviders.has(localRec.provider)) {
+              await this.upsertIntegrationSafe(sb, userId, localRec)
+            }
+          }
+          this.notifyIntegrationsSynced()
+        } catch {
+          /* non-fatal integration sync error */
+        }
       }
 
       this.notifyHydrated()
@@ -612,13 +848,41 @@ class WaveCloudSyncManager {
       this.tasteDirty = false
     }
 
-    // 5. Portable preferences
+    // 5. Portable preferences (strictly preserve existing prefs["handoff"] & unknown keys so PC sync never wipes Handoff)
     if (this.prefsDirty) {
       const settings = await window.api.getSettings()
+      let existingObj: Record<string, unknown> = {}
+      let preservedHandoff = this.cachedHandoff
+      try {
+        const { data: existingRow } = await sb
+          .from('user_preferences')
+          .select('prefs')
+          .eq('user_id', userId)
+          .maybeSingle()
+        if (existingRow?.prefs && typeof existingRow.prefs === 'object' && !Array.isArray(existingRow.prefs)) {
+          existingObj = existingRow.prefs as Record<string, unknown>
+          const remoteHandoff = existingObj.handoff as HandoffPayload | undefined
+          if (
+            remoteHandoff &&
+            typeof remoteHandoff === 'object' &&
+            (!preservedHandoff || Number(remoteHandoff.updatedAtMs || 0) >= Number(preservedHandoff.updatedAtMs || 0))
+          ) {
+            preservedHandoff = remoteHandoff
+            this.cachedHandoff = preservedHandoff
+          }
+        }
+      } catch {
+        /* use cached handoff if read fails */
+      }
+      const nextPrefs: Record<string, unknown> = {
+        ...existingObj,
+        ...extractSyncablePreferences(settings),
+        ...(preservedHandoff ? { handoff: preservedHandoff } : {})
+      }
       const { error } = await sb.from('user_preferences').upsert(
         {
           user_id: userId,
-          prefs: extractSyncablePreferences(settings),
+          prefs: nextPrefs,
           updated_at: new Date().toISOString()
         },
         { onConflict: 'user_id' }
@@ -648,20 +912,51 @@ class WaveCloudSyncManager {
     userId: string,
     playlists: CloudPlaylistPayload[]
   ): Promise<void> {
-    const rows = playlists.map((pl) => ({
+    // Keep local playlists (>500 tracks) intact on disk and sync up to 3000 tracks per playlist to Supabase.
+    // Large playlists are uploaded individually so one big playlist cannot exceed batch body limits;
+    // if Supabase rejects a huge JSONB payload with HTTP 413, gracefully fall back to 500 tracks for cloud only.
+    const buildRow = (pl: CloudPlaylistPayload, limit: number) => ({
       user_id: userId,
       client_key: pl.clientKey,
       title: pl.title,
       description: pl.description,
       cover_url: pl.coverUrl,
       source_url: pl.sourceUrl,
-      tracks: pl.tracks.slice(0, 500),
+      tracks: pl.tracks.slice(0, limit),
       track_count: pl.tracks.length,
       created_at: new Date(pl.createdAt > 0 ? pl.createdAt : Date.now()).toISOString(),
       updated_at: new Date().toISOString()
-    }))
-    const { error } = await sb.from('user_playlists').upsert(rows, { onConflict: 'user_id,client_key' })
-    if (error) throw error
+    })
+
+    const smallBatch: ReturnType<typeof buildRow>[] = []
+    const largePlaylists: CloudPlaylistPayload[] = []
+    for (const pl of playlists) {
+      if (pl.tracks.length > 400) largePlaylists.push(pl)
+      else smallBatch.push(buildRow(pl, 3000))
+    }
+
+    if (smallBatch.length > 0) {
+      const { error } = await sb.from('user_playlists').upsert(smallBatch, { onConflict: 'user_id,client_key' })
+      if (error) throw error
+    }
+
+    for (const pl of largePlaylists) {
+      const { error } = await sb
+        .from('user_playlists')
+        .upsert([buildRow(pl, 3000)], { onConflict: 'user_id,client_key' })
+      if (error) {
+        const status = Number((error as { status?: unknown }).status ?? 0)
+        const msg = String((error as { message?: unknown }).message ?? '').toLowerCase()
+        if (status === 413 || msg.includes('too large') || msg.includes('payload')) {
+          const retry = await sb
+            .from('user_playlists')
+            .upsert([buildRow(pl, 500)], { onConflict: 'user_id,client_key' })
+          if (retry.error) throw retry.error
+        } else {
+          throw error
+        }
+      }
+    }
   }
 
   private async upsertMoments(sb: SupabaseClient, userId: string, moments: TrackMoment[]): Promise<void> {

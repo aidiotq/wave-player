@@ -1,15 +1,20 @@
 import { createClient, type RealtimeChannel, type SupabaseClient, type SupportedStorage } from '@supabase/supabase-js'
 import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '../../config/supabase'
-import { cloudSync, type HandoffPayload } from './cloudSync'
-export type { HandoffPayload }
-
-export interface HandoffClaimPayload {
-  claimedByDeviceId: string
-  claimedAtMs: number
-}
+import {
+  buildWaveHandoffState,
+  cloudSync,
+  HANDOFF_MAX_AGE_MS,
+  HANDOFF_PAUSED_HIDE_MS,
+  HANDOFF_SEEK_DEBOUNCE_MS,
+  isHandoffValidForDisplay,
+  isLocalTrackForCloud,
+  type HandoffClaimPayload,
+  type HandoffPayload,
+  type WaveHandoffState
+} from './cloudSync'
+export type { HandoffClaimPayload, HandoffPayload, WaveHandoffState }
 import type {
   CloudBookmarkInput,
-  CloudIntegrationRecord,
   IntegrationProvider,
   JamPrivacy,
   JamTrackMeta,
@@ -420,8 +425,6 @@ class SupabaseSocialManager {
   }
 
   private presenceCh: RealtimeChannel | null = null
-  private handoffCh: RealtimeChannel | null = null
-  private handoffSubscribed = false
   private desktopDeviceId: string = (() => {
     try {
       const existing = typeof localStorage !== 'undefined' ? localStorage.getItem('wave_device_id') : null
@@ -434,7 +437,8 @@ class SupabaseSocialManager {
     }
   })()
   private dismissedHandoffUpdatedAtMs = 0
-  private lastHandoffPersistMs = 0
+  private handoffExpiryTimer: ReturnType<typeof setTimeout> | undefined
+  private handoffSeekDebounceTimer: ReturnType<typeof setTimeout> | undefined
   private signalCh: RealtimeChannel | null = null
   private profileCh: RealtimeChannel | null = null
   private friendshipsCh: RealtimeChannel | null = null
@@ -445,6 +449,7 @@ class SupabaseSocialManager {
   private intentionalTeardown = false
   private presenceSubscribed = false
   private realtimeSeq = 0
+  private teardownRealtimeInFlight: Promise<void> | null = null
   private reconnectAttempt = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private presenceHeartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -477,6 +482,13 @@ class SupabaseSocialManager {
     cloudSync.onHandoffHydrated((payload) => {
       this.handleIncomingHandoffState(payload)
     })
+    cloudSync.onHandoffClaimed((claim) => {
+      if (!claim?.claimedByDeviceId || claim.claimedByDeviceId === this.desktopDeviceId) return
+      clearTimeout(this.handoffExpiryTimer)
+      this.handoffExpiryTimer = undefined
+      this.emit({ remoteHandoff: null })
+      for (const fn of this.handoffClaimListeners) fn(claim)
+    })
   }
 
   getDeviceId(): string {
@@ -488,13 +500,41 @@ class SupabaseSocialManager {
     return () => this.handoffClaimListeners.delete(cb)
   }
 
-  private handleIncomingHandoffState(payload: HandoffPayload | null | undefined): void {
+  private scheduleHandoffExpiry(payload: WaveHandoffState): void {
+    clearTimeout(this.handoffExpiryTimer)
+    this.handoffExpiryTimer = undefined
+    const ttlMs = payload.isPlaying ? HANDOFF_MAX_AGE_MS : HANDOFF_PAUSED_HIDE_MS
+    const remainingMs = Math.max(500, payload.updatedAtMs + ttlMs - Date.now())
+    this.handoffExpiryTimer = setTimeout(() => {
+      this.handoffExpiryTimer = undefined
+      const cur = this.state.remoteHandoff
+      if (cur && !isHandoffValidForDisplay(cur, this.desktopDeviceId)) {
+        this.emit({ remoteHandoff: null })
+      }
+    }, remainingMs)
+  }
+
+  private handleIncomingHandoffState(payload: WaveHandoffState | null | undefined): void {
+    if (payload === null) {
+      clearTimeout(this.handoffExpiryTimer)
+      this.handoffExpiryTimer = undefined
+      if (this.state.remoteHandoff) {
+        this.emit({ remoteHandoff: null })
+      }
+      return
+    }
     if (!payload || !payload.deviceId || payload.deviceId === this.desktopDeviceId) return
-    if (!payload.track?.title) return
-    const ageMs = Date.now() - Number(payload.updatedAtMs || 0)
-    if (ageMs < -60_000 || ageMs > 24 * 60 * 60 * 1000) return
+    if (!isHandoffValidForDisplay(payload, this.desktopDeviceId)) {
+      if (this.state.remoteHandoff?.deviceId === payload.deviceId) {
+        clearTimeout(this.handoffExpiryTimer)
+        this.handoffExpiryTimer = undefined
+        this.emit({ remoteHandoff: null })
+      }
+      return
+    }
     if (Number(payload.updatedAtMs || 0) <= this.dismissedHandoffUpdatedAtMs) return
     this.emit({ remoteHandoff: payload })
+    this.scheduleHandoffExpiry(payload)
   }
 
   publishHandoffState(
@@ -502,65 +542,77 @@ class SupabaseSocialManager {
       track: Track
       queue: Track[]
       queueIndex: number
-      positionSec: number
-      playing: boolean
-      effectPreset: string
+      positionMs?: number
+      positionSec?: number
+      isPlaying?: boolean
+      playing?: boolean
+      effectPreset?: string
     },
-    forcePersist = false
+    optsOrForcePersist:
+      | boolean
+      | {
+          reason?: 'track_change' | 'play' | 'pause' | 'seek' | 'heartbeat' | 'unload'
+          forcePersist?: boolean
+        } = false
   ): void {
-    if (!this.state.userId || !input.track?.title || input.track.source === 'local') return
-    const safeQueue = input.queue.filter((t) => t.source !== 'local')
-    const idxInSafe = safeQueue.findIndex((t) => t.id === input.track.id)
-    const effectiveQueue = idxInSafe >= 0 ? safeQueue : [input.track, ...safeQueue]
-    const rawIdx = idxInSafe >= 0 ? idxInSafe : 0
-    const start = Math.max(0, Math.min(rawIdx - 5, Math.max(0, effectiveQueue.length - 30)))
-    const windowQueue = effectiveQueue.slice(start, start + 30)
-    const adjustedIdx = Math.max(0, Math.min(rawIdx - start, windowQueue.length - 1))
+    if (!this.state.userId || !input.track?.title) return
+    const opts =
+      typeof optsOrForcePersist === 'boolean'
+        ? { forcePersist: optsOrForcePersist }
+        : optsOrForcePersist
+    const positionMs =
+      typeof input.positionMs === 'number' && Number.isFinite(input.positionMs)
+        ? Math.max(0, Math.round(input.positionMs))
+        : Math.max(0, Math.round((Number(input.positionSec) || 0) * 1000))
+    const isPlaying = input.isPlaying ?? Boolean(input.playing)
 
-    const payload: HandoffPayload = {
+    const payload = buildWaveHandoffState({
       deviceId: this.desktopDeviceId,
       deviceName: 'Wave ПК (Windows)',
       platform: 'windows',
       track: input.track,
-      queue: windowQueue,
-      queueIndex: adjustedIdx,
-      positionSec: Math.max(0, Number(input.positionSec) || 0),
-      playing: Boolean(input.playing),
-      effectPreset: input.effectPreset || 'normal',
-      updatedAtMs: Date.now()
+      queue: input.queue,
+      queueIndex: input.queueIndex,
+      positionMs,
+      isPlaying,
+      effectPreset: input.effectPreset || 'normal'
+    })
+    if (!payload) return
+
+    const persistToPrefs =
+      opts.forcePersist ??
+      (opts.reason === 'track_change' ||
+        opts.reason === 'play' ||
+        opts.reason === 'pause' ||
+        opts.reason === 'seek' ||
+        opts.reason === 'heartbeat' ||
+        opts.reason === 'unload')
+
+    if (opts.reason === 'seek') {
+      clearTimeout(this.handoffSeekDebounceTimer)
+      this.handoffSeekDebounceTimer = setTimeout(() => {
+        this.handoffSeekDebounceTimer = undefined
+        void cloudSync.publishHandoff(payload, { persistToPrefs: true })
+      }, HANDOFF_SEEK_DEBOUNCE_MS)
+      return
     }
 
-    if (this.handoffCh && this.handoffSubscribed) {
-      void this.handoffCh
-        .send({ type: 'broadcast', event: 'handoff_state', payload })
-        .catch(() => undefined)
-    }
-
-    const now = Date.now()
-    if (forcePersist || now - this.lastHandoffPersistMs >= 18_000) {
-      this.lastHandoffPersistMs = now
-      void cloudSync.saveHandoffToPrefs(payload)
-    }
+    clearTimeout(this.handoffSeekDebounceTimer)
+    this.handoffSeekDebounceTimer = undefined
+    void cloudSync.publishHandoff(payload, { persistToPrefs })
   }
 
-  async claimRemoteHandoff(handoff: HandoffPayload): Promise<void> {
+  async claimRemoteHandoff(handoff: WaveHandoffState): Promise<void> {
+    clearTimeout(this.handoffExpiryTimer)
+    this.handoffExpiryTimer = undefined
     this.dismissedHandoffUpdatedAtMs = Math.max(this.dismissedHandoffUpdatedAtMs, Number(handoff.updatedAtMs || 0))
     this.emit({ remoteHandoff: null })
-    if (this.handoffCh && this.handoffSubscribed) {
-      await this.handoffCh
-        .send({
-          type: 'broadcast',
-          event: 'handoff_claim',
-          payload: {
-            claimedByDeviceId: this.desktopDeviceId,
-            claimedAtMs: Date.now()
-          } satisfies HandoffClaimPayload
-        })
-        .catch(() => undefined)
-    }
+    await cloudSync.sendHandoffClaim()
   }
 
   dismissRemoteHandoff(): void {
+    clearTimeout(this.handoffExpiryTimer)
+    this.handoffExpiryTimer = undefined
     const cur = this.state.remoteHandoff
     if (cur) {
       this.dismissedHandoffUpdatedAtMs = Math.max(this.dismissedHandoffUpdatedAtMs, Number(cur.updatedAtMs || 0))
@@ -897,13 +949,14 @@ class SupabaseSocialManager {
     if (!sb) return
     try {
       const { data } = await sb.auth.getSession()
-      const token = data.session?.access_token
+      const token = data.session?.access_token ?? null
+      cloudSync.setAccessToken(token)
       if (token) {
         await sb.realtime.setAuth(token)
         void window.api.setWaveAuthToken(token).catch(() => undefined)
       }
-    } catch {
-      /* ignore */
+    } catch (err) {
+      console.warn('[Wave Social] ensureRealtimeAuthSynced failed:', err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -918,9 +971,42 @@ class SupabaseSocialManager {
       this.authSubActive = true
       sb.auth.onAuthStateChange((event, session) => {
         const token = session?.access_token ?? null
+        cloudSync.setAccessToken(token)
         void window.api.setWaveAuthToken(token).catch(() => undefined)
         if (token) {
           void sb.realtime.setAuth(token)
+        }
+        if (event === 'SIGNED_OUT') {
+          cloudSync.detach()
+          this.stopPresenceLoops()
+          clearTimeout(this.reconnectTimer)
+          this.reconnectTimer = undefined
+          this.realtimeOnlineMap = {}
+          this.httpOnlineMap = {}
+          this.dismissedHandoffUpdatedAtMs = 0
+          this.lastPlaybackSnapshot = { playing: false, track: null }
+          void this.teardownRealtime(true)
+          if (this.state.userId) {
+            this.emit({
+              realtimeStatus: 'idle',
+              realtimeError: null,
+              userId: null,
+              email: null,
+              emailConfirmed: false,
+              profile: null,
+              friends: [],
+              incomingRequests: [],
+              outgoingRequests: [],
+              onlineMap: {},
+              incomingJamRequests: [],
+              cloudJam: { ...DEFAULT_CLOUD_JAM },
+              sharedPlaylists: [],
+              myTaste: null,
+              friendTasteMap: {},
+              remoteHandoff: null
+            })
+          }
+          return
         }
         if (session?.user) {
           this.emit({ emailConfirmed: Boolean(session.user.email_confirmed_at) })
@@ -933,6 +1019,7 @@ class SupabaseSocialManager {
     try {
       const { data } = await sb.auth.getSession()
       const token = data.session?.access_token ?? null
+      cloudSync.setAccessToken(token)
       void window.api.setWaveAuthToken(token).catch(() => undefined)
       if (token) {
         await sb.realtime.setAuth(token)
@@ -1104,7 +1191,9 @@ class SupabaseSocialManager {
     this.reconnectTimer = undefined
     this.realtimeOnlineMap = {}
     this.httpOnlineMap = {}
-    await this.teardownRealtime()
+    this.dismissedHandoffUpdatedAtMs = 0
+    this.lastPlaybackSnapshot = { playing: false, track: null }
+    await this.teardownRealtime(true)
     if (sb) {
       await sb.auth.signOut().catch(() => undefined)
     }
@@ -1186,12 +1275,14 @@ class SupabaseSocialManager {
 
     await Promise.allSettled([
       this.refreshFriendships().then(() => this.refreshFriendsHttpPresence(true)),
-      this.syncIntegrationsAfterLogin(announceSync),
       this.syncBookmarksAfterLogin(),
       this.refreshSharedPlaylists(),
       this.syncMyTasteSummary(),
-      cloudSync.syncOnSignIn(sb, userId)
+      cloudSync.syncOnSignIn(sb, userId, this.desktopDeviceId)
     ])
+    if (announceSync) {
+      for (const fn of this.integrationsSyncedListeners) fn()
+    }
   }
 
   async refreshMyProfile(): Promise<WaveProfile | null> {
@@ -1208,7 +1299,7 @@ class SupabaseSocialManager {
     this.emit({ profile: next })
     if (!wasSubscribed && next.tgSubscribed) {
       this.notify('✅ Подписка на @aidiotq подтверждена! Доступ к Spotify, Яндекс Музыке и SoundCloud открыт')
-      void this.syncIntegrationsAfterLogin(false)
+      void cloudSync.pullScope('integrations')
     }
     return next
   }
@@ -1246,115 +1337,15 @@ class SupabaseSocialManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Cloud Integrations Sync (Spotify, Yandex Music, SoundCloud <-> safeStorage)
+  // Cloud Integrations Sync (delegated to Wave Sync v2 `cloudSync`)
   // ---------------------------------------------------------------------------
 
-  private async syncIntegrationsAfterLogin(announce: boolean): Promise<void> {
-    const sb = this.ensureClient()
-    const userId = this.state.userId
-    if (!sb || !userId || this.state.profile?.tgSubscribed !== true) return
-
-    try {
-      const { data } = await sb.from('user_integrations').select('*').eq('user_id', userId)
-      const cloudRows: CloudIntegrationRecord[] = (data ?? [])
-        .map((r: any) => {
-          const prov = String(r.provider || '').trim().toLowerCase()
-          const expRaw = r.expires_at
-          const expNum =
-            expRaw == null || expRaw === ''
-              ? null
-              : Number.isFinite(Number(expRaw))
-                ? Number(expRaw)
-                : Number.isFinite(Date.parse(String(expRaw)))
-                  ? Date.parse(String(expRaw))
-                  : null
-          return {
-            provider: prov as IntegrationProvider,
-            accessToken: String(r.access_token || ''),
-            refreshToken: r.refresh_token ? String(r.refresh_token) : null,
-            providerUserId: r.provider_user_id ? String(r.provider_user_id) : null,
-            providerUsername: r.provider_username ? String(r.provider_username) : null,
-            expiresAt: expNum
-          }
-        })
-        .filter((r) => ['spotify', 'yandex', 'soundcloud', 'youtube'].includes(r.provider) && Boolean(r.accessToken))
-
-      if (cloudRows.length > 0) {
-        await window.api.restoreCloudIntegrations(cloudRows)
-        if (announce) {
-          const names = cloudRows.map((r) =>
-            r.provider === 'spotify'
-              ? 'Spotify'
-              : r.provider === 'yandex'
-                ? 'Яндекс'
-                : r.provider === 'youtube'
-                  ? 'YouTube Music'
-                  : 'SoundCloud'
-          )
-          this.notify(`Подтянуты сервисы аккаунта: ${names.join(', ')}`)
-        }
-      }
-
-      // Push any locally connected services that aren't in cloud yet
-      const cloudProviders = new Set(cloudRows.map((r) => r.provider))
-      const localAll = await window.api.exportAllServiceCredentials()
-      for (const localRec of localAll) {
-        if (!cloudProviders.has(localRec.provider)) {
-          await this.upsertIntegrationRecord(localRec)
-        }
-      }
-
-      for (const fn of this.integrationsSyncedListeners) fn()
-    } catch {
-      /* ignore network hiccups */
-    }
-  }
-
-  private async upsertIntegrationRecord(rec: CloudIntegrationRecord): Promise<void> {
-    const sb = this.ensureClient()
-    const userId = this.state.userId
-    if (!sb || !userId || !rec.accessToken) return
-    try {
-      await sb
-        .from('user_integrations')
-        .upsert(
-          {
-            user_id: userId,
-            provider: rec.provider,
-            access_token: rec.accessToken,
-            refresh_token: rec.refreshToken ?? null,
-            provider_user_id: rec.providerUserId ?? null,
-            provider_username: rec.providerUsername ?? null,
-            expires_at: rec.expiresAt && Number.isFinite(rec.expiresAt) ? Math.round(rec.expiresAt) : null,
-            updated_at: new Date().toISOString()
-          },
-          { onConflict: 'user_id,provider' }
-        )
-        .then(() => undefined)
-    } catch {
-      /* silently ignore RLS/constraint errors (400/403/23514) */
-    }
-  }
-
   async pushIntegrationToCloud(provider: IntegrationProvider): Promise<void> {
-    if (!this.state.userId) return
-    try {
-      const rec = await window.api.exportServiceCredentials(provider)
-      if (rec) await this.upsertIntegrationRecord(rec)
-    } catch {
-      /* silent */
-    }
+    await cloudSync.pushIntegration(provider)
   }
 
   async removeIntegrationFromCloud(provider: IntegrationProvider): Promise<void> {
-    const sb = this.ensureClient()
-    const userId = this.state.userId
-    if (!sb || !userId) return
-    try {
-      await sb.from('user_integrations').delete().eq('user_id', userId).eq('provider', provider)
-    } catch {
-      /* silent */
-    }
+    await cloudSync.removeIntegration(provider)
   }
 
   // ---------------------------------------------------------------------------
@@ -1687,7 +1678,7 @@ class SupabaseSocialManager {
             this.emit({ profile: nextProfile })
             if (!wasSubscribed && nextProfile.tgSubscribed) {
               this.notify('✅ Подписка на @aidiotq подтверждена! Доступ к Spotify, Яндекс Музыке и SoundCloud открыт')
-              void this.syncIntegrationsAfterLogin(false)
+              void cloudSync.pullScope('integrations')
             }
           }
         )
@@ -1722,27 +1713,8 @@ class SupabaseSocialManager {
         .subscribe()
       this.sharedListsCh = spl
 
-      // 6. Cross-device Handoff Broadcast Channel (PC <-> Android)
-      const handoff = sb.channel(`wave:handoff:${currentProf.id}`, {
-        config: { broadcast: { self: false } }
-      })
-      handoff
-        .on('broadcast', { event: 'handoff_state' }, ({ payload }) => {
-          if (mySeq !== this.realtimeSeq) return
-          this.handleIncomingHandoffState(payload as HandoffPayload)
-        })
-        .on('broadcast', { event: 'handoff_claim' }, ({ payload }) => {
-          if (mySeq !== this.realtimeSeq) return
-          const claim = payload as HandoffClaimPayload | undefined
-          if (!claim?.claimedByDeviceId || claim.claimedByDeviceId === this.desktopDeviceId) return
-          this.emit({ remoteHandoff: null })
-          for (const fn of this.handoffClaimListeners) fn(claim)
-        })
-        .subscribe((status) => {
-          if (mySeq !== this.realtimeSeq) return
-          this.handoffSubscribed = status === 'SUBSCRIBED'
-        })
-      this.handoffCh = handoff
+      // 6. Wave Sync v2 unified Realtime channel (`wave:sync:<userId>` — sync_nudge + handoff_update + handoff_claim)
+      cloudSync.attach(sb, currentProf.id, this.desktopDeviceId)
     })
   }
 
@@ -1752,41 +1724,70 @@ class SupabaseSocialManager {
       this.realtimeSeq++
     }
     this.presenceSubscribed = false
-    this.handoffSubscribed = false
-    clearInterval(this.jamHeartbeat)
-    clearTimeout(this.pendingReqTimer)
-    clearTimeout(this.tasteSyncTimer)
+    if (markIntentional) {
+      clearTimeout(this.handoffExpiryTimer)
+      this.handoffExpiryTimer = undefined
+      clearTimeout(this.handoffSeekDebounceTimer)
+      this.handoffSeekDebounceTimer = undefined
+      clearInterval(this.jamHeartbeat)
+      clearTimeout(this.pendingReqTimer)
+      clearTimeout(this.tasteSyncTimer)
+    }
     const sb = this.client
     const oldPresence = this.presenceCh
-    const oldHandoff = this.handoffCh
     const oldSignal = this.signalCh
     const oldProfile = this.profileCh
     const oldFriendships = this.friendshipsCh
     const oldSharedLists = this.sharedListsCh
-    const oldJamRoom = this.jamRoomCh
-    this.jamRoomCh = null
+    const oldJamRoom = markIntentional ? this.jamRoomCh : null
+    if (markIntentional) {
+      this.jamRoomCh = null
+    }
     this.presenceCh = null
-    this.handoffCh = null
     this.signalCh = null
     this.profileCh = null
     this.friendshipsCh = null
     this.sharedListsCh = null
-    if (sb) {
-      if (oldPresence) {
-        await oldPresence.untrack().catch(() => undefined)
-        await sb.removeChannel(oldPresence).catch(() => undefined)
+    const prev = this.teardownRealtimeInFlight
+    const task = (async () => {
+      if (prev) await prev.catch(() => undefined)
+      if (sb) {
+        if (oldPresence) {
+          await oldPresence.untrack().catch(() => undefined)
+          await sb.removeChannel(oldPresence).catch(() => undefined)
+        }
+        if (oldJamRoom) await sb.removeChannel(oldJamRoom).catch(() => undefined)
+        if (oldSignal) await sb.removeChannel(oldSignal).catch(() => undefined)
+        if (oldProfile) await sb.removeChannel(oldProfile).catch(() => undefined)
+        if (oldFriendships) await sb.removeChannel(oldFriendships).catch(() => undefined)
+        if (oldSharedLists) await sb.removeChannel(oldSharedLists).catch(() => undefined)
       }
-      if (oldHandoff) await sb.removeChannel(oldHandoff).catch(() => undefined)
-      if (oldJamRoom) await sb.removeChannel(oldJamRoom).catch(() => undefined)
-      if (oldSignal) await sb.removeChannel(oldSignal).catch(() => undefined)
-      if (oldProfile) await sb.removeChannel(oldProfile).catch(() => undefined)
-      if (oldFriendships) await sb.removeChannel(oldFriendships).catch(() => undefined)
-      if (oldSharedLists) await sb.removeChannel(oldSharedLists).catch(() => undefined)
+    })()
+    this.teardownRealtimeInFlight = task
+    try {
+      await task
+    } finally {
+      if (this.teardownRealtimeInFlight === task) {
+        this.teardownRealtimeInFlight = null
+      }
+    }
+  }
+
+  private sanitizeTrackMetaForBroadcast(track: JamTrackMeta | null): JamTrackMeta | null {
+    if (!track) return null
+    const isLocal = isLocalTrackForCloud({
+      source: track.source,
+      ref: track.ref
+    })
+    return {
+      ...track,
+      cover: sanitizeHttpUrl(track.cover),
+      ...(isLocal ? { ref: '' } : {})
     }
   }
 
   updateMyPresence(playing: boolean, track: JamTrackMeta | null): void {
-    this.lastPlaybackSnapshot = { playing, track }
+    this.lastPlaybackSnapshot = { playing, track: this.sanitizeTrackMetaForBroadcast(track) }
     void this.trackMyPresence()
     void this.pingMyPresenceHttp(false)
   }
@@ -2120,9 +2121,10 @@ class SupabaseSocialManager {
       positionSec: 0,
       playing: this.lastPlaybackSnapshot.playing
     }
+    const rawTrack = override?.track !== undefined ? override.track : snap.track
     const payload: CloudJamSyncPayload = {
       eventType,
-      track: override?.track !== undefined ? override.track : snap.track,
+      track: this.sanitizeTrackMetaForBroadcast(rawTrack),
       positionSec: override?.positionSec ?? snap.positionSec,
       playing: override?.playing ?? snap.playing,
       allowGuestQueue: this.state.cloudJam.allowGuestQueue,
@@ -2422,15 +2424,18 @@ class SupabaseSocialManager {
     const myId = this.state.userId
     if (!sb || !myId) throw new Error('Войдите в аккаунт Wave Player')
 
+    const isLocal = isLocalTrackForCloud(track)
     const sourceIds: Record<string, string> = {
-      source: track.source,
-      ref: track.ref
+      source: isLocal ? 'local' : track.source,
+      ref: isLocal ? '' : track.ref
     }
-    if (track.spotifyId || track.source === 'spotify') sourceIds.spotifyId = track.spotifyId || track.ref
-    if (track.source === 'yandex') sourceIds.yandexId = track.ref
-    if (track.source === 'soundcloud') sourceIds.soundcloudId = track.ref
-    if (track.source === 'deezer') sourceIds.deezerId = track.ref
-    if (track.source === 'youtube') sourceIds.youtubeId = track.ref
+    if (!isLocal) {
+      if (track.spotifyId || track.source === 'spotify') sourceIds.spotifyId = track.spotifyId || track.ref
+      if (track.source === 'yandex') sourceIds.yandexId = track.ref
+      if (track.source === 'soundcloud') sourceIds.soundcloudId = track.ref
+      if (track.source === 'deezer') sourceIds.deezerId = track.ref
+      if (track.source === 'youtube') sourceIds.youtubeId = track.ref
+    }
 
     const safeCover = sanitizeHttpUrl(track.cover)
     const { error } = await sb.from('shared_playlist_tracks').insert({

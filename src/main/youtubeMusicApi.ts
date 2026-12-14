@@ -585,6 +585,9 @@ export async function fetchYouTubeMusicLikes(syncToDb = true, maxTracks = 500): 
   if (syncToDb && tracks.length) {
     const now = Date.now()
     const stamped = tracks.map((t, i) => ({ ...t, liked: true, addedAt: now - i * 1000 }))
+    const alreadyLiked = new Set(
+      (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
+    )
     upsertTracks(stamped)
     const mark = db().prepare('UPDATE tracks SET liked=1, added_at=CASE WHEN added_at>0 THEN added_at ELSE ? END WHERE id=?')
     db().transaction((list: Track[]) => {
@@ -593,6 +596,7 @@ export async function fetchYouTubeMusicLikes(syncToDb = true, maxTracks = 500): 
 
     const seenArtists = new Set<string>()
     for (const t of stamped) {
+      if (alreadyLiked.has(t.id)) continue
       for (const name of splitArtistNames(t.artist)) {
         const key = name.toLowerCase()
         if (!seenArtists.has(key)) {
@@ -744,37 +748,52 @@ export async function createYouTubeMusicPlaylistWithTracks(
   }
   const cleanTitle = title.trim() || 'Wave Playlist'
   const total = tracks.length
-  const videoIds: string[] = []
+  const orderedIds: (string | null)[] = new Array(total).fill(null)
   let done = 0
+  let matchedCount = 0
   onProgress({ target: 'youtube', title: cleanTitle, done: 0, total, matched: 0 })
 
   let cursor = 0
   const workers = Array.from({ length: Math.min(3, Math.max(1, total)) }, async () => {
     while (cursor < total) {
-      const t = tracks[cursor++]
+      const idx = cursor++
+      const t = tracks[idx]
       if (!t) break
       try {
         const vid =
           t.youtubeId?.trim() ||
           (t.source === 'youtube' && t.ref ? String(t.ref).replace(/^yt:/, '').trim() : null) ||
           (await searchYouTubeMusicVideoId(t.artist, t.title, t.duration))
-        if (vid) videoIds.push(vid)
+        if (vid) {
+          orderedIds[idx] = vid
+          matchedCount++
+        }
       } catch {
         /* skip unmatched track */
       }
       done++
-      onProgress({ target: 'youtube', title: cleanTitle, done, total, matched: videoIds.length })
+      onProgress({ target: 'youtube', title: cleanTitle, done, total, matched: matchedCount })
     }
   })
   await Promise.all(workers)
+
+  const videoIds: string[] = []
+  const seenIds = new Set<string>()
+  for (const vid of orderedIds) {
+    if (vid && !seenIds.has(vid)) {
+      seenIds.add(vid)
+      videoIds.push(vid)
+    }
+  }
 
   const createBody: JsonObj = {
     title: cleanTitle,
     description: 'Экспортировано из Wave',
     privacyStatus: 'PRIVATE'
   }
-  if (videoIds.length > 0) {
-    createBody.videoIds = videoIds.slice(0, 50)
+  const initialBatch = videoIds.slice(0, 50)
+  if (initialBatch.length > 0) {
+    createBody.videoIds = initialBatch
   }
 
   const createdRoot = await postInnerTube('playlist/create', createBody, undefined, 20000)
@@ -783,10 +802,11 @@ export async function createYouTubeMusicPlaylistWithTracks(
     throw new Error('Не удалось создать плейлист в YouTube Music — проверьте вход в аккаунт')
   }
 
+  let transferred = initialBatch.length
   if (videoIds.length > 50) {
     for (let i = 50; i < videoIds.length; i += 50) {
       const chunk = videoIds.slice(i, i + 50)
-      await postInnerTube(
+      const editRes = await postInnerTube(
         'browse/edit_playlist',
         {
           playlistId,
@@ -798,15 +818,16 @@ export async function createYouTubeMusicPlaylistWithTracks(
         undefined,
         20000
       )
+      if (editRes) transferred += chunk.length
     }
   }
 
-  onProgress({ target: 'youtube', title: cleanTitle, done: total, total, matched: videoIds.length, finished: true })
+  onProgress({ target: 'youtube', title: cleanTitle, done: total, total, matched: transferred, finished: true })
   return {
     target: 'youtube',
     title: cleanTitle,
     total,
-    transferred: videoIds.length
+    transferred
   }
 }
 

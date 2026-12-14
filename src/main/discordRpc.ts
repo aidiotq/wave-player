@@ -160,8 +160,17 @@ async function pushActivity(payload: DiscordPresencePayload | null): Promise<voi
       activity
     })
   } catch {
-    /* Discord closed or rejected silently — reconnect later */
+    /* Discord closed or rejected silently — destroy stale socket & reconnect later */
+    const prev = client
+    client = null
     ready = false
+    if (prev) {
+      try {
+        void prev.destroy().catch(() => undefined)
+      } catch {
+        /* ignore */
+      }
+    }
     emitStatus()
     scheduleReconnect()
   }
@@ -175,12 +184,14 @@ async function connectSilently(): Promise<void> {
   if (connecting || (client && ready)) return
 
   connecting = true
+  let rpc: RPC.Client | null = null
   try {
-    const rpc = new RPC.Client({ transport: 'ipc' })
+    rpc = new RPC.Client({ transport: 'ipc' })
     client = rpc
+    const currentRpc = rpc
 
     rpc.on('ready', () => {
-      if (client !== rpc) return
+      if (client !== currentRpc) return
       ready = true
       connecting = false
       emitStatus()
@@ -188,7 +199,7 @@ async function connectSilently(): Promise<void> {
     })
 
     rpc.on('disconnected', () => {
-      if (client !== rpc) return
+      if (client !== currentRpc) return
       ready = false
       connecting = false
       client = null
@@ -202,7 +213,15 @@ async function connectSilently(): Promise<void> {
 
     await rpc.login({ clientId: DISCORD_CLIENT_ID })
   } catch {
-    // Discord is not running or IPC pipe is unavailable — silently retry later
+    // Discord is not running or IPC pipe is unavailable — only touch global state if this rpc is still active!
+    if (rpc && client !== rpc) {
+      try {
+        await rpc.destroy().catch(() => undefined)
+      } catch {
+        /* ignore */
+      }
+      return
+    }
     if (client) {
       try {
         await client.destroy().catch(() => undefined)

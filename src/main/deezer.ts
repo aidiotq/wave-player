@@ -890,9 +890,13 @@ let genreCache: { id: number; name: string }[] | null = null
 export async function genres(): Promise<{ id: number; name: string }[]> {
   if (!genreCache) {
     const r = await dz('/genre')
-    genreCache = (r.data ?? []).filter((g: any) => g.id !== 0).map((g: any) => ({ id: g.id, name: g.name }))
+    const mapped = (r.data ?? []).filter((g: any) => g.id !== 0).map((g: any) => ({ id: g.id, name: g.name }))
+    if (mapped.length > 0) {
+      genreCache = mapped
+    }
+    return mapped
   }
-  return genreCache ?? []
+  return genreCache
 }
 
 export async function genreArtists(id: number): Promise<{ id: number; name: string }[]> {
@@ -901,24 +905,192 @@ export async function genreArtists(id: number): Promise<{ id: number; name: stri
 }
 
 const artistIds = new Map<string, number | null>()
+const MAX_ARTIST_ID_CACHE = 1000
 export async function artistIdByName(name: string): Promise<number | null> {
   const clean = name.trim()
   if (!clean) return null
   if (artistIds.has(clean)) return artistIds.get(clean) ?? null
   const r = await dz(`/search/artist?q=${encodeURIComponent(clean)}&limit=1`)
-  let id: number | null = r.data?.[0]?.id ?? null
+  const validPrimary = Array.isArray(r?.data) && !r?.error
+  let id: number | null = r?.data?.[0]?.id ?? null
+  let validLookup = validPrimary
   if (!id && /[,&]|\s(?:feat|ft)\.?\s/i.test(clean)) {
     const primary = clean.split(/[,&]|\s(?:feat|ft)\.?\s/i)[0].trim()
     if (primary && primary !== clean) {
       const r2 = await dz(`/search/artist?q=${encodeURIComponent(primary)}&limit=1`)
-      id = r2.data?.[0]?.id ?? null
+      id = r2?.data?.[0]?.id ?? null
+      validLookup = validLookup && Array.isArray(r2?.data) && !r2?.error
     }
   }
-  artistIds.set(clean, id)
+  if (id !== null || validLookup) {
+    if (artistIds.size >= MAX_ARTIST_ID_CACHE) {
+      const oldest = artistIds.keys().next().value
+      if (oldest !== undefined) artistIds.delete(oldest)
+    }
+    artistIds.set(clean, id)
+  }
   return id
 }
 
 export async function albumGenre(albumId: number): Promise<string> {
   const r = await dz(`/album/${albumId}`)
   return r.genres?.data?.[0]?.name ?? ''
+}
+
+const DEEZER_TRACK_URL_RE = /(?:https?:\/\/)?(?:www\.)?deezer\.com\/(?:[a-z]{2}\/)?track\/(\d+)/i
+const DEEZER_HOST_RE = /(?:^|\/\/|\.)(?:deezer\.com|dzcdn\.net)(?:\/|$)/i
+const PURE_NUMERIC_ID_RE = /^\d{4,15}$/
+
+export interface DeezerTrackMeta {
+  id: string
+  title: string
+  artist: string
+  duration: number
+  album: string
+  cover: string
+  explicit: boolean
+}
+
+const deezerTrackMetaCache = new Map<string, { meta: DeezerTrackMeta; exp: number }>()
+
+/**
+ * Returns true if a URL belongs to Deezer web/API or dzcdn.net (including 30s cdns-preview-*.dzcdn.net).
+ * Such URLs must NEVER be treated as playable full audio streams.
+ */
+export function isDeezerOrPreviewUrl(raw: string | null | undefined): boolean {
+  const s = String(raw || '').trim()
+  if (!s) return false
+  return DEEZER_HOST_RE.test(s)
+}
+
+/**
+ * Extracts a numeric Deezer track ID from a Track object, raw ID, or deezer.com/track/<id> URL.
+ * Returns null for non-Deezer or synthetic `dz:itunes_*` IDs.
+ */
+export function extractDeezerTrackId(
+  input: string | Pick<Track, 'id' | 'source' | 'ref'> | null | undefined
+): string | null {
+  if (!input) return null
+  if (typeof input === 'string') {
+    const s = input.trim()
+    if (!s || /^dz:itunes_/i.test(s) || /^itunes:/i.test(s)) return null
+    const urlMatch = DEEZER_TRACK_URL_RE.exec(s)
+    if (urlMatch?.[1]) return urlMatch[1]
+    const dzPrefix = /^dz:(\d{4,15})$/i.exec(s)
+    if (dzPrefix?.[1]) return dzPrefix[1]
+    const deezerPrefix = /^deezer:(?:track:)?(\d{4,15})$/i.exec(s)
+    if (deezerPrefix?.[1]) return deezerPrefix[1]
+    if (PURE_NUMERIC_ID_RE.test(s)) return s
+    return null
+  }
+
+  const ref = String(input.ref || '').trim()
+  const id = String(input.id || '').trim()
+  if (/^dz:itunes_/i.test(id) || /^itunes:/i.test(ref)) return null
+
+  const refUrlMatch = DEEZER_TRACK_URL_RE.exec(ref)
+  if (refUrlMatch?.[1]) return refUrlMatch[1]
+  const idUrlMatch = DEEZER_TRACK_URL_RE.exec(id)
+  if (idUrlMatch?.[1]) return idUrlMatch[1]
+
+  const idPrefix = /^dz:(\d{4,15})$/i.exec(id)
+  if (idPrefix?.[1]) return idPrefix[1]
+  const refPrefix = /^(?:dz:|deezer:(?:track:)?)(\d{4,15})$/i.exec(ref)
+  if (refPrefix?.[1]) return refPrefix[1]
+
+  if (input.source === 'deezer' && PURE_NUMERIC_ID_RE.test(ref)) return ref
+  return null
+}
+
+/**
+ * Returns true when a Track represents a Deezer metadata item (either source==='deezer'
+ * or ref/id referencing deezer.com / dzcdn.net / dz:<id>).
+ */
+export function isDeezerMetadataTrack(t: Pick<Track, 'id' | 'source' | 'ref'> | null | undefined): boolean {
+  if (!t) return false
+  if (t.source === 'deezer') return true
+  if (isDeezerOrPreviewUrl(t.ref) || isDeezerOrPreviewUrl(t.id)) return true
+  if (/^dz:/i.test(String(t.id || '').trim())) return true
+  return false
+}
+
+/**
+ * Fetches canonical track metadata (`title`, `artist.name`, `duration`) from `https://api.deezer.com/track/<id>`.
+ */
+export async function fetchDeezerTrackMeta(
+  rawIdOrUrl: string,
+  signal?: AbortSignal
+): Promise<DeezerTrackMeta | null> {
+  const dzId = extractDeezerTrackId(rawIdOrUrl)
+  if (!dzId || signal?.aborted) return null
+
+  const cached = deezerTrackMetaCache.get(dzId)
+  if (cached && cached.exp > Date.now()) return cached.meta
+
+  const r = await dz(`/track/${encodeURIComponent(dzId)}`, signal)
+  if (!r || r.error || !r.id) return null
+
+  const title = String(r.title_short || r.title || '').trim()
+  const artist = String(r.artist?.name || '').trim()
+  const duration = Math.max(0, Math.round(Number(r.duration) || 0))
+  if (!title && !artist) return null
+
+  const meta: DeezerTrackMeta = {
+    id: String(r.id),
+    title,
+    artist,
+    duration,
+    album: String(r.album?.title || '').trim(),
+    cover: String(r.album?.cover_big || r.album?.cover_medium || r.artist?.picture_big || '').trim(),
+    explicit: Boolean(r.explicit_lyrics || r.explicit_content_lyrics === 1)
+  }
+
+  if (deezerTrackMetaCache.size > 400) {
+    const oldest = deezerTrackMetaCache.keys().next().value
+    if (oldest) deezerTrackMetaCache.delete(oldest)
+  }
+  deezerTrackMetaCache.set(dzId, { meta, exp: Date.now() + 30 * 60 * 1000 })
+  return meta
+}
+
+function looksLikeRawIdOrUrl(text: string): boolean {
+  const s = String(text || '').trim()
+  if (!s) return true
+  if (/^https?:\/\//i.test(s) || DEEZER_HOST_RE.test(s)) return true
+  if (/^(?:dz:|deezer:)?\d{4,15}$/i.test(s)) return true
+  return false
+}
+
+/**
+ * Ensures any Deezer track (including tracks with only an ID or deezer.com/dzcdn.net URL)
+ * has clean `title`, `artist`, and `duration` populated via `https://api.deezer.com/track/<id>`
+ * before entering the 5-stage audio resolver cascade.
+ */
+export async function hydrateDeezerTrackMetadata(track: Track, signal?: AbortSignal): Promise<Track> {
+  if (!isDeezerMetadataTrack(track)) return track
+  const needsMeta =
+    looksLikeRawIdOrUrl(track.title) ||
+    looksLikeRawIdOrUrl(track.artist) ||
+    !track.duration ||
+    track.duration <= 0
+  if (!needsMeta) {
+    return track.source === 'deezer' ? track : { ...track, source: 'deezer' }
+  }
+  const dzId = extractDeezerTrackId(track)
+  if (!dzId) return track.source === 'deezer' ? track : { ...track, source: 'deezer' }
+
+  const meta = await fetchDeezerTrackMeta(dzId, signal)
+  if (!meta) return track.source === 'deezer' ? track : { ...track, source: 'deezer' }
+
+  return {
+    ...track,
+    source: 'deezer',
+    ref: meta.id,
+    title: looksLikeRawIdOrUrl(track.title) ? meta.title : track.title,
+    artist: looksLikeRawIdOrUrl(track.artist) ? meta.artist : track.artist,
+    duration: track.duration > 0 ? track.duration : meta.duration,
+    album: track.album || meta.album,
+    cover: track.cover || meta.cover,
+    explicit: track.explicit ?? meta.explicit
+  }
 }

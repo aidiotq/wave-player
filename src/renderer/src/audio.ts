@@ -100,7 +100,13 @@ function applyDeckPlaybackRate(el: HTMLAudioElement): void {
   el.playbackRate = rate
 }
 
-// Re-apply pitch/rate and manage AudioContext idle suspension on playback transitions
+// Re-apply pitch/rate, manage AudioContext idle suspension, and log detailed MediaError diagnostics
+const MEDIA_ERR_NAMES: Record<number, string> = {
+  1: 'MEDIA_ERR_ABORTED',
+  2: 'MEDIA_ERR_NETWORK',
+  3: 'MEDIA_ERR_DECODE',
+  4: 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+}
 for (const el of decks) {
   el.addEventListener('loadedmetadata', () => applyDeckPlaybackRate(el))
   el.addEventListener('play', () => {
@@ -110,6 +116,25 @@ for (const el of decks) {
   el.addEventListener('playing', () => resumeAudioForPlayback())
   el.addEventListener('pause', () => scheduleSuspendAudioIfIdle())
   el.addEventListener('ended', () => scheduleSuspendAudioIfIdle())
+  el.addEventListener('error', () => {
+    if (!el.currentSrc && !el.src) return
+    const err = el.error
+    const code = err?.code ?? 0
+    const codeName = err ? (MEDIA_ERR_NAMES[err.code] ?? 'UNKNOWN') : 'NONE'
+    const src = el.currentSrc || el.src
+    const isForbiddenDirectDeezer = /(?:deezer\.com|dzcdn\.net)/i.test(src)
+    console.error(
+      `[Wave Audio] HTMLAudioElement error: mediaError.code=${code} (${codeName}) networkState=${el.networkState} readyState=${el.readyState} src=${src}${isForbiddenDirectDeezer ? ' [FORBIDDEN_DIRECT_DEEZER_URL]' : ''}`,
+      {
+        code,
+        codeName,
+        message: err?.message || '',
+        src,
+        networkState: el.networkState,
+        readyState: el.readyState
+      }
+    )
+  })
 }
 
 /** Synthesizes a warm, low-pass damped stereo hall Impulse Response for ConvolverNode reverb. */
@@ -272,10 +297,25 @@ export function resumeAudioForPlayback(): void {
   clearTimeout(idleSuspendTimer)
   idleSuspendTimer = undefined
   if (ctx && ctx.state === 'suspended') {
-    void ctx.resume().catch(() => undefined)
-  }
-  if (connected && autoGainEnabled) {
+    void ctx
+      .resume()
+      .then(() => {
+        if (connected && autoGainEnabled && isAnyAudioActive()) {
+          startNormalizeLoop()
+        }
+      })
+      .catch(() => undefined)
+  } else if (connected && autoGainEnabled) {
     startNormalizeLoop()
+  }
+}
+
+/** Pauses both decks and clears any in-flight crossfade cleanup (so outgoing deck never plays on). */
+export function pauseAllDecks(): void {
+  clearTimeout(fadeCleanup)
+  fadeCleanup = undefined
+  for (const el of decks) {
+    if (!el.paused) el.pause()
   }
 }
 
@@ -796,9 +836,9 @@ export function cancelMicroFade(): void {
   momentFadeTimer = undefined
   clearTimeout(momentFadeRestoreTimer)
   momentFadeRestoreTimer = undefined
-  if (connected && ctx && momentFadeGain && ctx.state === 'running') {
+  if (connected && ctx && momentFadeGain) {
     const now = ctx.currentTime
-    momentFadeGain.gain.cancelScheduledValues(now)
+    momentFadeGain.gain.cancelScheduledValues(0)
     momentFadeGain.gain.setValueAtTime(1, now)
   } else if (!connected) {
     applyEffectiveVolume()
@@ -838,14 +878,20 @@ export function seekWithMicroFade(targetSec: number, onSeekApplied?: (appliedSec
     const deckAtStart = el
     momentFadeTimer = setTimeout(() => {
       momentFadeTimer = undefined
-      if (decks[activeIdx] !== deckAtStart) return
-      deckAtStart.currentTime = clamped
-      onSeekApplied?.(clamped)
-      if (ctx && momentFadeGain && ctx.state === 'running') {
+      if (decks[activeIdx] === deckAtStart) {
+        deckAtStart.currentTime = clamped
+        onSeekApplied?.(clamped)
+      }
+      // Always restore momentFadeGain to 1 even if deck switched or AudioContext paused/suspended
+      if (ctx && momentFadeGain) {
         const t = ctx.currentTime
-        momentFadeGain.gain.cancelScheduledValues(t)
-        momentFadeGain.gain.setValueAtTime(0.001, t)
-        momentFadeGain.gain.linearRampToValueAtTime(1, t + fadeInSec)
+        momentFadeGain.gain.cancelScheduledValues(0)
+        if (ctx.state === 'running') {
+          momentFadeGain.gain.setValueAtTime(0.001, t)
+          momentFadeGain.gain.linearRampToValueAtTime(1, t + fadeInSec)
+        } else {
+          momentFadeGain.gain.setValueAtTime(1, t)
+        }
       }
     }, 26)
     return
@@ -895,7 +941,49 @@ function buildEqualPowerFadeIn(): Float32Array {
  * Manual track switch: performs a fast, click-free 150ms equal-power micro-fade
  * between Deck A and Deck B whenever audio is currently playing.
  */
+function sanitizePlayableStreamSrc(url: string): string {
+  const clean = String(url || '').trim()
+  // Deezer is strictly a metadata source — NEVER feed deezer.com or 30s cdns-preview-*.dzcdn.net directly to <audio>
+  if (/(?:^|\/\/|\.)(?:deezer\.com|dzcdn\.net)(?:\/|$)/i.test(clean)) {
+    console.error('[Wave Audio] Blocked direct Deezer/dzcdn URL from <audio>:', clean)
+    return ''
+  }
+  return clean
+}
+
+function scheduleSafeGainCurve(param: AudioParam, curve: Float32Array, now: number, durationSec: number, fallbackTarget: number): void {
+  const curVal = Number.isFinite(param.value) ? Math.max(0.0001, Math.min(1, param.value)) : fallbackTarget === 0 ? 1 : 0.0001
+  try {
+    // Clearing from t=0 cancels any active overlapping setValueCurveAtTime that cancelScheduledValues(now) would miss
+    param.cancelScheduledValues(0)
+    param.setValueCurveAtTime(curve, now, durationSec)
+  } catch {
+    try {
+      param.cancelScheduledValues(0)
+      param.setValueAtTime(curVal, now)
+      param.linearRampToValueAtTime(fallbackTarget, now + durationSec)
+    } catch {
+      param.value = fallbackTarget
+    }
+  }
+}
+
+function scheduleSafeGainValue(param: AudioParam, value: number, now: number): void {
+  try {
+    param.cancelScheduledValues(0)
+    param.setValueAtTime(value, now)
+  } catch {
+    param.value = value
+  }
+}
+
 export function playImmediate(url: string, onFail: (err?: unknown) => void, onMicroFadeDone?: () => void): void {
+  const safeUrl = sanitizePlayableStreamSrc(url)
+  if (!safeUrl) {
+    onFail(new Error('Blocked direct Deezer metadata/preview URL'))
+    return
+  }
+  url = safeUrl
   clearTimeout(fadeCleanup)
   ensureAudioCtx()
   resetNormalizeForNewTrack()
@@ -913,11 +1001,8 @@ export function playImmediate(url: string, onFail: (err?: unknown) => void, onMi
     const now = ctx.currentTime
     const prevGain = deckGains[prevIdx].gain
     const nextGain = deckGains[nextIdx].gain
-    prevGain.cancelScheduledValues(now)
-    prevGain.setValueCurveAtTime(buildEqualPowerFadeOut(prevGain.value), now, microSec)
-
-    nextGain.cancelScheduledValues(now)
-    nextGain.setValueCurveAtTime(buildEqualPowerFadeIn(), now, microSec)
+    scheduleSafeGainCurve(prevGain, buildEqualPowerFadeOut(prevGain.value), now, microSec, 0)
+    scheduleSafeGainCurve(nextGain, buildEqualPowerFadeIn(), now, microSec, 1)
 
     nextEl.src = url
     nextEl.currentTime = 0
@@ -943,10 +1028,8 @@ export function playImmediate(url: string, onFail: (err?: unknown) => void, onMi
 
   if (ctx && deckGains.length === 2) {
     const now = ctx.currentTime
-    deckGains[otherIdx].gain.cancelScheduledValues(now)
-    deckGains[otherIdx].gain.setValueAtTime(0, now)
-    deckGains[activeIdx].gain.cancelScheduledValues(now)
-    deckGains[activeIdx].gain.setValueAtTime(1, now)
+    scheduleSafeGainValue(deckGains[otherIdx].gain, 0, now)
+    scheduleSafeGainValue(deckGains[activeIdx].gain, 1, now)
   }
 
   const cur = decks[activeIdx]
@@ -967,6 +1050,12 @@ export function crossfadeTo(
   onFail: (err?: unknown) => void,
   onFadeDone?: () => void
 ): void {
+  const safeUrl = sanitizePlayableStreamSrc(url)
+  if (!safeUrl) {
+    onFail(new Error('Blocked direct Deezer metadata/preview URL'))
+    return
+  }
+  url = safeUrl
   if (fadeSec <= 0) {
     playImmediate(url, onFail, onFadeDone)
     return
@@ -985,11 +1074,8 @@ export function crossfadeTo(
     const now = ctx.currentTime
     const prevGain = deckGains[prevIdx].gain
     const nextGain = deckGains[nextIdx].gain
-    prevGain.cancelScheduledValues(now)
-    prevGain.setValueCurveAtTime(buildEqualPowerFadeOut(prevGain.value), now, fadeSec)
-
-    nextGain.cancelScheduledValues(now)
-    nextGain.setValueCurveAtTime(buildEqualPowerFadeIn(), now, fadeSec)
+    scheduleSafeGainCurve(prevGain, buildEqualPowerFadeOut(prevGain.value), now, fadeSec, 0)
+    scheduleSafeGainCurve(nextGain, buildEqualPowerFadeIn(), now, fadeSec, 1)
   }
 
   nextEl.src = url
@@ -1018,12 +1104,58 @@ export function getAnalyser(): AnalyserNode | null {
   return analyser
 }
 
-export function streamUrl(t: Track, forceFresh = false, forceOriginal = false, isPrefetch = false): string {
-  const base = `wave://stream/${encodeURIComponent(t.id)}`
+let streamProxyBaseUrl = ''
+let streamProxyToken = ''
+let streamProxyInitPromise: Promise<void> | null = null
+
+export function setStreamProxyConfig(baseUrl: string, token: string): void {
+  streamProxyBaseUrl = (baseUrl || '').replace(/\/+$/, '')
+  streamProxyToken = token || ''
+}
+
+export function hasStreamProxyConfig(): boolean {
+  return Boolean(streamProxyBaseUrl)
+}
+
+/** Lazily fetches the active 127.0.0.1 stream proxy port/token if not yet populated. */
+export function ensureStreamProxyConfig(): Promise<void> {
+  if (streamProxyBaseUrl) return Promise.resolve()
+  if (streamProxyInitPromise) return streamProxyInitPromise
+  if (typeof window === 'undefined' || !window.api?.getStreamProxyInfo) return Promise.resolve()
+  streamProxyInitPromise = window.api
+    .getStreamProxyInfo()
+    .then((info) => {
+      if (info?.baseUrl) {
+        setStreamProxyConfig(info.baseUrl, info.token)
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      streamProxyInitPromise = null
+    })
+  return streamProxyInitPromise
+}
+
+export function streamUrl(
+  t: Track,
+  forceFresh = false,
+  forceOriginal = false,
+  isPrefetch = false,
+  playSeq = 0
+): string {
+  if (!streamProxyBaseUrl) {
+    void ensureStreamProxyConfig()
+  }
+  const encodedId = encodeURIComponent(t.id)
+  const base = streamProxyBaseUrl
+    ? `${streamProxyBaseUrl}/stream/${encodedId}`
+    : `wave://stream/${encodedId}`
   const params: string[] = []
+  if (streamProxyBaseUrl && streamProxyToken) params.push(`token=${encodeURIComponent(streamProxyToken)}`)
   if (forceFresh) params.push('fresh=1')
   if (forceOriginal) params.push('original=1')
   if (isPrefetch) params.push('prefetch=1')
+  if (playSeq > 0) params.push(`seq=${playSeq}`)
   if (forceFresh || forceOriginal) params.push(`t=${Date.now()}`)
   return params.length > 0 ? `${base}?${params.join('&')}` : base
 }

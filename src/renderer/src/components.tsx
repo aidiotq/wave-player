@@ -19,6 +19,7 @@ import {
   Flag,
   Headphones,
   Heart,
+  History,
   Home,
   Library,
   ListPlus,
@@ -229,7 +230,7 @@ function TopProfileMenuPopover({
     }
   }, [onClose, triggerRef])
 
-  const go = (target: 'downloads' | 'import' | 'settings'): void => {
+  const go = (target: 'downloads' | 'history' | 'import' | 'settings'): void => {
     setView(target)
     onClose()
   }
@@ -327,6 +328,19 @@ function TopProfileMenuPopover({
               {offlineCount}
             </span>
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => go('history')}
+          className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-xs font-semibold transition-all active:scale-[0.99] ${
+            view === 'history'
+              ? 'bg-white/12 text-white'
+              : 'text-zinc-200 hover:text-white hover:bg-white/8'
+          }`}
+        >
+          <History size={15} className="text-[#00F5D4] shrink-0" />
+          <span className="truncate">История и статистика</span>
         </button>
 
         <button
@@ -953,10 +967,24 @@ export function JamPanel() {
   const [nick, setNick] = useState(defaultNick)
   const [codeInput, setCodeInput] = useState('')
   const [copied, setCopied] = useState(false)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
     if (!nick && defaultNick) setNick(defaultNick)
   }, [defaultNick])
+
+  useEffect(() => {
+    if (!jamOpen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') toggleJamPanel()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [jamOpen, toggleJamPanel])
+
+  useEffect(() => {
+    return () => clearTimeout(copiedTimerRef.current)
+  }, [])
 
   if (!jamOpen) return null
 
@@ -966,7 +994,8 @@ export function JamPanel() {
       await navigator.clipboard.writeText(jam.code)
       setCopied(true)
       notify(`Код Jam-комнаты ${jam.code} скопирован`)
-      setTimeout(() => setCopied(false), 1800)
+      clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = setTimeout(() => setCopied(false), 1800)
     } catch {
       notify('Не удалось скопировать код')
     }
@@ -1495,22 +1524,35 @@ export function ContrastSlider({
 function SupportModal({ onClose }: { onClose: () => void }) {
   const notify = useStore((s) => s.notify)
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      clearTimeout(copyTimerRef.current)
+    }
+  }, [onClose])
 
   const copyWallet = async (id: string, address: string): Promise<void> => {
     try {
       await navigator.clipboard.writeText(address)
       setCopiedId(id)
       notify('Скопировано')
-      setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000)
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000)
     } catch {
       notify('Не удалось скопировать адрес')
     }
   }
 
-  return (
+  return createPortal(
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+      className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -1581,7 +1623,8 @@ function SupportModal({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 
@@ -2246,6 +2289,7 @@ export function Sidebar() {
     openArtistPage,
     offlineTracks,
     offlineCount,
+    historyCount,
     playList
   } = useStore(
     useShallow((s) => ({
@@ -2265,6 +2309,7 @@ export function Sidebar() {
       openArtistPage: s.openArtistPage,
       offlineTracks: s.offlineTracks,
       offlineCount: s.offlineCacheStats.trackCount,
+      historyCount: s.listeningStats?.totalPlays ?? s.listeningHistory.length,
       playList: s.playList
     }))
   )
@@ -2381,6 +2426,7 @@ export function Sidebar() {
               aria-label="Развернуть медиатеку"
             >
               <PanelLeftOpen size={18} />
+            </button>
             <button
               type="button"
               onClick={() => openLibraryTab('all')}
@@ -2389,8 +2435,6 @@ export function Sidebar() {
               aria-label="Медиатека"
             >
               <Library size={18} />
-            </button>
-
             </button>
             <button
               ref={createBtnRef}
@@ -2610,6 +2654,46 @@ export function Sidebar() {
                     <span className="truncate">
                       Плейлист • {liked.size} {pluralTracksRu(liked.size)}
                     </span>
+                  </div>
+                </div>
+              )}
+            </button>
+          )}
+
+          {/* Pinned: История и статистика */}
+          {showLikedPinned && (
+            <button
+              type="button"
+              onClick={() => setView('history')}
+              title={`История и статистика · ${historyCount}`}
+              className={`group flex items-center transition-all active:scale-[0.98] border ${
+                sidebarCollapsed
+                  ? `w-12 h-12 rounded-xl justify-center p-0 ${
+                      view === 'history'
+                        ? 'ring-2 ring-[#00F5D4] border-transparent shadow-[0_0_16px_rgba(0,245,212,0.35)]'
+                        : 'border-transparent hover:scale-105'
+                    }`
+                  : `w-full gap-2.5 px-2 py-1.5 rounded-xl text-left ${
+                      view === 'history'
+                        ? 'bg-white/12 border-[#00F5D4]/45 text-white shadow-[0_0_16px_rgba(0,245,212,0.14)]'
+                        : 'border-transparent hover:bg-white/6 text-zinc-200 hover:text-white'
+                    }`
+              }`}
+            >
+              <span
+                className={`${
+                  sidebarCollapsed ? 'w-12 h-12 rounded-xl' : 'w-11 h-11 rounded-lg'
+                } bg-gradient-to-br from-cyan-500 via-teal-500 to-emerald-500 text-black flex items-center justify-center shrink-0 shadow-md`}
+              >
+                <History size={sidebarCollapsed ? 20 : 18} strokeWidth={2.3} />
+              </span>
+              {!sidebarCollapsed && (
+                <div className="min-w-0 flex-1">
+                  <div className={`text-[13px] font-semibold truncate ${view === 'history' ? 'text-[#00F5D4]' : 'text-white'}`}>
+                    История и статистика
+                  </div>
+                  <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                    {historyCount > 0 ? `Прослушиваний • ${historyCount}` : 'Хронология и топы'}
                   </div>
                 </div>
               )}
@@ -3370,18 +3454,24 @@ export const TrackList = memo(function TrackList({
   wave?: boolean
   onRemoveFromPlaylist?: (track: Track) => void
 }) {
+  const seen = new Map<string, number>()
   return (
     <div className="flex flex-col gap-0.5">
-      {tracks.map((t, i) => (
-        <TrackRow
-          key={t.id + i}
-          t={t}
-          i={i}
-          list={tracks}
-          wave={wave}
-          onRemoveFromPlaylist={onRemoveFromPlaylist}
-        />
-      ))}
+      {tracks.map((t, i) => {
+        const occ = seen.get(t.id) ?? 0
+        seen.set(t.id, occ + 1)
+        const stableKey = occ === 0 ? t.id : `${t.id}#${occ}`
+        return (
+          <TrackRow
+            key={stableKey}
+            t={t}
+            i={i}
+            list={tracks}
+            wave={wave}
+            onRemoveFromPlaylist={onRemoveFromPlaylist}
+          />
+        )
+      })}
     </div>
   )
 })
@@ -3701,24 +3791,30 @@ export function LyricsView({ ambient }: { ambient: [string, string] }) {
   useEffect(() => {
     if (!current) {
       setData(null)
+      setLoading(false)
       return
     }
     let alive = true
     setLoading(true)
     setData(null)
-    window.api
-      .lyrics(current.title, current.artist, current.duration)
-      .then((res) => {
-        if (alive) setData(res)
-      })
-      .catch(() => {
-        if (alive) setData(null)
-      })
-      .finally(() => {
-        if (alive) setLoading(false)
-      })
+    // Defer lyrics fetch by +600ms after track switch so t = 0ms stays 100% dedicated to audio start
+    const timer = setTimeout(() => {
+      if (!alive) return
+      window.api
+        .lyrics(current.title, current.artist, current.duration)
+        .then((res) => {
+          if (alive) setData(res)
+        })
+        .catch(() => {
+          if (alive) setData(null)
+        })
+        .finally(() => {
+          if (alive) setLoading(false)
+        })
+    }, 600)
     return () => {
       alive = false
+      clearTimeout(timer)
     }
   }, [current?.id])
 
@@ -4856,6 +4952,14 @@ export function PlayerBar({ ambient }: { ambient: [string, string] }) {
   const [panel, setPanel] = useState<'none' | 'eq' | 'fx' | 'sleep' | 'bookmarks'>('none')
   const togglePanel = (p: 'eq' | 'fx' | 'sleep' | 'bookmarks'): void =>
     setPanel((cur) => (cur === p ? 'none' : p))
+  useEffect(() => {
+    if (panel === 'none') return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setPanel('none')
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [panel])
   const t = s.current
   const btn = 'text-zinc-400 hover:text-white active:scale-95 transition-all'
   const sleepActive = s.sleepTimer.mode !== 'off'

@@ -109,6 +109,15 @@ export function WaveAuthModal() {
   }, [authModalOpen, step, resendCooldown])
 
   useEffect(() => {
+    if (!authModalOpen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setAuthModalOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [authModalOpen, setAuthModalOpen])
+
+  useEffect(() => {
     if (authModalOpen && step === 'otp') {
       const id = setTimeout(() => otpRefs.current[0]?.focus(), 40)
       return () => clearTimeout(id)
@@ -505,7 +514,7 @@ export function ServiceUnlockModal() {
       return
     }
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setUnlockModalOpen(false)
+      if (e.key === 'Escape' && !useStore.getState().authModalOpen) setUnlockModalOpen(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -762,6 +771,17 @@ export function FriendsDrawer() {
       notify: s.notify
     }))
   )
+
+  useEffect(() => {
+    if (!friendsOpen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !useStore.getState().authModalOpen && !useStore.getState().unlockModalOpen) {
+        toggleFriendsDrawer()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [friendsOpen, toggleFriendsDrawer])
 
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<WaveProfile[]>([])
@@ -1495,6 +1515,15 @@ export function SharedPlaylistsSection() {
     }
   }, [addSearch, openPl?.id])
 
+  useEffect(() => {
+    if (!createOpen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setCreateOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [createOpen])
+
   if (!social.profile) {
     return (
       <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-6 flex flex-col items-start gap-3">
@@ -1866,82 +1895,84 @@ export function SharedPlaylistsSection() {
         </div>
       )}
 
-      {createOpen && (
-        <div
-          onClick={() => setCreateOpen(false)}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-        >
+      {createOpen &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="wave-glass-modal w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 p-5 shadow-2xl flex flex-col gap-4"
+            onClick={() => setCreateOpen(false)}
+            className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-white">Создать общий плейлист</h3>
-              <button onClick={() => setCreateOpen(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400">
-                <X size={16} />
-              </button>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="wave-glass-modal w-full max-w-md rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 p-5 shadow-2xl flex flex-col gap-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-bold text-white">Создать общий плейлист</h3>
+                <button onClick={() => setCreateOpen(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400">
+                  <X size={16} />
+                </button>
+              </div>
+              <form onSubmit={(e) => void submitCreate(e)} className="flex flex-col gap-3.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Название плейлиста</label>
+                  <input
+                    autoFocus
+                    required
+                    value={newTitle}
+                    onChange={(e) => setNewTitle(e.target.value)}
+                    placeholder="Например: Ночной драйв с друзьями"
+                    maxLength={60}
+                    className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-400 mb-1.5">
+                    Выберите друзей ({selectedFriends.size} выбрано)
+                  </label>
+                  {social.friends.length === 0 ? (
+                    <div className="text-xs text-zinc-500 rounded-xl bg-black/30 p-3 border border-white/5">
+                      Сначала добавьте друзей в панели «Друзья» — плейлист можно создать и сейчас, а друзей пригласить позже.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
+                      {social.friends.map((f) => {
+                        const picked = selectedFriends.has(f.profile.id)
+                        return (
+                          <button
+                            key={f.friendshipId}
+                            type="button"
+                            onClick={() => toggleFriend(f.profile.id)}
+                            className={`rounded-xl px-3 py-2 border flex items-center justify-between gap-2 transition-all ${
+                              picked
+                                ? 'bg-[#00F5D4]/15 border-[#00F5D4]/45 text-white'
+                                : 'bg-black/35 border-white/10 text-zinc-300 hover:bg-white/5'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <UserAvatar username={f.profile.username} avatarUrl={f.profile.avatarUrl} size="sm" />
+                              <span className="text-xs font-semibold truncate">@{f.profile.username}</span>
+                            </div>
+                            {picked && <Check size={14} className="text-[#00F5D4] shrink-0" />}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={creating || !newTitle.trim()}
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-sm hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center justify-center gap-2"
+                >
+                  {creating ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+                  Создать плейлист
+                </button>
+              </form>
             </div>
-            <form onSubmit={(e) => void submitCreate(e)} className="flex flex-col gap-3.5">
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Название плейлиста</label>
-                <input
-                  autoFocus
-                  required
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="Например: Ночной драйв с друзьями"
-                  maxLength={60}
-                  className="w-full bg-black/45 border border-white/10 focus:border-[#00F5D4]/60 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-400 mb-1.5">
-                  Выберите друзей ({selectedFriends.size} выбрано)
-                </label>
-                {social.friends.length === 0 ? (
-                  <div className="text-xs text-zinc-500 rounded-xl bg-black/30 p-3 border border-white/5">
-                    Сначала добавьте друзей в панели «Друзья» — плейлист можно создать и сейчас, а друзей пригласить позже.
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
-                    {social.friends.map((f) => {
-                      const picked = selectedFriends.has(f.profile.id)
-                      return (
-                        <button
-                          key={f.friendshipId}
-                          type="button"
-                          onClick={() => toggleFriend(f.profile.id)}
-                          className={`rounded-xl px-3 py-2 border flex items-center justify-between gap-2 transition-all ${
-                            picked
-                              ? 'bg-[#00F5D4]/15 border-[#00F5D4]/45 text-white'
-                              : 'bg-black/35 border-white/10 text-zinc-300 hover:bg-white/5'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <UserAvatar username={f.profile.username} avatarUrl={f.profile.avatarUrl} size="sm" />
-                            <span className="text-xs font-semibold truncate">@{f.profile.username}</span>
-                          </div>
-                          {picked && <Check size={14} className="text-[#00F5D4] shrink-0" />}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                disabled={creating || !newTitle.trim()}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#1DB954] to-[#00F5D4] text-black font-bold text-sm hover:brightness-110 disabled:opacity-45 active:scale-95 transition-all flex items-center justify-center gap-2"
-              >
-                {creating ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
-                Создать плейлист
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

@@ -17,11 +17,17 @@ import type {
   DjPersona,
   DjVoice,
   FollowedArtist,
+  HistoryGetOptions,
+  ListeningHistoryEntry,
+  ListeningStatsSummary,
   LocalPlaylist,
+  SourceStatItem,
   Track,
   TrackBookmark,
   TrackMoment,
   TrackRadioStation,
+  TrackStatItem,
+  ArtistStatItem,
   UserTasteSummary,
   WaveBlacklistEntry
 } from '../shared/types'
@@ -37,6 +43,9 @@ import {
 import { sanitizeHotkeyAccelerator } from './agent/hotkeyManager'
 
 let _db: Database.Database | null = null
+let _dbClosed = false
+let _cachedDjKey: string | null = null
+let _cachedSettings: AppSettings | null = null
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tracks(
@@ -209,6 +218,20 @@ CREATE TABLE IF NOT EXISTS wave_recent_window(
    played_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_wave_recent_window_id ON wave_recent_window(id DESC);
+CREATE TABLE IF NOT EXISTS listening_history(
+   id INTEGER PRIMARY KEY AUTOINCREMENT,
+   track_id TEXT NOT NULL,
+   title TEXT NOT NULL,
+   artist TEXT NOT NULL,
+   album TEXT DEFAULT '',
+   duration INTEGER DEFAULT 0,
+   cover TEXT DEFAULT '',
+   source TEXT DEFAULT '',
+   track_json TEXT NOT NULL,
+   played_at INTEGER NOT NULL,
+   listened_sec INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_listening_history_played_at ON listening_history(played_at DESC);
 
 `
 
@@ -278,7 +301,11 @@ function migrateFollowedArtistsSchema(database: Database.Database): void {
 
 export function db(): Database.Database {
   if (!_db) {
+    if (_dbClosed) {
+      throw new Error('SQLite database is closed during shutdown')
+    }
     _db = new Database(join(app.getPath('userData'), 'wave.db'))
+    _db.pragma('busy_timeout = 5000')
     _db.pragma('journal_mode = WAL')
     _db.pragma('synchronous = NORMAL')
     _db.pragma('temp_store = MEMORY')
@@ -343,7 +370,19 @@ export function db(): Database.Database {
   return _db
 }
 
+export function checkpointDb(): void {
+  if (!_db) return
+  try {
+    _db.pragma('wal_checkpoint(PASSIVE)')
+  } catch {
+    /* ignore checkpoint error */
+  }
+}
+
 export function closeDb(): void {
+  _dbClosed = true
+  _cachedSettings = null
+  _cachedDjKey = null
   if (!_db) return
   try {
     _db.pragma('wal_checkpoint(TRUNCATE)')
@@ -867,29 +906,52 @@ export function listDjPlayedHistory(limit = 200): {
 export function hydrateTracks(tracks: Track[]): Track[] {
   if (!tracks.length) return tracks
   upsertTracks(tracks)
-  const likedSet = new Set(
-    (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
-  )
-  const cachedSet = new Set(
-    (db().prepare('SELECT id FROM tracks WHERE cached_path IS NOT NULL').all() as { id: string }[]).map((r) => r.id)
-  )
-  const addedMap = new Map<string, number>(
-    (db().prepare('SELECT id, added_at FROM tracks WHERE added_at IS NOT NULL AND added_at > 0').all() as { id: string; added_at: number }[]).map(
-      (r) => [r.id, r.added_at]
-    )
-  )
-  const offlineRows = db().prepare('SELECT track_key, track_id, file_path FROM offline_tracks').all() as {
-    track_key: string
-    track_id: string
-    file_path: string
-  }[]
+  const uniqueIds = [...new Set(tracks.map((t) => t.id).filter(Boolean))]
+  const likedSet = new Set<string>()
+  const cachedSet = new Set<string>()
+  const addedMap = new Map<string, number>()
+
+  // Query ONLY the requested track IDs in chunks instead of full-table scans
+  const CHUNK = 400
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK)
+    const placeholders = slice.map(() => '?').join(',')
+    const rows = db()
+      .prepare(`SELECT id, liked, cached_path, added_at FROM tracks WHERE id IN (${placeholders})`)
+      .all(...slice) as { id: string; liked: number; cached_path: string | null; added_at: number | null }[]
+    for (const r of rows) {
+      if (r.liked) likedSet.add(r.id)
+      if (r.cached_path) cachedSet.add(r.id)
+      if (r.added_at && r.added_at > 0) addedMap.set(r.id, r.added_at)
+    }
+  }
+
+  // Query ONLY matching offline_tracks keys/IDs (eliminates O(N_offline) existsSync storms on main thread!)
   const offlineKeySet = new Set<string>()
-  for (const r of offlineRows) {
-    if (r.file_path && existsSync(r.file_path)) {
+  const trackKeys = [...new Set(tracks.map((t) => makeOfflineTrackKey(t)).filter(Boolean))]
+  for (let i = 0; i < trackKeys.length; i += CHUNK) {
+    const slice = trackKeys.slice(i, i + CHUNK)
+    const placeholders = slice.map(() => '?').join(',')
+    const rows = db()
+      .prepare(`SELECT track_key, track_id FROM offline_tracks WHERE track_key IN (${placeholders})`)
+      .all(...slice) as { track_key: string; track_id: string }[]
+    for (const r of rows) {
       offlineKeySet.add(r.track_key)
       if (r.track_id) cachedSet.add(r.track_id)
     }
   }
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK)
+    const placeholders = slice.map(() => '?').join(',')
+    const rows = db()
+      .prepare(`SELECT track_key, track_id FROM offline_tracks WHERE track_id IN (${placeholders})`)
+      .all(...slice) as { track_key: string; track_id: string }[]
+    for (const r of rows) {
+      offlineKeySet.add(r.track_key)
+      if (r.track_id) cachedSet.add(r.track_id)
+    }
+  }
+
   return tracks.map((t) => ({
     ...t,
     liked: likedSet.has(t.id),
@@ -931,6 +993,78 @@ export function saveLocalPlaylist(title: string, tracks: Track[], sourceUrl = ''
   })(stampedTracks)
   const count = (db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(id) as { c: number }).c
   return { id, title: cleanTitle, description: cleanDesc, cover, sourceUrl, count, createdAt: now, cloudKey }
+}
+
+/**
+ * Reuses an existing imported playlist when `sourceUrl` already exists (prevents duplicate rows on re-import
+ * while preserving the playlist `id` and `cloud_key` for Wave Sync v2).
+ */
+export function saveOrUpdateImportedPlaylist(
+  title: string,
+  tracks: Track[],
+  sourceUrl = '',
+  description = ''
+): LocalPlaylist {
+  const cleanSource = (sourceUrl || '').trim()
+  if (
+    !cleanSource ||
+    cleanSource.startsWith('daylist:') ||
+    cleanSource === 'radio' ||
+    cleanSource === 'ai_dj'
+  ) {
+    return saveLocalPlaylist(title, tracks, sourceUrl, description)
+  }
+
+  const existing = db()
+    .prepare('SELECT id, title, description, cover, created_at, cloud_key FROM playlists WHERE source_url=? LIMIT 1')
+    .get(cleanSource) as
+    | { id: number; title: string; description: string | null; cover: string | null; created_at: number; cloud_key: string | null }
+    | undefined
+
+  if (!existing) {
+    return saveLocalPlaylist(title, tracks, cleanSource, description)
+  }
+
+  const now = Date.now()
+  const stampedTracks = tracks.map((t, pos) => ({
+    ...t,
+    addedAt:
+      t.addedAt && Number.isFinite(Number(t.addedAt)) && Number(t.addedAt) > 0
+        ? Math.round(Number(t.addedAt))
+        : now - pos * 1000
+  }))
+  upsertTracks(stampedTracks, { updateAddedAt: true })
+
+  const cleanTitle = title.trim().slice(0, 80) || existing.title || 'Мой плейлист'
+  const cleanDesc = (description.trim() || existing.description || '').slice(0, 250)
+  const cover = stampedTracks.find((t) => t.cover)?.cover || existing.cover || ''
+  const cloudKey = existing.cloud_key || `pl_${now}_${randomUUID().slice(0, 8)}`
+
+  const del = db().prepare('DELETE FROM playlist_tracks WHERE playlist_id=?')
+  const ins = db().prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position,added_at) VALUES(?,?,?,?)')
+  const upd = db().prepare('UPDATE playlists SET title=?, description=?, cover=?, cloud_key=? WHERE id=?')
+  db().transaction((list: Track[]) => {
+    upd.run(cleanTitle, cleanDesc, cover, cloudKey, existing.id)
+    del.run(existing.id)
+    list.forEach((t, pos) => {
+      const ts = t.addedAt && Number.isFinite(t.addedAt) && t.addedAt > 0 ? Math.round(t.addedAt) : now - pos * 1000
+      ins.run(existing.id, t.id, pos, ts)
+    })
+  })(stampedTracks)
+
+  const count = (
+    db().prepare('SELECT COUNT(*) c FROM playlist_tracks WHERE playlist_id=?').get(existing.id) as { c: number }
+  ).c
+  return {
+    id: existing.id,
+    title: cleanTitle,
+    description: cleanDesc,
+    cover,
+    sourceUrl: cleanSource,
+    count,
+    createdAt: existing.created_at,
+    cloudKey
+  }
 }
 
 export function upsertDaylistPlaylist(title: string, tracks: Track[], description = '', daylistMeta?: { timeOfDay: string; lastUpdated: number; nextUpdateAt: number }): LocalPlaylist {
@@ -1643,23 +1777,36 @@ function djKeyFilePath(): string {
 
 /** Main-process-only helper to decrypt the BYOK API key from safeStorage. Never pass this to renderer! */
 export function getDjApiKey(): string {
+  if (_cachedDjKey !== null) return _cachedDjKey
   const fp = djKeyFilePath()
-  if (!existsSync(fp)) return ''
+  if (!existsSync(fp)) {
+    _cachedDjKey = ''
+    return ''
+  }
   try {
     const buf = readFileSync(fp)
     const tag = buf.subarray(0, 4).toString('ascii')
     const payload = buf.subarray(4)
-    if (tag === 'ENC1' && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(payload).trim()
-    if (tag === 'RAW1') return payload.toString('utf-8').trim()
+    if (tag === 'ENC1' && safeStorage.isEncryptionAvailable()) {
+      _cachedDjKey = safeStorage.decryptString(payload).trim()
+      return _cachedDjKey
+    }
+    if (tag === 'RAW1') {
+      _cachedDjKey = payload.toString('utf-8').trim()
+      return _cachedDjKey
+    }
   } catch {
     /* ignore */
   }
+  _cachedDjKey = ''
   return ''
 }
 
 function saveDjApiKey(key: string): void {
   const fp = djKeyFilePath()
   const clean = key.trim()
+  _cachedDjKey = clean
+  _cachedSettings = null
   if (!clean) {
     if (existsSync(fp)) {
       try {
@@ -1691,17 +1838,22 @@ export function setDjApiKey(rawKey: string): AppSettings {
 }
 
 export function getSettings(): AppSettings {
+  if (_cachedSettings) {
+    return { ..._cachedSettings, superWaveMix: { ..._cachedSettings.superWaveMix } }
+  }
   const row = db().prepare("SELECT value FROM settings WHERE key='app'").get() as { value: string } | undefined
   const rawKey = getDjApiKey()
   const aiDjHasKey = Boolean(rawKey)
   const aiDjKeyMasked = maskApiKey(rawKey)
   if (!row) {
-    return {
+    const def: AppSettings = {
       ...DEFAULT_SETTINGS,
       superWaveMix: { ...DEFAULT_SETTINGS.superWaveMix },
       aiDjHasKey,
       aiDjKeyMasked
     }
+    _cachedSettings = def
+    return { ...def, superWaveMix: { ...def.superWaveMix } }
   }
   try {
     const parsed = JSON.parse(row.value) as Partial<AppSettings> & { aiDjLlmProvider?: string }
@@ -1711,7 +1863,7 @@ export function getSettings(): AppSettings {
     const djReady = provider === 'wave_builtin' || aiDjHasKey
     const aiDjVoice = normalizeDjVoice(parsed.aiDjVoice, parsed.aiDjVoiceEnabled)
     const aiDjVoiceEnabled = aiDjVoice !== 'off'
-    return {
+    const resolved: AppSettings = {
       crossSyncLikes: Boolean(parsed.crossSyncLikes),
       preferGlobalUncensored: parsed.preferGlobalUncensored ?? DEFAULT_SETTINGS.preferGlobalUncensored,
       yandexQuality: parsed.yandexQuality === '192' ? '192' : '320',
@@ -1789,6 +1941,8 @@ export function getSettings(): AppSettings {
       gameModeEnabled: Boolean(parsed.gameModeEnabled),
       suspendGraphicsInBackground: parsed.suspendGraphicsInBackground ?? DEFAULT_SETTINGS.suspendGraphicsInBackground
     }
+    _cachedSettings = resolved
+    return { ...resolved, superWaveMix: { ...resolved.superWaveMix } }
   } catch {
     return {
       ...DEFAULT_SETTINGS,
@@ -1923,6 +2077,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     aiDjKeyMasked: _mask,
     ...safeToStore
   } = next
+  _cachedSettings = { ...next, superWaveMix: { ...next.superWaveMix } }
   db()
     .prepare("INSERT INTO settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(JSON.stringify(safeToStore))
@@ -1938,6 +2093,23 @@ function isRemoteHttpUrl(raw: string): boolean {
   return /^https?:\/\//i.test(s)
 }
 
+function isLocalTrackForCloud(t: Track | null | undefined): boolean {
+  if (!t) return true
+  if (t.source === 'local') return true
+  const refLower = String(t.ref || '').trim().toLowerCase()
+  const idLower = String(t.id || '').trim().toLowerCase()
+  return (
+    refLower.startsWith('file://') ||
+    refLower.startsWith('content://') ||
+    /^[a-z]:[\\/]/i.test(refLower) ||
+    refLower.startsWith('\\\\') ||
+    idLower.startsWith('local:') ||
+    idLower.startsWith('local_') ||
+    idLower.startsWith('file://') ||
+    idLower.startsWith('content://')
+  )
+}
+
 function sanitizeTrackForCloud(t: Track): Track {
   return {
     id: String(t.id || '').trim(),
@@ -1951,8 +2123,9 @@ function sanitizeTrackForCloud(t: Track): Track {
     genre: String(t.genre || '').trim().slice(0, 80),
     ...(t.bpm ? { bpm: Math.round(Number(t.bpm)) } : {}),
     source: t.source,
-    ref: t.source === 'local' ? '' : String(t.ref || '').trim().slice(0, 300),
+    ref: isLocalTrackForCloud(t) ? '' : String(t.ref || '').trim().slice(0, 300),
     ...(t.spotifyId ? { spotifyId: String(t.spotifyId).trim().slice(0, 120) } : {}),
+    ...(t.youtubeId ? { youtubeId: String(t.youtubeId).trim().slice(0, 120) } : {}),
     liked: true,
     ...(t.addedAt && Number.isFinite(Number(t.addedAt)) ? { addedAt: Math.round(Number(t.addedAt)) } : {})
   }
@@ -1966,6 +2139,17 @@ export function listLikedTracks(): Track[] {
     .map(sanitizeTrackForCloud)
 }
 
+export function unlikeTracksByIds(ids: string[]): string[] {
+  const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || '').trim()).filter(Boolean))]
+  if (cleanIds.length) {
+    const stmt = db().prepare('UPDATE tracks SET liked=0 WHERE id=?')
+    db().transaction((list: string[]) => {
+      for (const id of list) stmt.run(id)
+    })(cleanIds)
+  }
+  return (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
+}
+
 export function mergeCloudLikes(tracks: Track[]): string[] {
   if (tracks.length) {
     const valid = tracks.filter(
@@ -1975,7 +2159,7 @@ export function mergeCloudLikes(tracks: Track[]): string[] {
         t.id.trim().length > 0 &&
         typeof t.title === 'string' &&
         t.title.trim().length > 0 &&
-        t.source !== 'local'
+        !isLocalTrackForCloud(t)
     )
     if (valid.length) {
       upsertTracks(valid)
@@ -1999,8 +2183,14 @@ export function exportLocalPlaylistsForCloud(): CloudPlaylistPayload[] {
   return all.map((pl) => {
     const clientKey = pl.cloudKey && pl.cloudKey.trim() ? pl.cloudKey.trim() : `pl_${pl.createdAt}_${pl.id}`
     const tracks = getLocalPlaylistTracks(pl.id)
-      .filter((t) => t.source !== 'local')
+      .filter((t) => !isLocalTrackForCloud(t))
       .map((t) => ({ ...sanitizeTrackForCloud(t), liked: Boolean(t.liked) }))
+    let latestMs = Number.isFinite(Number(pl.createdAt)) && pl.createdAt > 0 ? pl.createdAt : Date.now()
+    for (const tr of tracks) {
+      if (tr.addedAt && Number.isFinite(tr.addedAt) && tr.addedAt > latestMs) {
+        latestMs = tr.addedAt
+      }
+    }
     return {
       clientKey,
       title: pl.title,
@@ -2008,9 +2198,74 @@ export function exportLocalPlaylistsForCloud(): CloudPlaylistPayload[] {
       coverUrl: isRemoteHttpUrl(pl.cover) ? pl.cover.trim() : '',
       sourceUrl: pl.sourceUrl && !pl.sourceUrl.startsWith('daylist:') ? pl.sourceUrl : '',
       tracks,
-      createdAt: pl.createdAt
+      createdAt: pl.createdAt,
+      updatedAt: new Date(latestMs).toISOString()
     }
   })
+}
+
+export function deleteLocalPlaylistsByCloudKeys(keys: string[]): LocalPlaylist[] {
+  const cleanKeys = [...new Set((Array.isArray(keys) ? keys : []).map((k) => String(k || '').trim()).filter(Boolean))]
+  if (cleanKeys.length) {
+    const all = listLocalPlaylists().filter((pl) => !pl.isDaylist && !pl.sourceUrl.startsWith('daylist:'))
+    const keySet = new Set(cleanKeys)
+    const idsToDelete: number[] = []
+    for (const pl of all) {
+      const effectiveKey = pl.cloudKey && pl.cloudKey.trim() ? pl.cloudKey.trim() : `pl_${pl.createdAt}_${pl.id}`
+      if (keySet.has(effectiveKey)) {
+        idsToDelete.push(pl.id)
+      }
+    }
+    if (idsToDelete.length) {
+      db().transaction((ids: number[]) => {
+        const delTracks = db().prepare('DELETE FROM playlist_tracks WHERE playlist_id=?')
+        const delPl = db().prepare('DELETE FROM playlists WHERE id=?')
+        for (const id of ids) {
+          delTracks.run(id)
+          delPl.run(id)
+        }
+      })(idsToDelete)
+    }
+  }
+  return listLocalPlaylists()
+}
+
+export function mergeCloudFollowedArtists(items: FollowedArtist[]): FollowedArtist[] {
+  if (Array.isArray(items) && items.length > 0) {
+    db().transaction(() => {
+      for (const item of items) {
+        const name = String(item?.name || '').trim().slice(0, 160)
+        if (!name) continue
+        const key = resolveFollowedArtistKey({
+          id: item.id,
+          deezerId: item.deezerId,
+          name
+        })
+        if (!key.id) continue
+        const picture = isRemoteHttpUrl(item.picture || item.pictureUrl || '')
+          ? String(item.picture || item.pictureUrl || '').trim()
+          : ''
+        const fans = Math.max(0, Math.round(Number(item.fans) || 0))
+        const ts = Math.max(0, Math.round(Number(item.createdAt || item.addedAt) || Date.now()))
+        if (key.deezerId > 0 && key.nameKey && key.nameKey !== key.id) {
+          db().prepare('DELETE FROM followed_artists WHERE id=?').run(key.nameKey)
+        }
+        db()
+          .prepare(
+            `INSERT INTO followed_artists(id, deezer_id, name, picture, fans, created_at)
+             VALUES(?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET
+               deezer_id=CASE WHEN excluded.deezer_id>0 THEN excluded.deezer_id ELSE deezer_id END,
+               name=CASE WHEN excluded.name!='' THEN excluded.name ELSE name END,
+               picture=CASE WHEN picture='' AND excluded.picture!='' THEN excluded.picture ELSE picture END,
+               fans=CASE WHEN excluded.fans>fans THEN excluded.fans ELSE fans END,
+               created_at=CASE WHEN excluded.created_at>created_at THEN excluded.created_at ELSE created_at END`
+          )
+          .run(key.id, key.deezerId, name, picture, fans, ts)
+      }
+    })()
+  }
+  return listFollowedArtists()
 }
 
 export function mergeCloudPlaylists(items: CloudPlaylistPayload[]): LocalPlaylist[] {
@@ -2026,7 +2281,7 @@ export function mergeCloudPlaylists(items: CloudPlaylistPayload[]): LocalPlaylis
       const srcUrl = String(item.sourceUrl || '').trim().slice(0, 300)
       const createdAt = Number.isFinite(Number(item.createdAt)) && Number(item.createdAt) > 0 ? Math.round(Number(item.createdAt)) : Date.now()
       const validTracks = (Array.isArray(item.tracks) ? item.tracks : []).filter(
-        (t) => t && typeof t.id === 'string' && t.id.trim() && typeof t.title === 'string' && t.title.trim() && t.source !== 'local'
+        (t) => t && typeof t.id === 'string' && t.id.trim() && typeof t.title === 'string' && t.title.trim() && !isLocalTrackForCloud(t)
       )
 
       let existing = db()
@@ -2247,4 +2502,353 @@ export function mergeCloudTasteProfile(profile: CloudTasteProfilePayload): void 
       }
     }
   })()
+}
+
+// ============================================================================
+// Persistent Listening History & Taste Statistics (`listening_history` table)
+// Never cleared by init, settings changes, network errors, or cloudSync!
+// Cleared ONLY via explicit user confirmation calling `clearListeningHistory()`.
+// ============================================================================
+
+const MAX_LISTENING_HISTORY_ROWS = 2000
+const HISTORY_ARTIST_SPLIT_RE = /\s*(?:,|;|×|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*|\s+(?:&|x|\+)\s+/i
+const VALID_TRACK_SOURCES = new Set<Track['source']>(['local', 'deezer', 'youtube', 'yandex', 'spotify', 'soundcloud'])
+
+function sanitizeHistorySource(raw: unknown): Track['source'] {
+  const s = String(raw || '').trim().toLowerCase() as Track['source']
+  return VALID_TRACK_SOURCES.has(s) ? s : 'deezer'
+}
+
+function normalizeHistoryStatKey(raw: string): string {
+  return String(raw || '')
+    .replace(/ё/gi, 'е')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+}
+
+function parseHistoryTrackJson(row: {
+  track_id: string
+  title: string
+  artist: string
+  album: string | null
+  duration: number | null
+  cover: string | null
+  source: string | null
+  track_json: string | null
+}): Track {
+  const fallbackSource = sanitizeHistorySource(row.source)
+  if (row.track_json) {
+    try {
+      const parsed = JSON.parse(row.track_json) as Partial<Track> | null
+      if (parsed && typeof parsed === 'object' && typeof parsed.id === 'string' && parsed.id.trim()) {
+        return {
+          id: parsed.id,
+          title: String(parsed.title || row.title || 'Без названия'),
+          artist: String(parsed.artist ?? row.artist ?? ''),
+          artistId: typeof parsed.artistId === 'number' ? parsed.artistId : undefined,
+          album: String(parsed.album ?? row.album ?? ''),
+          albumId: typeof parsed.albumId === 'number' ? parsed.albumId : undefined,
+          duration: Math.max(0, Math.round(Number(parsed.duration ?? row.duration) || 0)),
+          cover: String(parsed.cover ?? row.cover ?? ''),
+          genre: String(parsed.genre ?? ''),
+          bpm: typeof parsed.bpm === 'number' ? parsed.bpm : undefined,
+          source: sanitizeHistorySource(parsed.source ?? fallbackSource),
+          ref: String(parsed.ref ?? row.track_id),
+          spotifyId: typeof parsed.spotifyId === 'string' ? parsed.spotifyId : undefined,
+          youtubeId: typeof parsed.youtubeId === 'string' ? parsed.youtubeId : undefined,
+          explicit: typeof parsed.explicit === 'boolean' ? parsed.explicit : undefined
+        }
+      }
+    } catch {
+      /* fall through to column reconstruction */
+    }
+  }
+  return {
+    id: row.track_id,
+    title: row.title || 'Без названия',
+    artist: row.artist || '',
+    album: row.album || '',
+    duration: Math.max(0, Math.round(Number(row.duration) || 0)),
+    cover: row.cover || '',
+    genre: '',
+    source: fallbackSource,
+    ref: row.track_id
+  }
+}
+
+export function recordListeningHistory(
+  track: Track,
+  listenedSec: number,
+  playedAt?: number,
+  updateRowId?: number
+): { id: number } | null {
+  if (!track || typeof track.id !== 'string' || !track.id.trim()) return null
+  const safeListenedSec = Math.max(1, Math.min(86400, Math.round(Number(listenedSec) || 0)))
+  const safeTrackId = track.id.trim().slice(0, 240)
+  const database = db()
+
+  if (updateRowId && Number.isSafeInteger(updateRowId) && updateRowId > 0) {
+    const res = database
+      .prepare('UPDATE listening_history SET listened_sec = MAX(listened_sec, ?) WHERE id = ? AND track_id = ?')
+      .run(safeListenedSec, updateRowId, safeTrackId)
+    if (res.changes > 0) {
+      return { id: updateRowId }
+    }
+  }
+
+  const safeTitle = String(track.title || 'Без названия').trim().slice(0, 300)
+  const safeArtist = String(track.artist || '').trim().slice(0, 300)
+  const safeAlbum = String(track.album || '').trim().slice(0, 300)
+  const safeDuration = Math.max(0, Math.round(Number(track.duration) || 0))
+  const safeCover = String(track.cover || '').trim().slice(0, 1000)
+  const safeSource = sanitizeHistorySource(track.source)
+  const safePlayedAt =
+    typeof playedAt === 'number' && Number.isFinite(playedAt) && playedAt > 0 ? Math.round(playedAt) : Date.now()
+
+  const serializableTrack: Track = {
+    id: safeTrackId,
+    title: safeTitle,
+    artist: safeArtist,
+    ...(typeof track.artistId === 'number' ? { artistId: track.artistId } : {}),
+    album: safeAlbum,
+    ...(typeof track.albumId === 'number' ? { albumId: track.albumId } : {}),
+    duration: safeDuration,
+    cover: safeCover,
+    genre: String(track.genre || '').slice(0, 120),
+    ...(typeof track.bpm === 'number' && track.bpm > 0 ? { bpm: track.bpm } : {}),
+    source: safeSource,
+    ref: String(track.ref || safeTrackId).slice(0, 500),
+    ...(track.spotifyId ? { spotifyId: String(track.spotifyId).slice(0, 120) } : {}),
+    ...(track.youtubeId ? { youtubeId: String(track.youtubeId).slice(0, 64) } : {}),
+    ...(typeof track.explicit === 'boolean' ? { explicit: track.explicit } : {})
+  }
+
+  let insertedId = 0
+  database.transaction(() => {
+    const info = database
+      .prepare(
+        `INSERT INTO listening_history(track_id, title, artist, album, duration, cover, source, track_json, played_at, listened_sec)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        safeTrackId,
+        safeTitle,
+        safeArtist,
+        safeAlbum,
+        safeDuration,
+        safeCover,
+        safeSource,
+        JSON.stringify(serializableTrack),
+        safePlayedAt,
+        safeListenedSec
+      )
+    insertedId = Number(info.lastInsertRowid) || 0
+
+    // Keep strictly the latest MAX_LISTENING_HISTORY_ROWS (2000) records
+    const countRow = database.prepare('SELECT COUNT(*) AS c FROM listening_history').get() as { c: number }
+    if ((countRow?.c ?? 0) > MAX_LISTENING_HISTORY_ROWS) {
+      database
+        .prepare(
+          `DELETE FROM listening_history
+           WHERE id NOT IN (
+             SELECT id FROM listening_history ORDER BY played_at DESC, id DESC LIMIT ?
+           )`
+        )
+        .run(MAX_LISTENING_HISTORY_ROWS)
+    }
+  })()
+
+  return insertedId > 0 ? { id: insertedId } : null
+}
+
+interface RawListeningHistoryRow {
+  id: number
+  track_id: string
+  title: string
+  artist: string
+  album: string | null
+  duration: number | null
+  cover: string | null
+  source: string | null
+  track_json: string | null
+  played_at: number
+  listened_sec: number
+}
+
+export function getListeningHistory(opts?: HistoryGetOptions): ListeningHistoryEntry[] {
+  const safeLimit = Math.max(1, Math.min(MAX_LISTENING_HISTORY_ROWS, Math.round(Number(opts?.limit) || 500)))
+  const rawSearch = typeof opts?.search === 'string' ? opts.search.trim() : ''
+  const normSearch = rawSearch ? normalizeHistoryStatKey(rawSearch) : ''
+
+  const rows = (
+    normSearch
+      ? db()
+          .prepare('SELECT * FROM listening_history ORDER BY played_at DESC, id DESC LIMIT ?')
+          .all(MAX_LISTENING_HISTORY_ROWS)
+      : db()
+          .prepare('SELECT * FROM listening_history ORDER BY played_at DESC, id DESC LIMIT ?')
+          .all(safeLimit)
+  ) as RawListeningHistoryRow[]
+
+  const out: ListeningHistoryEntry[] = []
+  for (const row of rows) {
+    if (normSearch) {
+      const hay = normalizeHistoryStatKey(`${row.title} ${row.artist} ${row.album || ''}`)
+      if (!hay.includes(normSearch)) continue
+    }
+    const track = parseHistoryTrackJson(row)
+    out.push({
+      id: row.id,
+      trackId: row.track_id,
+      title: row.title,
+      artist: row.artist,
+      album: row.album || '',
+      duration: Math.max(0, Math.round(Number(row.duration) || track.duration || 0)),
+      cover: row.cover || track.cover || '',
+      source: sanitizeHistorySource(row.source || track.source),
+      track,
+      playedAt: Number(row.played_at) || 0,
+      listenedSec: Math.max(0, Math.round(Number(row.listened_sec) || 0))
+    })
+    if (out.length >= safeLimit) break
+  }
+  return out
+}
+
+export function getListeningHistoryStats(nowMs = Date.now()): ListeningStatsSummary {
+  const entries = getListeningHistory({ limit: MAX_LISTENING_HISTORY_ROWS })
+
+  const nowDate = new Date(nowMs)
+  const startOfTodayMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime()
+  const startOfWeekMs = nowMs - 7 * 24 * 60 * 60 * 1000
+
+  let totalSecToday = 0
+  let totalSecWeek = 0
+  let totalSecAllTime = 0
+
+  const artistMap = new Map<string, { displayName: string; plays: number; sec: number; cover: string }>()
+  const trackMap = new Map<string, { track: Track; plays: number; sec: number }>()
+  const sourceCounts = new Map<Track['source'], number>()
+  const hourBuckets = [0, 0, 0, 0] // 0=morning(6-11), 1=day(12-17), 2=evening(18-22), 3=night(23-5)
+
+  for (const entry of entries) {
+    const dur = Math.max(1, entry.listenedSec || 0)
+    totalSecAllTime += dur
+    if (entry.playedAt >= startOfTodayMs) totalSecToday += dur
+    if (entry.playedAt >= startOfWeekMs) totalSecWeek += dur
+
+    sourceCounts.set(entry.source, (sourceCounts.get(entry.source) ?? 0) + 1)
+
+    const hour = new Date(entry.playedAt).getHours()
+    if (hour >= 6 && hour <= 11) hourBuckets[0]++
+    else if (hour >= 12 && hour <= 17) hourBuckets[1]++
+    else if (hour >= 18 && hour <= 22) hourBuckets[2]++
+    else hourBuckets[3]++
+
+    const primaryArtistDisplay =
+      entry.artist.split(HISTORY_ARTIST_SPLIT_RE)[0]?.trim() || entry.artist.trim()
+    const artistKey = normalizeHistoryStatKey(primaryArtistDisplay)
+    if (artistKey) {
+      const existing = artistMap.get(artistKey)
+      if (!existing) {
+        artistMap.set(artistKey, {
+          displayName: primaryArtistDisplay,
+          plays: 1,
+          sec: dur,
+          cover: entry.cover
+        })
+      } else {
+        existing.plays++
+        existing.sec += dur
+        if (!existing.cover && entry.cover) existing.cover = entry.cover
+      }
+    }
+
+    const canonicalTrackKey = `${artistKey}::${normalizeHistoryStatKey(entry.title)}` || entry.trackId
+    const tExisting = trackMap.get(canonicalTrackKey)
+    if (!tExisting) {
+      trackMap.set(canonicalTrackKey, { track: entry.track, plays: 1, sec: dur })
+    } else {
+      tExisting.plays++
+      tExisting.sec += dur
+      if (!tExisting.track.cover && entry.track.cover) tExisting.track = entry.track
+    }
+  }
+
+  const topArtists: ArtistStatItem[] = [...artistMap.values()]
+    .sort((a, b) => b.plays - a.plays || b.sec - a.sec)
+    .slice(0, 5)
+    .map((a) => ({
+      artist: a.displayName,
+      playCount: a.plays,
+      totalSec: a.sec,
+      coverUrl: a.cover
+    }))
+
+  const topTracks: TrackStatItem[] = [...trackMap.values()]
+    .sort((a, b) => b.plays - a.plays || b.sec - a.sec)
+    .slice(0, 5)
+    .map((t) => ({
+      track: t.track,
+      playCount: t.plays,
+      totalSec: t.sec
+    }))
+
+  const totalPlays = entries.length
+  const sourceDistribution: SourceStatItem[] =
+    totalPlays > 0
+      ? [...sourceCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .map(([source, playCount]) => ({
+            source,
+            playCount,
+            fraction: Math.max(0, Math.min(1, playCount / totalPlays))
+          }))
+      : []
+
+  // Peak time-of-day label
+  let maxBucketIdx = 0
+  for (let i = 1; i < hourBuckets.length; i++) {
+    if (hourBuckets[i] > hourBuckets[maxBucketIdx]) maxBucketIdx = i
+  }
+  const peakLabels = ['Утро (06:00–12:00)', 'День (12:00–18:00)', 'Вечер (18:00–23:00)', 'Ночь (23:00–06:00)']
+  const vibeByBucket = ['Утренний драйв', 'Дневной фокус', 'Вечерний чилл', 'Ночной вайб']
+  const peakTimeLabel = totalPlays > 0 ? peakLabels[maxBucketIdx] : 'Пока нет данных'
+
+  // Main vibe: top genre from taste profile if available, otherwise peak listening time vibe
+  let mainVibeLabel = totalPlays > 0 ? vibeByBucket[maxBucketIdx] : 'Первые шаги'
+  try {
+    const genreRow = db()
+      .prepare(
+        "SELECT display_name FROM wave_taste_profile WHERE entity_type='genre' AND score > 0 ORDER BY score DESC LIMIT 1"
+      )
+      .get() as { display_name?: string } | undefined
+    const topGenre = genreRow?.display_name?.trim() || ''
+    if (topGenre) {
+      mainVibeLabel = topGenre.charAt(0).toUpperCase() + topGenre.slice(1)
+    }
+  } catch {
+    /* keep time-based vibe */
+  }
+
+  return {
+    totalSecToday,
+    totalSecWeek,
+    totalSecAllTime,
+    totalPlays,
+    topArtists,
+    topTracks,
+    sourceDistribution,
+    mainVibeLabel,
+    peakTimeLabel
+  }
+}
+
+export function clearListeningHistory(): { ok: boolean } {
+  db().prepare('DELETE FROM listening_history').run()
+  checkpointDb()
+  return { ok: true }
 }

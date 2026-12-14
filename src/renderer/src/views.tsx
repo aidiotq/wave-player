@@ -1190,18 +1190,22 @@ function PlaylistHeaderMorePopover({
         <Pencil size={14} className="text-[#00F5D4] shrink-0" />
         <span>Редактировать плейлист</span>
       </button>
-      <div className="my-0.5 border-t border-white/10" />
-      <button
-        type="button"
-        onClick={() => {
-          onClose()
-          openDeletePlaylistModal(playlist)
-        }}
-        className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-rose-500/15 text-xs font-semibold text-rose-300 hover:text-rose-200 flex items-center gap-2.5 active:scale-95 transition-all"
-      >
-        <Trash2 size={14} className="text-rose-400 shrink-0" />
-        <span>Удалить плейлист</span>
-      </button>
+      {!playlist.isDaylist && (
+        <>
+          <div className="my-0.5 border-t border-white/10" />
+          <button
+            type="button"
+            onClick={() => {
+              onClose()
+              openDeletePlaylistModal(playlist)
+            }}
+            className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-rose-500/15 text-xs font-semibold text-rose-300 hover:text-rose-200 flex items-center gap-2.5 active:scale-95 transition-all"
+          >
+            <Trash2 size={14} className="text-rose-400 shrink-0" />
+            <span>Удалить плейлист</span>
+          </button>
+        </>
+      )}
     </div>,
     document.body
   )
@@ -1255,6 +1259,7 @@ function sortTracksList(tracks: Track[], sortBy: TrackSortField, dir: TrackSortD
 export function LikedTracksView() {
   const liked = useStore((s) => s.liked)
   const playList = useStore((s) => s.playList)
+  const toggle = useStore((s) => s.toggle)
   const cached = useStore((s) => s.cached)
   const offlineKeys = useStore((s) => s.offlineKeys)
   const settings = useStore((s) => s.settings)
@@ -1316,7 +1321,14 @@ export function LikedTracksView() {
   }
   const totalDuration = tracks.reduce((sum, t) => sum + t.duration, 0)
   const durationStr = `${Math.floor(totalDuration / 3600)} ч ${Math.floor((totalDuration % 3600) / 60)} мин`
-  const dlProgress = downloadProgress && typeof downloadProgress === 'object' && downloadProgress.title === 'Любимые треки' ? downloadProgress : null
+  const dlProgress =
+    downloadProgress &&
+    typeof downloadProgress === 'object' &&
+    !downloadProgress.finished &&
+    downloadProgress.title === 'Любимые треки'
+      ? downloadProgress
+      : null
+  const isPlayingLiked = Boolean(current && tracks.some((t) => t.id === current.id))
   const downloadableTracks = tracks.filter((t) => t.source !== 'local')
   const offlineSavedCount = downloadableTracks.filter((t) => cached.has(t.id) || offlineKeys.has(getOfflineTrackKey(t))).length
   const allOffline = downloadableTracks.length > 0 && offlineSavedCount >= downloadableTracks.length
@@ -1334,8 +1346,8 @@ export function LikedTracksView() {
       </div>
       <div className="my-5 flex items-center justify-between gap-4 flex-wrap pb-5 border-b border-white/10">
         <div className="flex items-center gap-2">
-          <button type="button" disabled={loading || failed || !filtered.length} onClick={() => playList(filtered, 0)} className="w-14 h-14 rounded-full bg-accent text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-40 shadow-lg">
-            {current && tracks.some((t) => t.id === current.id) && playing ? <Pause size={25} className="fill-black" /> : <Play size={25} className="fill-black ml-1" />}
+          <button type="button" disabled={loading || failed || !filtered.length} onClick={() => (isPlayingLiked ? toggle() : playList(filtered, 0))} className="w-14 h-14 rounded-full bg-accent text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-40 shadow-lg">
+            {isPlayingLiked && playing ? <Pause size={25} className="fill-black" /> : <Play size={25} className="fill-black ml-1" />}
           </button>
           <button type="button" disabled={loading || failed || !filtered.length} onClick={() => playList([...filtered].sort(() => Math.random() - 0.5), 0)} className="px-4 py-2.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-white font-semibold text-sm flex items-center gap-1.5 active:scale-95 transition-all disabled:opacity-40">
             <Shuffle size={15} className="text-[#00F5D4]" /> Перемешать
@@ -1935,17 +1947,19 @@ export function LibraryView() {
                         >
                           <Pencil size={13} />
                         </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openDeletePlaylistModal(pl)
-                          }}
-                          className="p-1 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
-                          title="Удалить плейлист"
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        {!pl.isDaylist && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              openDeletePlaylistModal(pl)
+                            }}
+                            className="p-1 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
+                            title="Удалить плейлист"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   }
@@ -2277,9 +2291,11 @@ export function DownloadsView() {
   )
   const [filter, setFilter] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
+  const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
     void refreshOfflineCache()
+    return () => clearTimeout(confirmClearTimerRef.current)
   }, [refreshOfflineCache])
 
   const filtered = useMemo(() => {
@@ -2382,9 +2398,11 @@ export function DownloadsView() {
               onClick={() => {
                 if (!confirmClear) {
                   setConfirmClear(true)
-                  setTimeout(() => setConfirmClear(false), 4500)
+                  clearTimeout(confirmClearTimerRef.current)
+                  confirmClearTimerRef.current = setTimeout(() => setConfirmClear(false), 4500)
                   return
                 }
+                clearTimeout(confirmClearTimerRef.current)
                 setConfirmClear(false)
                 void clearOfflineCache()
               }}
@@ -2623,8 +2641,8 @@ export function ImportView() {
     setProgress({ stage: 'parsing', done: 0, total: pl.count, found: 0, title: pl.title })
     try {
       const res = await window.api.spotifyImportPlaylist(pl.id, pl.title)
-      setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       await refreshPlaylists()
+      setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       notify(res.warning || `Импортировано ${res.matched} из ${res.total} треков`)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -2640,9 +2658,9 @@ export function ImportView() {
     setProgress({ stage: 'parsing', done: 0, total: 0, found: 0 })
     try {
       const res = await window.api.importUrl(url.trim())
-      setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       setUrl('')
       await refreshPlaylists()
+      setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
       notify(res.warning || `Импортировано ${res.matched} из ${res.total} треков`)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -2658,8 +2676,8 @@ export function ImportView() {
     try {
       const res = await window.api.importFile()
       if (res) {
-        setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
         await refreshPlaylists()
+        setImported({ id: res.playlist.id, title: res.playlist.title, tracks: res.tracks, total: res.total })
         notify(`Импортировано ${res.matched} из ${res.total} треков`)
       }
     } catch (e) {
@@ -2928,17 +2946,19 @@ export function ImportView() {
                       >
                         <Pencil size={13} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          openDeletePlaylistModal(pl)
-                        }}
-                        className="p-1 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
-                        title="Удалить плейлист"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      {!pl.isDaylist && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openDeletePlaylistModal(pl)
+                          }}
+                          className="p-1 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 active:scale-95 transition-all"
+                          title="Удалить плейлист"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 }
@@ -3584,23 +3604,37 @@ export function WaveView() {
 
 export function DaylistView() {
   const {
-    playList,
     localPlaylists,
     openedLocalPlaylistId,
     openedLocalPlaylistTracks,
+    daylistState,
+    openLocalPlaylist,
     saveDaylistAsPlaylist
   } = useStore(
     useShallow((s) => ({
-      playList: s.playList,
       localPlaylists: s.localPlaylists,
       openedLocalPlaylistId: s.openedLocalPlaylistId,
       openedLocalPlaylistTracks: s.openedLocalPlaylistTracks,
+      daylistState: s.daylistState,
+      openLocalPlaylist: s.openLocalPlaylist,
       saveDaylistAsPlaylist: s.saveDaylistAsPlaylist
     }))
   )
 
   const daylist = localPlaylists.find((pl) => pl.isDaylist)
+
+  useEffect(() => {
+    if (daylist && openedLocalPlaylistId !== daylist.id) {
+      void openLocalPlaylist(daylist)
+    }
+  }, [daylist, openedLocalPlaylistId, openLocalPlaylist])
+
   if (!daylist) return <div className="p-4 text-zinc-400">Daylist не найден</div>
+
+  const tracks =
+    openedLocalPlaylistId === daylist.id && openedLocalPlaylistTracks.length > 0
+      ? openedLocalPlaylistTracks
+      : (daylistState?.tracks ?? [])
 
   return (
     <div className="rounded-2xl bg-zinc-900/50 backdrop-blur-xl border border-white/10 p-5">
@@ -3617,8 +3651,8 @@ export function DaylistView() {
           <BookmarkPlus size={16} /> Сохранить плейлист
         </button>
       </div>
-      <PlaylistActionBar title={daylist.title} tracks={openedLocalPlaylistTracks} />
-      <TrackList tracks={openedLocalPlaylistTracks} />
+      <PlaylistActionBar title={daylist.title} tracks={tracks} />
+      <TrackList tracks={tracks} />
     </div>
   )
 }
@@ -3659,7 +3693,7 @@ export function SettingsView() {
     logoutYouTubeMusic,
     importYouTubeMusicLibrary,
     social,
-    cloudSync,
+    cloudSyncStatus,
     setAuthModalOpen,
     setUnlockModalOpen,
     waveSignOut,
@@ -3670,6 +3704,10 @@ export function SettingsView() {
     offlineCacheStats,
     refreshOfflineCache,
     clearOfflineCache,
+    streamCacheStats,
+    refreshStreamCacheStats,
+    clearStreamCache,
+    lastPerf,
     sinkId,
     setOutputDevice,
     setView,
@@ -3711,7 +3749,7 @@ export function SettingsView() {
       logoutYouTubeMusic: s.logoutYouTubeMusic,
       importYouTubeMusicLibrary: s.importYouTubeMusicLibrary,
       social: s.social,
-      cloudSync: s.cloudSync,
+      cloudSyncStatus: s.cloudSyncStatus,
       setAuthModalOpen: s.setAuthModalOpen,
       setUnlockModalOpen: s.setUnlockModalOpen,
       waveSignOut: s.waveSignOut,
@@ -3722,6 +3760,10 @@ export function SettingsView() {
       offlineCacheStats: s.offlineCacheStats,
       refreshOfflineCache: s.refreshOfflineCache,
       clearOfflineCache: s.clearOfflineCache,
+      streamCacheStats: s.streamCacheStats,
+      refreshStreamCacheStats: s.refreshStreamCacheStats,
+      clearStreamCache: s.clearStreamCache,
+      lastPerf: s.lastPerf,
       sinkId: s.sinkId,
       setOutputDevice: s.setOutputDevice,
       setView: s.setView,
@@ -3730,6 +3772,8 @@ export function SettingsView() {
     }))
   )
   const [confirmCacheClear, setConfirmCacheClear] = useState(false)
+  const confirmCacheClearTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const mountedRef = useRef(true)
   const [ytCookieOpen, setYtCookieOpen] = useState(false)
   const [ytCookieInput, setYtCookieInput] = useState('')
   const [scTokenOpen, setScTokenOpen] = useState(false)
@@ -3767,30 +3811,36 @@ export function SettingsView() {
   }
 
   const loadAudioDevices = async (announce = false): Promise<void> => {
-    setAudioDevicesLoading(true)
+    if (mountedRef.current) setAudioDevicesLoading(true)
     try {
       const list = await enumerateAudioOutputDevices()
+      if (!mountedRef.current) return
       setAudioDevices(list)
-      const activeId = sinkId || settings.audioOutputDeviceId || 'default'
+      const st = useStore.getState()
+      const activeId = st.sinkId || st.settings.audioOutputDeviceId || 'default'
       if (activeId !== 'default' && list.length > 0 && !list.some((d) => d.deviceId === activeId)) {
         await setOutputDevice('default', 'Системное по умолчанию')
       } else if (announce) {
         notify(`Обновлено: найдено ${list.length} аудиоустройств`)
       }
     } finally {
-      setAudioDevicesLoading(false)
+      if (mountedRef.current) setAudioDevicesLoading(false)
     }
   }
 
   useEffect(() => {
+    mountedRef.current = true
     void refreshBlacklist()
     void refreshOfflineCache()
+    void refreshStreamCacheStats()
     void loadAudioDevices(false)
     const onDeviceChange = (): void => {
       void loadAudioDevices(false)
     }
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
     return () => {
+      mountedRef.current = false
+      clearTimeout(confirmCacheClearTimerRef.current)
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
     }
   }, [])
@@ -4498,9 +4548,11 @@ export function SettingsView() {
               onClick={() => {
                 if (!confirmCacheClear) {
                   setConfirmCacheClear(true)
-                  setTimeout(() => setConfirmCacheClear(false), 4500)
+                  clearTimeout(confirmCacheClearTimerRef.current)
+                  confirmCacheClearTimerRef.current = setTimeout(() => setConfirmCacheClear(false), 4500)
                   return
                 }
+                clearTimeout(confirmCacheClearTimerRef.current)
                 setConfirmCacheClear(false)
                 void clearOfflineCache()
               }}
@@ -4512,6 +4564,23 @@ export function SettingsView() {
             >
               <Trash2 size={13} />
               {confirmCacheClear ? 'Подтвердить очистку кэша' : 'Очистить офлайн-кэш'}
+            </button>
+          </div>
+
+          <div className="mt-1 flex items-center justify-between gap-3 flex-wrap rounded-xl bg-black/30 border border-white/5 px-3.5 py-2.5">
+            <div className="text-xs text-zinc-300 min-w-0">
+              <span className="font-semibold text-white">Кэш потоков</span>
+              <span className="text-zinc-400 ml-2 tabular-nums">
+                {formatBytesMb(streamCacheStats.totalBytes)} / {streamCacheStats.maxMb} МБ · {streamCacheStats.entryCount} треков
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={streamCacheStats.entryCount === 0 && streamCacheStats.totalBytes === 0}
+              onClick={() => void clearStreamCache()}
+              className="px-3 py-1 rounded-full bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-[11px] font-semibold text-zinc-300 hover:text-white flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
+            >
+              <Trash2 size={12} /> Очистить кэш
             </button>
           </div>
         </div>
@@ -4631,31 +4700,39 @@ export function SettingsView() {
                 {social.profile && (
                   <span
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                      cloudSync.status === 'offline'
-                        ? 'bg-zinc-500/15 text-zinc-300 border-white/15'
-                        : cloudSync.status === 'error'
-                          ? 'bg-rose-500/15 text-rose-300 border-rose-400/30'
-                          : cloudSync.status === 'syncing'
-                            ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/30'
-                            : 'bg-accent/15 text-accent border-accent/30'
+                      cloudSyncStatus.state === 'error'
+                        ? 'bg-rose-500/15 text-rose-300 border-rose-400/30'
+                        : cloudSyncStatus.state === 'syncing'
+                          ? 'bg-[#00F5D4]/15 text-[#00F5D4] border-[#00F5D4]/30'
+                          : cloudSyncStatus.state === 'synced'
+                            ? 'bg-accent/15 text-accent border-accent/30'
+                            : 'bg-zinc-500/15 text-zinc-300 border-white/15'
                     }`}
                   >
-                    {cloudSync.status === 'syncing' ? (
+                    {cloudSyncStatus.state === 'syncing' ? (
                       <>
                         <Loader2 size={10} className="animate-spin" /> Синхронизация…
                       </>
-                    ) : cloudSync.status === 'offline' ? (
+                    ) : cloudSyncStatus.state === 'error' ? (
                       <>
-                        <WifiOff size={10} /> Офлайн
+                        <WifiOff size={10} /> Ошибка синхронизации
+                        {cloudSyncStatus.pendingChanges > 0 ? ` · ожидает: ${cloudSyncStatus.pendingChanges}` : ''}
                       </>
-                    ) : cloudSync.status === 'error' ? (
-                      'Ошибка синхронизации'
-                    ) : (
+                    ) : cloudSyncStatus.state === 'synced' ? (
                       <>
                         <Check size={10} /> Синхронизировано
-                        {cloudSync.lastSyncedAt
-                          ? ` · ${new Date(cloudSync.lastSyncedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+                        {cloudSyncStatus.lastSyncedAt
+                          ? ` · ${new Date(cloudSyncStatus.lastSyncedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
                           : ''}
+                        {cloudSyncStatus.pendingChanges > 0 ? ` · ожидает: ${cloudSyncStatus.pendingChanges}` : ''}
+                      </>
+                    ) : (
+                      <>
+                        {cloudSyncStatus.pendingChanges > 0
+                          ? `Ожидает отправки: ${cloudSyncStatus.pendingChanges}`
+                          : cloudSyncStatus.lastSyncedAt
+                            ? `Синхронизировано · ${new Date(cloudSyncStatus.lastSyncedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+                            : 'Готово'}
                       </>
                     )}
                   </span>
@@ -4675,13 +4752,17 @@ export function SettingsView() {
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={cloudSync.status === 'syncing'}
+                  disabled={cloudSyncStatus.state === 'syncing'}
                   onClick={() => void syncCloudNow()}
-                  className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#00F5D4]/15 hover:bg-[#00F5D4]/25 text-[#00F5D4] border border-[#00F5D4]/30 disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5"
-                  title="Принудительно синхронизировать лайки, плейлисты, моменты и настройки"
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border disabled:opacity-50 active:scale-95 transition-all flex items-center gap-1.5 ${
+                    cloudSyncStatus.state === 'error'
+                      ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border-rose-400/40'
+                      : 'bg-[#00F5D4]/15 hover:bg-[#00F5D4]/25 text-[#00F5D4] border-[#00F5D4]/30'
+                  }`}
+                  title="Принудительно синхронизировать лайки, плейлисты, моменты, сервисы и настройки"
                 >
-                  <RefreshCw size={12} className={cloudSync.status === 'syncing' ? 'animate-spin' : ''} />
-                  Синхронизировать
+                  <RefreshCw size={12} className={cloudSyncStatus.state === 'syncing' ? 'animate-spin' : ''} />
+                  {cloudSyncStatus.state === 'error' ? 'Повторить' : 'Синхронизировать'}
                 </button>
                 <button
                   type="button"
@@ -4701,6 +4782,18 @@ export function SettingsView() {
               </button>
             )}
           </div>
+          {social.profile && cloudSyncStatus.state === 'error' && cloudSyncStatus.errorMessage && (
+            <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-400/25 text-xs text-rose-200">
+              <span className="min-w-0 truncate">{cloudSyncStatus.errorMessage}</span>
+              <button
+                type="button"
+                onClick={() => void syncCloudNow()}
+                className="px-2.5 py-1 rounded-md bg-rose-500/25 hover:bg-rose-500/35 text-rose-100 font-semibold text-[11px] shrink-0 active:scale-95 transition-all"
+              >
+                Повторить
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-black/35 border border-white/10">
@@ -5175,6 +5268,13 @@ export function SettingsView() {
               />
             </div>
           )}
+        </div>
+
+        <div className="text-[11px] text-zinc-500 font-mono truncate">
+          Последний старт:{' '}
+          {lastPerf
+            ? `${lastPerf.provider} prefetched=${lastPerf.prefetchedBytes} resolve=${lastPerf.resolveMs}ms buffer=${lastPerf.bufferMs}ms total=${lastPerf.totalMs}ms`
+            : 'ещё не запускался'}
         </div>
       </section>
     </div>

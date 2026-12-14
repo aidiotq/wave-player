@@ -29,6 +29,7 @@ interface StoredYouTubeMusicAuth {
   cookies: string
   cookieEntries?: StoredNetscapeCookie[]
   profile: YouTubeMusicProfile
+  updatedAt?: number
 }
 
 type ProfileFetcher = (cookies: string) => Promise<YouTubeMusicProfile | null>
@@ -246,7 +247,7 @@ export function ensureTempYtDlpCookiesFile(): string | null {
       const cleanVal = c.value.replace(/[\t\r\n]/g, '')
       if (!cleanName || !cleanVal) continue
       const rawDom = (c.domain || '.youtube.com').replace(/[\t\r\n]/g, '')
-      const domain = rawDom.startsWith('.') ? rawDom : `.${rawDom}`
+      const domain = rawDom || '.youtube.com'
       const includeSub = domain.startsWith('.') ? 'TRUE' : 'FALSE'
       const path = (c.path || '/').replace(/[\t\r\n]/g, '') || '/'
       const secure = c.secure || cleanName.startsWith('__Secure-') || cleanName.startsWith('__Host-') ? 'TRUE' : 'FALSE'
@@ -284,9 +285,10 @@ export function ensureTempYtDlpCookiesFile(): string | null {
 }
 
 function saveAuth(next: StoredYouTubeMusicAuth | null): void {
-  auth = next
+  const stamped = next ? { ...next, updatedAt: next.updatedAt && next.updatedAt > 0 ? next.updatedAt : Date.now() } : null
+  auth = stamped
   const fp = authFilePath()
-  if (!next) {
+  if (!stamped) {
     cleanupTempYtDlpCookiesFile()
     if (existsSync(fp)) {
       try {
@@ -302,7 +304,7 @@ function saveAuth(next: StoredYouTubeMusicAuth | null): void {
   // Refresh Netscape temp file cache on next yt-dlp call
   tempCookiesHash = ''
   cachedTempCookiesPath = null
-  const raw = JSON.stringify(next)
+  const raw = JSON.stringify(stamped)
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const enc = safeStorage.encryptString(raw)
@@ -329,7 +331,8 @@ function loadAuth(): StoredYouTubeMusicAuth | null {
       return {
         cookies: normalizeRawCookieHeader(parsed.cookies),
         cookieEntries: Array.isArray(parsed.cookieEntries) ? parsed.cookieEntries : undefined,
-        profile: parsed.profile?.name ? parsed.profile : { name: 'YouTube Music' }
+        profile: parsed.profile?.name ? parsed.profile : { name: 'YouTube Music' },
+        updatedAt: Number.isFinite(Number(parsed.updatedAt)) && Number(parsed.updatedAt) > 0 ? Number(parsed.updatedAt) : undefined
       }
     }
   } catch {
@@ -379,18 +382,20 @@ export function getStoredYouTubeMusicCredentials(): CloudIntegrationRecord | nul
     refreshToken: null,
     providerUserId: auth.profile.handle || null,
     providerUsername: auth.profile.name || 'YouTube Music',
-    expiresAt: null
+    expiresAt: null,
+    updatedAt: auth.updatedAt ?? null
   }
 }
 
 export async function restoreYouTubeMusicCredentials(rec: CloudIntegrationRecord): Promise<YouTubeMusicStatus> {
   const cleanCookies = normalizeRawCookieHeader(rec.accessToken || '')
   if (!cleanCookies || !hasSapisidCookie(cleanCookies)) return getYouTubeMusicStatus()
+  const restoredUpdatedAt = rec.updatedAt && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? Math.round(rec.updatedAt) : Date.now()
   const profile = await resolveProfileSafe(cleanCookies, rec.providerUsername || 'YouTube Music')
   if (!profile.handle && rec.providerUserId) {
     profile.handle = rec.providerUserId
   }
-  saveAuth({ cookies: cleanCookies, profile })
+  saveAuth({ cookies: cleanCookies, profile, updatedAt: restoredUpdatedAt })
   return getYouTubeMusicStatus()
 }
 

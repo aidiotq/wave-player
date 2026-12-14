@@ -58,6 +58,7 @@ interface StoredSoundCloudAuth {
   clientId: string
   uid: number
   profile: SoundCloudProfile
+  updatedAt?: number
 }
 
 let auth: StoredSoundCloudAuth | null = null
@@ -180,11 +181,12 @@ export function invalidateSoundCloudUrl(id: string): void {
 }
 
 function saveAuth(next: StoredSoundCloudAuth | null): void {
-  auth = next
-  if (next) sessionExpired = false
-  if (next?.clientId) persistClientIdToDisk(next.clientId)
+  const stamped = next ? { ...next, updatedAt: next.updatedAt && next.updatedAt > 0 ? next.updatedAt : Date.now() } : null
+  auth = stamped
+  if (stamped) sessionExpired = false
+  if (stamped?.clientId) persistClientIdToDisk(stamped.clientId)
   const fp = tokenFilePath()
-  if (!next) {
+  if (!stamped) {
     if (existsSync(fp)) {
       try {
         unlinkSync(fp)
@@ -195,7 +197,7 @@ function saveAuth(next: StoredSoundCloudAuth | null): void {
     emitStatus()
     return
   }
-  const raw = JSON.stringify(next)
+  const raw = JSON.stringify(stamped)
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const enc = safeStorage.encryptString(raw)
@@ -386,7 +388,7 @@ async function scFetchWithRefresh(
         }
         return r
       } catch {
-        handleExpiredOAuthToken()
+        // Never wipe OAuth session on transient network/abort errors; only confirmed 401 expires token
         return r
       }
     }
@@ -541,7 +543,8 @@ export function getStoredSoundCloudCredentials(): CloudIntegrationRecord | null 
     refreshToken: auth.clientId,
     providerUserId: String(auth.uid),
     providerUsername: auth.profile.username || auth.profile.name,
-    expiresAt: null
+    expiresAt: null,
+    updatedAt: auth.updatedAt ?? null
   }
 }
 
@@ -549,9 +552,10 @@ export async function restoreSoundCloudCredentials(rec: CloudIntegrationRecord):
   const oauthToken = rec.accessToken?.trim()
   if (!oauthToken) return getSoundCloudStatus()
   const clientId = (rec.refreshToken || '').trim() || (await discoverClientId())
+  const restoredUpdatedAt = rec.updatedAt && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? Math.round(rec.updatedAt) : Date.now()
   try {
     const { uid, profile } = await fetchMe(oauthToken, clientId)
-    saveAuth({ oauthToken, clientId, uid, profile })
+    saveAuth({ oauthToken, clientId, uid, profile, updatedAt: restoredUpdatedAt })
   } catch {
     const fallbackUid = Number(rec.providerUserId || 0)
     if (fallbackUid > 0) {
@@ -563,7 +567,8 @@ export async function restoreSoundCloudCredentials(rec: CloudIntegrationRecord):
           id: fallbackUid,
           username: rec.providerUsername || `sc_${fallbackUid}`,
           name: rec.providerUsername || 'SoundCloud'
-        }
+        },
+        updatedAt: restoredUpdatedAt
       })
     }
   }
@@ -828,16 +833,25 @@ export async function fetchSoundCloudLikes(syncToDb = true, maxTracks = 500): Pr
   const tracks = [...byId.values()]
 
   if (syncToDb && tracks.length) {
-    upsertTracks(tracks)
-    const mark = db().prepare('UPDATE tracks SET liked=1 WHERE id=?')
+    const now = Date.now()
+    const stamped = tracks.map((t, idx) => ({
+      ...t,
+      addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : now - idx * 1000
+    }))
+    const alreadyLiked = new Set(
+      (db().prepare('SELECT id FROM tracks WHERE liked=1').all() as { id: string }[]).map((r) => r.id)
+    )
+    upsertTracks(stamped)
+    const mark = db().prepare('UPDATE tracks SET liked=1, added_at=CASE WHEN COALESCE(added_at,0)>0 THEN added_at ELSE ? END WHERE id=?')
     db().transaction((list: Track[]) => {
-      for (const t of list) mark.run(t.id)
-    })(tracks)
+      for (const t of list) mark.run(t.addedAt ?? now, t.id)
+    })(stamped)
 
-    // Feed liked SoundCloud artists & genres (+5 weight) into local user_preferences for My Wave
+    // Feed newly liked SoundCloud artists & genres (+5 weight) into local user_preferences for My Wave
+    const newlyLiked = stamped.filter((t) => !alreadyLiked.has(t.id))
     const seenArtists = new Set<string>()
     const seenGenres = new Set<string>()
-    for (const t of tracks) {
+    for (const t of newlyLiked) {
       for (const name of splitArtistNames(t.artist)) {
         const key = name.toLowerCase()
         if (!seenArtists.has(key)) {
@@ -1936,14 +1950,15 @@ export async function fetchSoundCloudStreamResponse(
 
   // HLS (audio/mpeg or audio/mp4 fMP4): assemble full validated buffer once (deduped across concurrent Range requests)
   // so Chromium receives exact Content-Length, Accept-Ranges: bytes, 206 Partial Content, and full track duration.
+  // Run the shared job with its own timeout detached from Request 1's AbortSignal so a cancelled range request
+  // never poisons concurrent waiters; each caller races its own externalSignal against the shared job.
   let job = !forceFresh ? hlsAssemblyInFlight.get(trackId) : undefined
   if (!job) {
     job = (async () => {
-      const m3u8Signals: AbortSignal[] = [AbortSignal.timeout(15000)]
-      if (externalSignal) m3u8Signals.push(externalSignal)
+      const assemblySignal = AbortSignal.timeout(90_000)
       const m3u8Res = await fetch(url, {
         headers: { 'User-Agent': SC_UA },
-        signal: m3u8Signals.length > 1 ? AbortSignal.any(m3u8Signals) : m3u8Signals[0]
+        signal: AbortSignal.timeout(15000)
       })
       if (!m3u8Res.ok) {
         if (m3u8Res.status === 401 || m3u8Res.status === 403) {
@@ -2000,7 +2015,7 @@ export async function fetchSoundCloudStreamResponse(
         throw new Error('Пустой HLS-плейлист SoundCloud')
       }
 
-      const segBuffers = await downloadAllSegmentsOrdered(segUrls, externalSignal, 4)
+      const segBuffers = await downloadAllSegmentsOrdered(segUrls, assemblySignal, 4)
       let assembled = Buffer.concat(segBuffers)
 
       // Strict byte-size check: reject defective/truncated streams (<250 KB for full tracks >45s) and NEVER cache
@@ -2038,7 +2053,26 @@ export async function fetchSoundCloudStreamResponse(
   }
 
   try {
-    const assembled = await job
+    const assembled = await (externalSignal
+      ? new Promise<Awaited<typeof job>>((resolve, reject) => {
+          if (externalSignal.aborted) {
+            reject(externalSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          const onAbort = () => reject(externalSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+          externalSignal.addEventListener('abort', onAbort, { once: true })
+          job!.then(
+            (val) => {
+              externalSignal.removeEventListener('abort', onAbort)
+              resolve(val)
+            },
+            (err) => {
+              externalSignal.removeEventListener('abort', onAbort)
+              reject(err)
+            }
+          )
+        })
+      : job)
     return serveBufferWithRange(assembled.buf, assembled.mimeType, rangeHeader)
   } catch (err) {
     if (!forceFresh && err instanceof Error && /HTTP (401|403)/.test(err.message)) {

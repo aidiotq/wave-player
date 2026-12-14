@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { execFile, type ChildProcess } from 'child_process'
+import { execFile, execFileSync, type ChildProcess } from 'child_process'
 import { existsSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import type { Track } from '../shared/types'
@@ -17,14 +17,38 @@ import {
 import { db, getTrack } from './db'
 import { isPathInsideDir, isSafeHttpUrl, sanitizeFileBase } from './security'
 import { ensureTempYtDlpCookiesFile } from './youtubeMusicAuth'
-import { resolveInnerTubeAudioUrl, searchInnerTubeSongsFast } from './youtubeMusicApi'
+import { extractInnerTubeAudioUrl, searchInnerTubeSongCandidates } from './fastInnerTube'
+import { hydrateDeezerTrackMetadata, isDeezerMetadataTrack, isDeezerOrPreviewUrl } from './deezer'
+import { buildCleanSearchQuery, rankTrackCandidates } from './trackMatcher'
 
 const activeYtDlpProcesses = new Set<ChildProcess>()
+const exitedProcesses = new WeakSet<ChildProcess>()
 
-function killChildSafe(child: ChildProcess): void {
+function killChildSafe(child: ChildProcess, syncOnWindows = false): void {
+  if (exitedProcesses.has(child)) return
   try {
+    const pid = child.pid
     if (!child.killed) {
       child.kill('SIGTERM')
+    }
+    if (process.platform === 'win32' && pid) {
+      if (syncOnWindows) {
+        try {
+          execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 1000 })
+        } catch {
+          /* already exited */
+        }
+      } else {
+        const timer = setTimeout(() => {
+          if (exitedProcesses.has(child)) return
+          try {
+            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => undefined)
+          } catch {
+            /* ignore */
+          }
+        }, 150)
+        child.once('exit', () => clearTimeout(timer))
+      }
     }
   } catch {
     /* ignore */
@@ -33,8 +57,8 @@ function killChildSafe(child: ChildProcess): void {
 
 /** Immediately terminates all in-flight yt-dlp.exe child processes (called on app quit). */
 export function killAllYtDlpProcesses(): void {
-  for (const child of activeYtDlpProcesses) {
-    killChildSafe(child)
+  for (const child of [...activeYtDlpProcesses]) {
+    killChildSafe(child, true)
   }
   activeYtDlpProcesses.clear()
 }
@@ -75,9 +99,12 @@ export function runYtDlp(args: string[], timeoutMs = 180000, signal?: AbortSigna
       }
     )
     activeYtDlpProcesses.add(child)
+    child.once('exit', () => {
+      exitedProcesses.add(child)
+      activeYtDlpProcesses.delete(child)
+    })
 
     const onAbort = (): void => {
-      activeYtDlpProcesses.delete(child)
       killChildSafe(child)
       if (!settled) {
         settled = true
@@ -112,11 +139,12 @@ async function run(args: string[], timeoutMs = 180000, signal?: AbortSignal): Pr
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-export async function searchYoutube(q: string): Promise<Track[]> {
+export async function searchYoutube(q: string, signal?: AbortSignal): Promise<Track[]> {
+  if (signal?.aborted) return []
   try {
     const cleanQ = String(q || '').replace(/[\r\n\0]+/g, ' ').trim()
     if (!cleanQ) return []
-    const out = await run(['--flat-playlist', '-J', '--no-warnings', '--', `ytsearch12:${cleanQ}`], 20000)
+    const out = await run(['--flat-playlist', '-J', '--no-warnings', '--', `ytsearch12:${cleanQ}`], 20000, signal)
     const json = JSON.parse(out)
     const rawTracks = (json.entries ?? [])
       .filter((e: any) => e && e.id)
@@ -154,12 +182,11 @@ function cleanQueryPart(raw: string): string {
 }
 
 function target(t: Track): string {
-  if (t.source === 'youtube' && YT_ID_RE.test(String(t.ref || '').trim())) {
+  if (t.source === 'youtube' && !isDeezerOrPreviewUrl(t.ref) && YT_ID_RE.test(String(t.ref || '').trim())) {
     return `https://www.youtube.com/watch?v=${String(t.ref).trim()}`
   }
-  const cleanArtist = cleanQueryPart(t.artist)
-  const cleanTitle = cleanQueryPart(stripCensoredTagsForSearch(t.title) || t.title)
-  return `ytsearch1:${cleanArtist} - ${cleanTitle}`
+  const { query } = buildCleanSearchQuery(t.artist, t.title, { stripCensored: true })
+  return `ytsearch1:${query || cleanQueryPart(`${t.artist} ${t.title}`)}`
 }
 
 const urlCache = new Map<string, { url: string; exp: number }>()
@@ -202,66 +229,70 @@ async function fetchYtSearchCandidates(searchExpr: string, signal?: AbortSignal)
 async function findYoutubeCandidateUrls(
   t: Track,
   preferOriginal: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  skipInnerTube = false
 ): Promise<string[]> {
   if (signal?.aborted) return []
-  const cleanArtist = cleanQueryPart(
-    String(t.artist || '')
-      .split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|×|;)\s*/i)[0] || t.artist
-  )
-  const rawTitle = cleanQueryPart(t.title)
-  const cleanTitle =
-    preferOriginal || !isCensoredVariant(rawTitle) ? stripCensoredTagsForSearch(rawTitle) || rawTitle : rawTitle
-  const matchExpected = {
-    title: cleanTitle,
-    artist: cleanArtist || t.artist,
-    duration: t.duration
-  }
+  const { cleanArtist, cleanTitle, query } = buildCleanSearchQuery(t.artist, t.title, {
+    stripCensored: preferOriginal || !isCensoredVariant(t.title)
+  })
+  if (!query) return []
 
-  // Stage 0 (FAST HTTP ~180ms, zero yt-dlp.exe): YouTube Music InnerTube song search
-  const innerTubeHits = await searchInnerTubeSongsFast(
-    cleanArtist || t.artist,
-    cleanTitle,
-    t.duration,
-    signal,
-    preferOriginal || true
-  ).catch(() => [] as Track[])
-  if (signal?.aborted) return []
-  if (innerTubeHits.length > 0) {
-    const validIds = innerTubeHits
-      .map((hit) => String(hit.ref || '').trim())
-      .filter((vid) => YT_ID_RE.test(vid))
-      .slice(0, 3)
-    if (validIds.length > 0) {
-      return validIds.map((vid) => `https://www.youtube.com/watch?v=${vid}`)
+  // Stage 0 (FAST HTTP ~180ms, zero yt-dlp.exe): YouTube Music / YouTube WEB InnerTube 2-pass search
+  if (!skipInnerTube) {
+    const innerTubeHits = await searchInnerTubeSongCandidates(cleanArtist || t.artist, cleanTitle, signal, {
+      durationSec: t.duration,
+      preferUncensored: preferOriginal || true
+    }).catch(() => [])
+    if (signal?.aborted) return []
+    if (innerTubeHits.length > 0) {
+      const validIds = innerTubeHits
+        .map((hit) => String(hit.videoId || '').trim())
+        .filter((vid) => YT_ID_RE.test(vid))
+        .slice(0, 3)
+      if (validIds.length > 0) {
+        return validIds.map((vid) => `https://www.youtube.com/watch?v=${vid}`)
+      }
     }
   }
 
-  // Stage 1: direct "Artist - Title" search via yt-dlp (only when InnerTube search returned nothing)
-  const primaryQuery = cleanArtist ? `${cleanArtist} - ${cleanTitle}` : cleanTitle
-  const byId = new Map<string, YtCandidate>()
-  const firstBatch = await fetchYtSearchCandidates(`ytsearch6:${primaryQuery}`, signal)
+  // Stage 1: fast `ytsearch3:<cleanQuery>` via yt-dlp (only when InnerTube returned nothing or skipped)
+  const firstBatch = await fetchYtSearchCandidates(`ytsearch3:${query}`, signal)
   if (signal?.aborted) return []
+  const byId = new Map<string, YtCandidate>()
   for (const c of firstBatch) byId.set(c.id, c)
 
-  let matches = matchTracks([...byId.values()], matchExpected, true, { preferUncensored: true })
-
-  // Only trigger Stage 2 if Stage 1 yielded NO confident match at all (avoids slow 2-stage restart!)
-  if (matches.length === 0 && !signal?.aborted) {
-    const secondBatch = await fetchYtSearchCandidates(`ytsearch4:${primaryQuery} official audio`, signal)
-    if (signal?.aborted) return []
-    for (const c of secondBatch) {
-      if (!byId.has(c.id)) byId.set(c.id, c)
+  const ranked = rankTrackCandidates(
+    [...byId.values()].map((c, idx) => ({
+      ...c,
+      durationSec: c.duration,
+      index: idx
+    })),
+    {
+      artist: cleanArtist || t.artist,
+      title: cleanTitle || t.title,
+      durationSec: t.duration
+    },
+    {
+      embeddedArtistInTitle: true,
+      preferUncensored: true,
+      topN: 3
     }
-    matches = matchTracks([...byId.values()], matchExpected, true, { preferUncensored: true })
+  )
+
+  let matches: YtCandidate[] = ranked.map((r) => r.item)
+  if (!matches.length && byId.size > 0) {
+    matches = matchTracks([...byId.values()], { title: cleanTitle, artist: cleanArtist || t.artist, duration: t.duration }, true, {
+      preferUncensored: true
+    })
   }
 
-  // Stage 3: safe non-junk, non-preview fallback if strict matching still yielded nothing (e.g. stylized titles)
+  // Safe non-junk, non-preview fallback if strict matching still yielded nothing (e.g. stylized titles)
   if (!matches.length && byId.size > 0) {
     const expectedJunk = detectJunkVersionTags(`${cleanTitle} ${cleanArtist}`)
     const safeFallback = [...byId.values()].filter((c) => {
+      if (t.duration > 60 && c.duration > 0 && (c.duration < 45 || c.duration > t.duration * 2.2)) return false
       if (t.duration > 45 && c.duration > 0 && c.duration <= 32) return false
-      if (t.duration > 45 && c.duration > 0 && Math.abs(c.duration - t.duration) > 90) return false
       const tags = detectJunkVersionTags(`${c.title} ${c.artist}`)
       for (const tag of tags) {
         if (!expectedJunk.has(tag)) return false
@@ -279,16 +310,22 @@ async function findYoutubeCandidateUrls(
     .map((m) => `https://www.youtube.com/watch?v=${m.id}`)
 }
 
-async function extractDirectAudioUrl(streamTarget: string, signal?: AbortSignal): Promise<string | null> {
+async function extractDirectAudioUrl(
+  streamTarget: string,
+  signal?: AbortSignal,
+  skipInnerTube = false
+): Promise<string | null> {
   if (signal?.aborted) return null
-  // Fast native HTTP InnerTube /player attempt (~200ms, zero yt-dlp.exe) when streamTarget has a videoId
-  const vidMatch = streamTarget.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/)
-  if (vidMatch?.[1]) {
-    const native = await resolveInnerTubeAudioUrl(vidMatch[1], signal).catch(() => null)
-    if (native?.url && isSafeHttpUrl(native.url, { httpsOnly: true })) {
-      return native.url
+  // Fast native HTTP InnerTube /player attempt (~200ms, zero yt-dlp.exe) unless caller already tried fastInnerTube
+  if (!skipInnerTube) {
+    const vidMatch = streamTarget.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/)
+    if (vidMatch?.[1]) {
+      const native = await extractInnerTubeAudioUrl(vidMatch[1], signal).catch(() => null)
+      if (native?.url && isSafeHttpUrl(native.url, { httpsOnly: true })) {
+        return native.url
+      }
+      if (signal?.aborted) return null
     }
-    if (signal?.aborted) return null
   }
 
   const out = await run(
@@ -319,12 +356,24 @@ async function extractDirectAudioUrl(streamTarget: string, signal?: AbortSignal)
 }
 
 export async function resolveStreamUrl(
-  t: Track,
-  opts?: { forceFresh?: boolean; preferOriginal?: boolean; signal?: AbortSignal; hintVideoIds?: string[] }
+  rawTrack: Track,
+  opts?: {
+    forceFresh?: boolean
+    preferOriginal?: boolean
+    signal?: AbortSignal
+    hintVideoIds?: string[]
+    skipInnerTube?: boolean
+    onResolvedVideoId?: (videoId: string) => void
+  }
 ): Promise<string> {
   const forceFresh = Boolean(opts?.forceFresh)
   const preferOriginal = Boolean(opts?.preferOriginal)
+  const skipInnerTube = Boolean(opts?.skipInnerTube)
   const signal = opts?.signal
+  if (signal?.aborted) {
+    throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
+  }
+  const t = isDeezerMetadataTrack(rawTrack) ? await hydrateDeezerTrackMetadata(rawTrack, signal) : rawTrack
   if (signal?.aborted) {
     throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
   }
@@ -348,11 +397,12 @@ export async function resolveStreamUrl(
       if (triedTargets.has(streamTarget)) continue
       triedTargets.add(streamTarget)
       try {
-        const url = await extractDirectAudioUrl(streamTarget, signal)
-        if (!url) continue
+        const url = await extractDirectAudioUrl(streamTarget, signal, skipInnerTube)
+        if (!url || isDeezerOrPreviewUrl(url)) continue
         const vidMatch = streamTarget.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/)
         if (vidMatch?.[1]) {
           cacheResolverResult(trackKey, `yt:${vidMatch[1]}`, url)
+          opts?.onResolvedVideoId?.(vidMatch[1])
         }
         if (urlCache.size >= 384) urlCache.delete(urlCache.keys().next().value!)
         urlCache.set(cacheId, { url, exp: Date.now() + 20 * 60 * 1000 })
@@ -404,7 +454,7 @@ export async function resolveStreamUrl(
   }
 
   // 3. Fast InnerTube -> yt-dlp search fallback (never negatively caches failures)
-  const searchTargets = await findYoutubeCandidateUrls(t, preferOriginal, signal)
+  const searchTargets = await findYoutubeCandidateUrls(t, preferOriginal, signal, skipInnerTube)
   if (signal?.aborted) throw Object.assign(new Error('yt-dlp aborted'), { name: 'AbortError' })
   if (!searchTargets.length) throw new Error('resolver: empty search')
 

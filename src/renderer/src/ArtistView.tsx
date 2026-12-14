@@ -363,6 +363,7 @@ export function ArtistView() {
     activeArtistHint,
     activeArtistLoading,
     activeArtistLoadingMore,
+    activeArtistLoadMoreFailed,
     followedArtists,
     playingArtistId,
     playing,
@@ -379,6 +380,7 @@ export function ArtistView() {
       activeArtistHint: s.activeArtistHint,
       activeArtistLoading: s.activeArtistLoading,
       activeArtistLoadingMore: s.activeArtistLoadingMore,
+      activeArtistLoadMoreFailed: s.activeArtistLoadMoreFailed,
       followedArtists: s.followedArtists,
       playingArtistId: s.playingArtistId,
       playing: s.playing,
@@ -414,7 +416,7 @@ export function ArtistView() {
   // Passive scroll-triggered pagination (zero intervals / zero idle CPU)
   useEffect(() => {
     const el = loadMoreSentinelRef.current
-    if (!el || !hasMoreTracks || activeArtistLoading || activeArtistLoadingMore) return
+    if (!el || !hasMoreTracks || activeArtistLoading || activeArtistLoadingMore || activeArtistLoadMoreFailed) return
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
@@ -425,7 +427,7 @@ export function ArtistView() {
     )
     observer.observe(el)
     return () => observer.disconnect()
-  }, [hasMoreTracks, activeArtistLoading, activeArtistLoadingMore, loadMoreArtistTracks, activeArtist?.topTracks.length])
+  }, [hasMoreTracks, activeArtistLoading, activeArtistLoadingMore, activeArtistLoadMoreFailed, loadMoreArtistTracks, activeArtist?.topTracks.length])
 
   if (!artist) {
     return (

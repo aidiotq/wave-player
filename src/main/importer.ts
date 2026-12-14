@@ -1,7 +1,7 @@
 import { promises as fs } from 'fs'
 import { basename, extname } from 'path'
 import type { ImportProgress, ImportResult, Track } from '../shared/types'
-import { hydrateTracks, saveLocalPlaylist } from './db'
+import { hydrateTracks, saveOrUpdateImportedPlaylist } from './db'
 import * as dz from './deezer'
 import * as yt from './ytdlp'
 import { isSafeHttpUrl } from './security'
@@ -370,7 +370,12 @@ async function parseYtDlpPlaylist(url: string): Promise<{ title: string; items: 
     throw new Error('Разрешены только ссылки с протоколами http:// или https://')
   }
   const out = await yt.runYtDlp(['--flat-playlist', '-J', '--no-warnings', '--', url])
-  const json = JSON.parse(out)
+  let json: any
+  try {
+    json = JSON.parse(out.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('Не удалось разобрать ответ yt-dlp для этого плейлиста')
+  }
   const title = String(json.title || 'Импортированный плейлист')
   const entries = Array.isArray(json.entries) ? json.entries : [json]
   const items: RawItem[] = []
@@ -441,7 +446,12 @@ function parseCsvItems(content: string): RawItem[] {
 }
 
 function parseJsonItems(content: string): RawItem[] {
-  const raw = JSON.parse(content)
+  let raw: any
+  try {
+    raw = JSON.parse(content.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('Некорректный JSON-файл: проверьте формат и кодировку (UTF-8)')
+  }
   const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tracks) ? raw.tracks : Array.isArray(raw?.items) ? raw.items : []
   const items: RawItem[] = []
   for (const row of list) {
@@ -529,7 +539,7 @@ async function matchAndSave(
   }
 
   const hydrated = hydrateTracks(matched)
-  const playlist = saveLocalPlaylist(title, hydrated, sourceUrl)
+  const playlist = saveOrUpdateImportedPlaylist(title, hydrated, sourceUrl)
   onProgress({ stage: 'done', done: total, total, found: hydrated.length, title })
   return { playlist, total, matched: hydrated.length, tracks: hydrated }
 }
@@ -563,7 +573,7 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
       addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : baseNow - idx * 1000
     }))
     const hydrated = hydrateTracks(stamped)
-    const playlist = saveLocalPlaylist(title, hydrated, extractedUrl)
+    const playlist = saveOrUpdateImportedPlaylist(title, hydrated, extractedUrl)
     onProgress({ stage: 'done', done: hydrated.length, total: hydrated.length, found: hydrated.length, title })
     return { playlist, total: hydrated.length, matched: hydrated.length, tracks: hydrated }
   }
@@ -578,7 +588,7 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
           ...t,
           addedAt: t.addedAt && t.addedAt > 0 ? t.addedAt : baseNow - idx * 1000
         }))
-        const playlist = saveLocalPlaylist(sc.title, stamped, sc.normalizedUrl)
+        const playlist = saveOrUpdateImportedPlaylist(sc.title, stamped, sc.normalizedUrl)
         onProgress({ stage: 'done', done: stamped.length, total: stamped.length, found: stamped.length, title: sc.title })
         return { playlist, total: stamped.length, matched: stamped.length, tracks: stamped }
       }
@@ -612,7 +622,7 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
         const plTitle = (await fetchSpotifyPlaylistTitle(spId)) || 'Плейлист Spotify'
         const detailed = await fetchSpotifyPlaylistTracksDetailed(spId, { onProgress, title: plTitle })
         if (detailed.tracks.length > 0) {
-          const playlist = saveLocalPlaylist(plTitle, detailed.tracks, resolvedUrl)
+          const playlist = saveOrUpdateImportedPlaylist(plTitle, detailed.tracks, resolvedUrl)
           onProgress({
             stage: 'done',
             done: detailed.tracks.length,
@@ -631,7 +641,7 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
       } else if (kind === 'album') {
         const album = await fetchSpotifyAlbumTracks(spId, onProgress)
         if (album.tracks.length > 0) {
-          const playlist = saveLocalPlaylist(album.title, album.tracks, resolvedUrl)
+          const playlist = saveOrUpdateImportedPlaylist(album.title, album.tracks, resolvedUrl)
           onProgress({
             stage: 'done',
             done: album.tracks.length,
@@ -649,7 +659,7 @@ export async function importFromUrl(url: string, onProgress: (p: ImportProgress)
       } else if (kind === 'track') {
         const single = await fetchSpotifySingleTrack(spId)
         if (single.tracks.length > 0) {
-          const playlist = saveLocalPlaylist(single.title, single.tracks, resolvedUrl)
+          const playlist = saveOrUpdateImportedPlaylist(single.title, single.tracks, resolvedUrl)
           onProgress({ stage: 'done', done: 1, total: 1, found: 1, title: single.title })
           return { playlist, total: 1, matched: 1, tracks: single.tracks }
         }
@@ -696,7 +706,7 @@ export async function importFromFile(
   if (!items.length) {
     throw new Error('Файл не содержит распознанных треков (ожидаются колонки Artist, Track, Album).')
   }
-  return matchAndSave(title, items, `file://${filePath}`, onProgress)
+  return matchAndSave(title, items, `file:${basename(filePath)}`, onProgress)
 }
 
 export async function importSpotifyPersonalPlaylist(
@@ -723,7 +733,7 @@ export async function importSpotifyPersonalPlaylist(
     throw new Error('В выбранном плейлисте Spotify нет доступных треков (подробности в консоли).')
   }
 
-  const playlist = saveLocalPlaylist(finalTitle, tracks, sourceUrl)
+  const playlist = saveOrUpdateImportedPlaylist(finalTitle, tracks, sourceUrl)
   onProgress({ stage: 'done', done: tracks.length, total: tracks.length, found: tracks.length, title: finalTitle })
   return {
     playlist,

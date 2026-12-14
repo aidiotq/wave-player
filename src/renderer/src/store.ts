@@ -17,6 +17,8 @@ import type {
   FallbackEvent,
   FollowedArtist,
   JamPrivacy,
+  ListeningHistoryEntry,
+  ListeningStatsSummary,
   LocalPlaylist,
   MiniPlayerState,
   MomentPlaybackMode,
@@ -29,6 +31,7 @@ import type {
   SoundCloudStatus,
   SpotifyPlaylistItem,
   SpotifyStatus,
+  StreamCacheStats,
   Track,
   TrackBookmark,
   TrackMoment,
@@ -38,6 +41,8 @@ import type {
   UpdateStatus,
   WaveBlacklistEntry,
   WaveOptions,
+  WavePerfMetrics,
+  WavePerfProvider,
   WaveSource,
   YandexPlaylistItem,
   YandexStatus,
@@ -53,6 +58,7 @@ import {
   ensureAudioCtx,
   getActiveAudio,
   isActiveAudio,
+  pauseAllDecks,
   playDjVoice,
   playImmediate,
   seekWithMicroFade,
@@ -62,6 +68,7 @@ import {
   setEqGains,
   setMasterVolume,
   setSleepFadeMultiplier,
+  setStreamProxyConfig,
   stopDjVoice,
   streamUrl
 } from './audio'
@@ -97,7 +104,14 @@ import {
 } from './agent/voiceCapture'
 import { NEW_YEAR_GREETING_EVENT } from './utils/newYearEvent'
 
-import { cloudSync, type CloudSyncState } from './cloudSync'
+import {
+  cloudSync,
+  computeCompensatedHandoffPositionMs,
+  HANDOFF_HEARTBEAT_MS,
+  hydrateCompactTrack,
+  type CloudSyncState,
+  type CloudSyncStatus
+} from './cloudSync'
 import {
   computeTasteCompatibility,
   socialManager,
@@ -120,7 +134,7 @@ export const WAVE_VIBES = [
   'Свежие открытия'
 ] as const
 
-export type View = 'home' | 'search' | 'library' | 'liked' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings' | 'playlist' | 'daylist'
+export type View = 'home' | 'search' | 'library' | 'liked' | 'history' | 'downloads' | 'wave' | 'radio' | 'dj-album' | 'artist' | 'import' | 'settings' | 'playlist' | 'daylist'
 export type LibraryTab = 'all' | 'playlists' | 'spotify' | 'yandex' | 'soundcloud' | 'youtube' | 'local'
 export type Repeat = 'off' | 'all' | 'one'
 export type SleepTimerMode = 'off' | 'minutes' | 'trackEnd'
@@ -196,6 +210,7 @@ interface State {
   activeArtistHint: { artistId?: number; artistName: string; picture?: string; fans?: number } | null
   activeArtistLoading: boolean
   activeArtistLoadingMore: boolean
+  activeArtistLoadMoreFailed: boolean
   playingArtistId: number | null
   blendFriend: BlendFriendProfile | null
   activeReactions: (JamReactionEvent & { xPct: number })[]
@@ -238,7 +253,11 @@ interface State {
   cached: Set<string>
   offlineKeys: Set<string>
   offlineTracks: OfflineTrackItem[]
+  listeningHistory: ListeningHistoryEntry[]
+  listeningStats: ListeningStatsSummary | null
   offlineCacheStats: OfflineCacheStats
+  streamCacheStats: StreamCacheStats
+  lastPerf: WavePerfMetrics | null
   downloading: Set<string>
   fallbacks: Record<string, FallbackEvent>
   settings: AppSettings
@@ -266,6 +285,7 @@ interface State {
   youtubePlaylists: YouTubeMusicPlaylistItem[]
   social: SocialState
   cloudSync: CloudSyncState
+  cloudSyncStatus: CloudSyncStatus
   friendsOpen: boolean
   authModalOpen: boolean
   unlockModalOpen: boolean
@@ -319,6 +339,10 @@ interface State {
   refreshOfflineCache(): Promise<void>
   deleteOfflineTrack(trackKeyOrId: string): Promise<void>
   clearOfflineCache(): Promise<void>
+  refreshStreamCacheStats(): Promise<void>
+  clearStreamCache(): Promise<void>
+  refreshListeningHistory(search?: string): Promise<void>
+  clearListeningHistory(): Promise<void>
   setAmbient(colors: [string, string]): void
   setWindowHidden(hidden: boolean): void
   setWindowActive(active: boolean): void
@@ -546,9 +570,26 @@ let ipcListenersBound = false
 const ipcUnsubs: (() => void)[] = []
 let handoffHeartbeatTimer: ReturnType<typeof setInterval> | undefined
 let prefetchDelayTimer: ReturnType<typeof setTimeout> | undefined
+let discordDelayTimer: ReturnType<typeof setTimeout> | undefined
+let tasteDelayTimer: ReturnType<typeof setTimeout> | undefined
+let waveRefillDelayTimer: ReturnType<typeof setTimeout> | undefined
+let pendingRecordTimer: ReturnType<typeof setTimeout> | undefined
+let prefetchedScheduledForSeq = -1
 let plannedShuffleIndex: number | null = null
 let initPromise: Promise<void> | null = null
 let djAlbumGenSeq = 0
+
+interface ActivePerfTracker {
+  seq: number
+  trackId: string
+  startedAt: number
+  resolveMs: number
+  provider: WavePerfProvider
+  prefetchedBytes: boolean
+  resolved: boolean
+  finalized: boolean
+}
+let activePerf: ActivePerfTracker | null = null
 
 function readAudioBufferedEnd(el: HTMLAudioElement): number {
   try {
@@ -673,7 +714,8 @@ export const useStore = create<State>((set, get) => {
   const broadcastHostJam = (
     forcePlaying?: boolean,
     forceProgress?: number,
-    eventType: CloudJamSyncPayload['eventType'] = 'heartbeat'
+    eventType: CloudJamSyncPayload['eventType'] = 'heartbeat',
+    opts?: { deferPresence?: boolean; skipHandoff?: boolean }
   ): void => {
     const s = get()
     const el = getActiveAudio()
@@ -681,11 +723,13 @@ export const useStore = create<State>((set, get) => {
     const isPlaying = forcePlaying ?? s.playing
     const meta = trackToJamMeta(s.current)
 
-    // Always keep Supabase Realtime Presence updated with what I am listening to
-    socialManager.updateMyPresence(isPlaying, meta)
+    // Keep Supabase Realtime Presence updated (deferred +400ms on track_change to keep t=0ms 100% audio-only)
+    if (!opts?.deferPresence) {
+      socialManager.updateMyPresence(isPlaying, meta)
+    }
 
-    // Cross-device Handoff (Layer 1 Realtime Broadcast + Layer 2 throttled user_preferences.prefs["handoff"])
-    if (s.current && !applyingRemoteJam) {
+    // Cross-device Handoff (Wave Sync v2: Broadcast `handoff_update` + `prefs["handoff"]`) — ALWAYS immediate!
+    if (s.current && !applyingRemoteJam && !opts?.skipHandoff) {
       const effectPreset = s.audioEffects.nightcore
         ? 'nightcore'
         : s.audioEffects.slowedReverb
@@ -696,11 +740,11 @@ export const useStore = create<State>((set, get) => {
           track: s.current,
           queue: s.queue,
           queueIndex: s.index,
-          positionSec,
-          playing: isPlaying,
+          positionMs: Math.max(0, Math.round(positionSec * 1000)),
+          isPlaying,
           effectPreset
         },
-        !isPlaying || eventType === 'pause'
+        { reason: eventType }
       )
     }
 
@@ -743,38 +787,172 @@ export const useStore = create<State>((set, get) => {
     }))
   })
   cloudSync.onStateChange((cloudSyncState) => {
-    set({ cloudSync: cloudSyncState })
+    set({ cloudSync: cloudSyncState, cloudSyncStatus: cloudSyncState })
   })
   cloudSync.onHydrated(() => {
-    void Promise.all([window.api.flags(), window.api.localPlaylists(), window.api.getSettings()]).then(
-      ([f, localPlaylists, settings]) => {
-        set({
-          liked: new Set(f.liked),
-          cached: new Set(f.cached),
-          offlineKeys: new Set(f.offlineKeys),
-          localPlaylists,
-          settings
-        })
-        setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
-        const cur = get().current
-        if (cur) {
-          const bKey = getTrackBookmarkKey(cur)
-          void window.api.listMoments(bKey).then((moments) => set({ moments: sortMoments(moments) })).catch(() => undefined)
-        }
+    void Promise.all([
+      window.api.flags(),
+      window.api.localPlaylists(),
+      window.api.getSettings(),
+      window.api.listFollowedArtists().catch(() => null)
+    ]).then(([f, localPlaylists, settings, followedArtists]) => {
+      set((st) => ({
+        liked: new Set(f.liked),
+        cached: new Set(f.cached),
+        offlineKeys: new Set(f.offlineKeys),
+        localPlaylists,
+        settings,
+        ...(followedArtists ? { followedArtists } : { followedArtists: st.followedArtists })
+      }))
+      setAutoGainConfig(settings.autoGainEnabled, settings.autoGainLevel)
+      const cur = get().current
+      if (cur) {
+        const bKey = getTrackBookmarkKey(cur)
+        void window.api.listMoments(bKey).then((moments) => set({ moments: sortMoments(moments) })).catch(() => undefined)
       }
-    )
+    })
   })
   socialManager.onNotify((msg) => get().notify(msg))
 
   // Cross-device Handoff: immediately pause desktop when Android (or another device) claims playback
+  // Suppress pause handoff re-broadcast so desktop never clobbers the claiming device!
+  let suppressPauseHandoffUntil = 0
   socialManager.onHandoffClaimed(() => {
-    const el = getActiveAudio()
-    if (!el.paused) {
-      el.pause()
-    }
+    suppressPauseHandoffUntil = Date.now() + 1800
+    pauseAllDecks()
     set({ playing: false })
     get().notify('Воспроизведение продолжено на другом устройстве')
   })
+
+  // ============================================================================
+  // Persistent SQLite Listening History Session Tracker (>= 15s or short track end)
+  // 1 row per play launch (no duplicates on pause/resume; updates listened_sec on end/switch/unload)
+  // ============================================================================
+  interface ListeningSession {
+    seq: number
+    track: Track
+    startedAt: number
+    accumulatedSec: number
+    lastTickMs: number | null
+    recordedRowId: number | null
+    recordingInFlight: boolean
+    lastFlushedSec: number
+  }
+  let listeningSession: ListeningSession | null = null
+  const MIN_HISTORY_LISTEN_SEC = 15
+
+  const startListeningSession = (track: Track, seq: number): void => {
+    listeningSession = {
+      seq,
+      track,
+      startedAt: Date.now(),
+      accumulatedSec: 0,
+      lastTickMs: null,
+      recordedRowId: null,
+      recordingInFlight: false,
+      lastFlushedSec: 0
+    }
+  }
+
+  const refreshHistorySnapshotAsync = (): void => {
+    void Promise.all([
+      window.api.historyGet({ limit: 500 }).catch(() => null),
+      window.api.historyStats().catch(() => null)
+    ]).then(([hist, stats]) => {
+      set((st) => ({
+        listeningHistory: hist ?? st.listeningHistory,
+        listeningStats: stats ?? st.listeningStats
+      }))
+    })
+  }
+
+  const commitListeningSession = (session: ListeningSession, opts: { forceShortEnd?: boolean; syncUnload?: boolean } = {}): void => {
+    const now = Date.now()
+    if (session.lastTickMs !== null) {
+      const deltaSec = Math.max(0, Math.min(3, (now - session.lastTickMs) / 1000))
+      session.accumulatedSec += deltaSec
+      session.lastTickMs = now
+    }
+    const sec = Math.round(session.accumulatedSec)
+    const shortCompleted = Boolean(
+      opts.forceShortEnd &&
+        ((session.track.duration > 0 && session.track.duration < MIN_HISTORY_LISTEN_SEC && sec >= 2) || sec >= MIN_HISTORY_LISTEN_SEC)
+    )
+    const eligible = sec >= MIN_HISTORY_LISTEN_SEC || shortCompleted
+    if (!eligible) return
+
+    if (opts.syncUnload) {
+      if (session.recordedRowId && sec <= session.lastFlushedSec) return
+      session.lastFlushedSec = sec
+      try {
+        window.api.historyRecordFlush({
+          track: session.track,
+          listenedSec: sec,
+          playedAt: session.startedAt,
+          ...(session.recordedRowId ? { updateRowId: session.recordedRowId } : {})
+        })
+      } catch {
+        /* ignore */
+      }
+      return
+    }
+
+    if (session.recordedRowId) {
+      if (sec <= session.lastFlushedSec + 1) return
+      session.lastFlushedSec = sec
+      const rowId = session.recordedRowId
+      void window.api
+        .historyRecord({
+          track: session.track,
+          listenedSec: sec,
+          playedAt: session.startedAt,
+          updateRowId: rowId
+        })
+        .then(() => refreshHistorySnapshotAsync())
+        .catch(() => undefined)
+      return
+    }
+
+    if (session.recordingInFlight) return
+    session.recordingInFlight = true
+    session.lastFlushedSec = sec
+    void window.api
+      .historyRecord({
+        track: session.track,
+        listenedSec: sec,
+        playedAt: session.startedAt
+      })
+      .then((res) => {
+        session.recordingInFlight = false
+        if (res?.id) {
+          session.recordedRowId = res.id
+          const latestSec = Math.round(session.accumulatedSec)
+          if (latestSec > session.lastFlushedSec + 2) {
+            session.lastFlushedSec = latestSec
+            void window.api
+              .historyRecord({
+                track: session.track,
+                listenedSec: latestSec,
+                playedAt: session.startedAt,
+                updateRowId: res.id
+              })
+              .then(() => refreshHistorySnapshotAsync())
+              .catch(() => undefined)
+            return
+          }
+        }
+        refreshHistorySnapshotAsync()
+      })
+      .catch(() => {
+        session.recordingInFlight = false
+      })
+  }
+
+  const flushListeningSession = (opts: { forceShortEnd?: boolean; syncUnload?: boolean } = {}): void => {
+    if (!listeningSession) return
+    commitListeningSession(listeningSession, opts)
+    listeningSession.lastTickMs = null
+  }
 
   // Periodic 20s Handoff heartbeat while desktop is actively playing + cleanup timers & persist on window unload
   if (typeof window !== 'undefined') {
@@ -794,13 +972,13 @@ export const useStore = create<State>((set, get) => {
           track: s.current,
           queue: s.queue,
           queueIndex: s.index,
-          positionSec,
-          playing: true,
+          positionMs: Math.max(0, Math.round(positionSec * 1000)),
+          isPlaying: true,
           effectPreset
         },
-        false
+        { reason: 'heartbeat' }
       )
-    }, 20_000)
+    }, HANDOFF_HEARTBEAT_MS)
 
     window.addEventListener('beforeunload', () => {
       clearInterval(handoffHeartbeatTimer)
@@ -809,6 +987,14 @@ export const useStore = create<State>((set, get) => {
       sleepInterval = undefined
       clearTimeout(prefetchDelayTimer)
       prefetchDelayTimer = undefined
+      clearTimeout(discordDelayTimer)
+      discordDelayTimer = undefined
+      clearTimeout(tasteDelayTimer)
+      tasteDelayTimer = undefined
+      clearTimeout(waveRefillDelayTimer)
+      waveRefillDelayTimer = undefined
+      clearTimeout(pendingRecordTimer)
+      pendingRecordTimer = undefined
       clearTimeout(errorSkipTimer)
       errorSkipTimer = undefined
       clearTimeout(agentInterTrackTimer)
@@ -828,6 +1014,8 @@ export const useStore = create<State>((set, get) => {
       }
       ipcUnsubs.length = 0
       ipcListenersBound = false
+      // Flush active listening history session synchronously to SQLite before window closes
+      flushListeningSession({ syncUnload: true })
       const s = get()
       if (!s.current || !s.social.userId) return
       const el = getActiveAudio()
@@ -842,11 +1030,11 @@ export const useStore = create<State>((set, get) => {
           track: s.current,
           queue: s.queue,
           queueIndex: s.index,
-          positionSec,
-          playing: false,
+          positionMs: Math.max(0, Math.round(positionSec * 1000)),
+          isPlaying: false,
           effectPreset
         },
-        true
+        { reason: 'unload', forcePersist: true }
       )
     })
   }
@@ -898,8 +1086,12 @@ export const useStore = create<State>((set, get) => {
   socialManager.onIntegrationsSynced(refreshAllIntegrationsUi)
   cloudSync.onIntegrationsSynced(refreshAllIntegrationsUi)
 
-  /** Implicit feedback: report what happened with the current track exactly once. */
-  const report = async (auto: boolean): Promise<PlayEvent | null> => {
+  /**
+   * Implicit feedback: classifies what happened with the current track synchronously (0 ms)
+   * and defers the SQLite/tasteProfile `window.api.record(...)` write by +1500ms so switching tracks
+   * NEVER stalls t = 0 ms audio startup!
+   */
+  const classifyAndDeferReport = (auto: boolean): PlayEvent | null => {
     const { current } = get()
     if (!current || recorded) return null
     recorded = true
@@ -916,9 +1108,16 @@ export const useStore = create<State>((set, get) => {
     } else {
       ev = 'partial'
     }
-    await window.api.record(current.id, listened, dur, ev)
+    const trackId = current.id
+    clearTimeout(pendingRecordTimer)
+    pendingRecordTimer = setTimeout(() => {
+      pendingRecordTimer = undefined
+      void window.api.record(trackId, listened, dur, ev).catch(() => undefined)
+    }, 1500)
     return ev
   }
+
+  const report = (auto: boolean): Promise<PlayEvent | null> => Promise.resolve(classifyAndDeferReport(auto))
 
   const buildWaveOptions = (baseQueue: Track[], extra: Partial<WaveOptions> = {}): WaveOptions => {
     const s = get()
@@ -980,8 +1179,9 @@ export const useStore = create<State>((set, get) => {
   }
 
   /**
-   * Low-priority background prefetch scheduled 2s after a track starts so 100% of network/CPU
-   * goes to starting the current track first, while the next track (including Shuffle!) is ready in <200ms.
+   * Low-priority background 512 KB byte prefetch scheduled 2s AFTER the current track
+   * actually starts playing (`playing` event), so 100% of network/CPU goes to starting
+   * the current track first while the next track (including Shuffle!) starts in 50-150ms.
    */
   const scheduleDelayedPrefetch = (queue: Track[], index: number, seq: number, extraPinned?: string): void => {
     clearTimeout(prefetchDelayTimer)
@@ -991,11 +1191,6 @@ export const useStore = create<State>((set, get) => {
       const s = get()
       const curQ = s.queue.length ? s.queue : queue
       const curIdx = s.index >= 0 ? s.index : index
-      const nextIdx = resolveUpcomingIndex(curQ, curIdx, s.shuffle, s.waveMode, s.repeat)
-      const nextTrack = nextIdx >= 0 ? curQ[nextIdx] : null
-      if (nextTrack && nextTrack.id !== curQ[curIdx]?.id && nextTrack.source !== 'local') {
-        void window.api.prefetch(nextTrack).catch(() => undefined)
-      }
       syncPrefetch(curQ, curIdx, extraPinned)
     }, 2000)
   }
@@ -1237,13 +1432,24 @@ export const useStore = create<State>((set, get) => {
     useCrossfade: boolean,
     forceOriginal = false
   ): void => {
+    flushListeningSession()
     recorded = false
     crossfading = false
     playSeq++
     const thisPlaySeq = playSeq
+    startListeningSession(t, thisPlaySeq)
+    prefetchedScheduledForSeq = -1
     plannedShuffleIndex = null
     clearTimeout(prefetchDelayTimer)
     prefetchDelayTimer = undefined
+    clearTimeout(discordDelayTimer)
+    discordDelayTimer = undefined
+    clearTimeout(tasteDelayTimer)
+    tasteDelayTimer = undefined
+    clearTimeout(waveRefillDelayTimer)
+    waveRefillDelayTimer = undefined
+    // Immediately abort any active background byte prefetch on track switch
+    void window.api.cancelPrefetch().catch(() => undefined)
     retriedFreshForSeq = -1
     retriedOriginalForSeq = forceOriginal ? thisPlaySeq : -1
     lastPreEndPrefetchKey = ''
@@ -1255,12 +1461,22 @@ export const useStore = create<State>((set, get) => {
     clearTimeout(errorSkipTimer)
     errorSkipTimer = undefined
     const playableUrl = forceOriginal
-      ? streamUrl(t, true, true)
-      : prefetchManager.getPlayableUrl(t)
+      ? streamUrl(t, true, true, false, thisPlaySeq)
+      : prefetchManager.getPlayableUrl(t, false, thisPlaySeq)
     const isOfflineDisk =
       !forceOriginal &&
       (t.source === 'local' || get().cached.has(t.id) || get().offlineKeys.has(getOfflineTrackKey(t)))
     const isInstant = (!forceOriginal && prefetchManager.isBuffered(t.id)) || isOfflineDisk
+    activePerf = {
+      seq: thisPlaySeq,
+      trackId: t.id,
+      startedAt: performance.now(),
+      resolveMs: 0,
+      provider: isOfflineDisk ? 'CACHE' : 'INNERTUBE',
+      prefetchedBytes: isInstant,
+      resolved: isOfflineDisk,
+      finalized: false
+    }
     const nextMomentMode: MomentPlaybackMode = get().momentMode === 'abLoop' ? 'moments' : get().momentMode
     set({
       queue,
@@ -1276,6 +1492,43 @@ export const useStore = create<State>((set, get) => {
       abLoop: null
     })
     syncMiniPlayer(true)
+    const onFail = (err?: unknown): void => {
+      // Ignore benign AbortError caused by rapid track switching or fresh-retry src swap
+      if (playSeq !== thisPlaySeq) return
+      const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : ''
+      if (errName === 'AbortError') return
+      console.warn('[Wave Player] audio.play() rejected:', {
+        trackId: t.id,
+        title: `${t.artist} — ${t.title}`,
+        source: t.source,
+        url: playableUrl,
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? '')
+      })
+      set({ playing: false, loading: false })
+    }
+
+    // Ensure non-local tracks (including Deezer metadata tracks) are persisted in main SQLite
+    // so the 127.0.0.1 stream proxy always resolves canonical metadata without 404 races.
+    if (t.source !== 'local') {
+      void window.api.upsert([t]).catch(() => undefined)
+    }
+
+    // t = 0 ms: start audio IMMEDIATELY before any non-critical side effects!
+    if (useCrossfade && get().crossfade > 0 && prevTrack && prevTrack.id !== t.id) {
+      crossfadeTo(playableUrl, get().crossfade, onFail, () => {
+        prefetchManager.releaseTrack(prevTrack.id)
+      })
+    } else {
+      playImmediate(playableUrl, onFail, () => {
+        if (prevTrack && prevTrack.id !== t.id) prefetchManager.releaseTrack(prevTrack.id)
+      })
+    }
+
+    // Immediate Wave Sync v2 Handoff publication (preserving WaveHandoffState contract untouched),
+    // while deferring Realtime Presence + Discord RPC to +400 ms!
+    broadcastHostJam(true, 0, 'track_change', { deferPresence: true })
+
+    // Load bookmarks/moments asynchronously without blocking audio start
     const bSeq = ++bookmarkLoadSeq
     const bKey = getTrackBookmarkKey(t)
     void window.api
@@ -1311,39 +1564,32 @@ export const useStore = create<State>((set, get) => {
         }
       })
       .catch(() => undefined)
-    const onFail = (err?: unknown): void => {
-      // Ignore benign AbortError caused by rapid track switching or fresh-retry src swap
-      if (playSeq !== thisPlaySeq) return
-      const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : ''
-      if (errName === 'AbortError') return
-      console.warn('[Wave Player] audio.play() rejected:', {
-        trackId: t.id,
-        title: `${t.artist} — ${t.title}`,
-        source: t.source,
-        url: playableUrl,
-        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? '')
-      })
-      set({ playing: false, loading: false })
-    }
 
-    if (useCrossfade && get().crossfade > 0 && prevTrack && prevTrack.id !== t.id) {
-      crossfadeTo(playableUrl, get().crossfade, onFail, () => {
-        prefetchManager.releaseTrack(prevTrack.id)
-      })
-      scheduleDelayedPrefetch(queue, i, thisPlaySeq, prevTrack.id)
-    } else {
-      playImmediate(playableUrl, onFail, () => {
-        if (prevTrack && prevTrack.id !== t.id) prefetchManager.releaseTrack(prevTrack.id)
-      })
-      scheduleDelayedPrefetch(queue, i, thisPlaySeq, prevTrack && prevTrack.id !== t.id ? prevTrack.id : undefined)
-    }
-    // Order matters: ensureDjWave synchronously drops a stale DJ session before ensureWave checks it
-    void ensureDjWave()
-    void ensureWave()
-    void window.api.djRecordPlayed({ artist: t.artist, title: t.title }).catch(() => undefined)
-    // Immediately update Discord cover/title; timestamps anchor cleanly once audio starts playing (or immediately if instant)
-    syncDiscord(isInstant, 0)
-    broadcastHostJam(true, 0, 'track_change')
+    // +350 ms: wave queue refill check (cancelled on rapid skip)
+    waveRefillDelayTimer = setTimeout(() => {
+      waveRefillDelayTimer = undefined
+      if (thisPlaySeq !== playSeq) return
+      void ensureDjWave()
+      void ensureWave()
+    }, 350)
+
+    // +400 ms: Discord RPC & Realtime Presence (cancelled on rapid skip)
+    discordDelayTimer = setTimeout(() => {
+      discordDelayTimer = undefined
+      if (thisPlaySeq !== playSeq) return
+      const curState = get()
+      const el = getActiveAudio()
+      const isNowPlaying = !el.paused && !el.ended ? true : curState.playing
+      syncDiscord(isNowPlaying, isFinite(el.currentTime) ? el.currentTime : 0)
+      socialManager.updateMyPresence(isNowPlaying, trackToJamMeta(curState.current))
+    }, 400)
+
+    // +1500 ms: taste/history played tracking for new track (cancelled on rapid skip)
+    tasteDelayTimer = setTimeout(() => {
+      tasteDelayTimer = undefined
+      if (thisPlaySeq !== playSeq) return
+      void window.api.djRecordPlayed({ artist: t.artist, title: t.title }).catch(() => undefined)
+    }, 1500)
   }
 
   const playAt = (
@@ -1445,6 +1691,17 @@ export const useStore = create<State>((set, get) => {
     el.addEventListener('timeupdate', () => {
       if (!isActiveAudio(el)) return
       const s = get()
+      if (listeningSession && !el.paused && !el.ended && s.current && listeningSession.track.id === s.current.id) {
+        const now = Date.now()
+        if (listeningSession.lastTickMs !== null) {
+          const dt = Math.max(0, Math.min(2, (now - listeningSession.lastTickMs) / 1000))
+          listeningSession.accumulatedSec += dt
+        }
+        listeningSession.lastTickMs = now
+        if (!listeningSession.recordedRowId && listeningSession.accumulatedSec >= MIN_HISTORY_LISTEN_SEC) {
+          commitListeningSession(listeningSession)
+        }
+      }
       const cur = el.currentTime
       const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.duration
       // Avoid unnecessary React re-renders in the main window while hidden/minimized or for sub-200ms jitter
@@ -1544,7 +1801,7 @@ export const useStore = create<State>((set, get) => {
         dur > s.crossfade * 2 + 2 &&
         dur - cur <= s.crossfade
       ) {
-        const hasNext = s.waveMode || s.repeat === 'all' || s.shuffle || s.index + 1 < s.queue.length
+        const hasNext = s.waveMode || s.repeat === 'all' || (s.shuffle && s.queue.length > 1) || s.index + 1 < s.queue.length
         if (hasNext) {
           crossfading = true
           void s.next(true, true)
@@ -1599,20 +1856,74 @@ export const useStore = create<State>((set, get) => {
         consecutivePlayErrors = 0
         clearTimeout(errorSkipTimer)
         errorSkipTimer = undefined
-        set({ playing: true, loading: false })
+
+        // Finalize WavePerf telemetry on first `playing` event for this track start
+        let perfPatch: { lastPerf?: WavePerfMetrics } = {}
+        if (activePerf && activePerf.seq === playSeq && !activePerf.finalized) {
+          activePerf.finalized = true
+          const totalMs = Math.max(1, Math.round(performance.now() - activePerf.startedAt))
+          const resolveMs = activePerf.resolved ? Math.min(totalMs, Math.max(0, Math.round(activePerf.resolveMs))) : 0
+          const bufferMs = Math.max(0, totalMs - resolveMs)
+          const formatted = `[WavePerf] ${activePerf.provider} prefetched=${activePerf.prefetchedBytes} resolve=${resolveMs}ms buffer=${bufferMs}ms total=${totalMs}ms`
+          console.info(formatted)
+          perfPatch = {
+            lastPerf: {
+              trackId: activePerf.trackId,
+              provider: activePerf.provider,
+              prefetchedBytes: activePerf.prefetchedBytes,
+              resolveMs,
+              bufferMs,
+              totalMs,
+              formatted,
+              timestamp: Date.now()
+            }
+          }
+        }
+
+        if (listeningSession && listeningSession.lastTickMs === null) {
+          listeningSession.lastTickMs = Date.now()
+        }
+        set({ playing: true, loading: false, ...perfPatch })
         syncMiniPlayer(true)
-        syncDiscord(true)
-        broadcastHostJam(true, undefined, 'play')
+        broadcastHostJam(true, undefined, 'play', { deferPresence: true })
+
+        // Schedule +2000ms background 512 KB byte prefetch AFTER current track is really playing!
+        if (prefetchedScheduledForSeq !== playSeq) {
+          prefetchedScheduledForSeq = playSeq
+          const st = get()
+          scheduleDelayedPrefetch(st.queue, st.index, playSeq)
+        }
+
+        // Update Discord/Presence once audio is actually playing (respecting +400ms debounce)
+        const seqAtPlay = playSeq
+        clearTimeout(discordDelayTimer)
+        discordDelayTimer = setTimeout(() => {
+          discordDelayTimer = undefined
+          if (seqAtPlay !== playSeq) return
+          syncDiscord(true)
+          socialManager.updateMyPresence(true, trackToJamMeta(get().current))
+        }, 400)
       }
     })
     el.addEventListener('pause', () => {
       if (isActiveAudio(el)) {
         // Ignore transient pause event fired while a new track is still loading at 0:00
         if (get().loading && el.currentTime < 0.05) return
+        if (listeningSession) {
+          if (listeningSession.lastTickMs !== null) {
+            const dt = Math.max(0, Math.min(2, (Date.now() - listeningSession.lastTickMs) / 1000))
+            listeningSession.accumulatedSec += dt
+            listeningSession.lastTickMs = null
+          }
+          if (listeningSession.accumulatedSec >= MIN_HISTORY_LISTEN_SEC) {
+            commitListeningSession(listeningSession)
+          }
+        }
         set({ playing: false })
         syncMiniPlayer(true)
         syncDiscord(false)
-        broadcastHostJam(false, undefined, 'pause')
+        const skipHandoff = Date.now() < suppressPauseHandoffUntil
+        broadcastHostJam(false, undefined, 'pause', { skipHandoff })
       }
     })
     el.addEventListener('waiting', () => {
@@ -1664,14 +1975,16 @@ export const useStore = create<State>((set, get) => {
         return
       }
       if (get().sleepTimer.mode === 'trackEnd') {
+        flushListeningSession({ forceShortEnd: true })
         clearInterval(sleepInterval)
-        el.pause()
+        pauseAllDecks()
         setSleepFadeMultiplier(1)
         set({ playing: false, sleepTimer: { mode: 'off' } })
         syncMiniPlayer(true)
         get().notify('Таймер сна: воспроизведение остановлено')
         return
       }
+      flushListeningSession({ forceShortEnd: true })
       if (!crossfading) void get().next(true, false)
     })
     el.addEventListener('error', () => {
@@ -1697,15 +2010,21 @@ export const useStore = create<State>((set, get) => {
         readyState: el.readyState
       }
 
-      // Step 1: perform 1 automatic forceFresh re-resolve (bypassing Blob & stream caches) before skipping
+      // Step 1: perform 1 automatic forceFresh re-resolve (blacklisting failed URL for 5 min) before skipping
       if (retriedFreshForSeq !== seqAtError && curTrack.source !== 'local') {
         retriedFreshForSeq = seqAtError
-        console.warn('[Wave Player] Playback error, retrying with forceFresh=1:', errInfo)
+        console.warn('[Wave Player] Playback error, blacklisting URL (5m) and retrying with forceFresh=1:', errInfo)
         prefetchManager.invalidateTrack(curTrack.id)
         set({ loading: true })
-        el.src = streamUrl(curTrack, true)
-        el.currentTime = 0
-        void el.play().catch(() => undefined)
+        void window.api
+          .reportStreamError(curTrack.id, false)
+          .catch(() => undefined)
+          .finally(() => {
+            if (playSeq !== seqAtError) return
+            el.src = streamUrl(curTrack, true, false, false, seqAtError)
+            el.currentTime = 0
+            void el.play().catch(() => undefined)
+          })
         return
       }
 
@@ -1715,9 +2034,15 @@ export const useStore = create<State>((set, get) => {
         console.warn('[Wave Player] Playback error after fresh retry, retrying via global cascade:', errInfo)
         prefetchManager.invalidateTrack(curTrack.id)
         set({ loading: true })
-        el.src = streamUrl(curTrack, true, true)
-        el.currentTime = 0
-        void el.play().catch(() => undefined)
+        void window.api
+          .reportStreamError(curTrack.id, false)
+          .catch(() => undefined)
+          .finally(() => {
+            if (playSeq !== seqAtError) return
+            el.src = streamUrl(curTrack, true, true, false, seqAtError)
+            el.currentTime = 0
+            void el.play().catch(() => undefined)
+          })
         return
       }
 
@@ -1746,6 +2071,12 @@ export const useStore = create<State>((set, get) => {
       clearTimeout(errorSkipTimer)
       errorSkipTimer = setTimeout(() => {
         if (playSeq !== seqAtError) return
+        if (get().repeat === 'one') {
+          pauseAllDecks()
+          set({ playing: false, loading: false })
+          syncMiniPlayer(true)
+          return
+        }
         void get().next(true, false)
       }, 600)
     })
@@ -1884,6 +2215,7 @@ export const useStore = create<State>((set, get) => {
     activeArtistHint: null,
     activeArtistLoading: false,
     activeArtistLoadingMore: false,
+    activeArtistLoadMoreFailed: false,
     playingArtistId: null,
     blendFriend: null,
     activeReactions: [],
@@ -1920,7 +2252,20 @@ export const useStore = create<State>((set, get) => {
     cached: new Set(),
     offlineKeys: new Set(),
     offlineTracks: [],
+    listeningHistory: [],
+    listeningStats: null,
     offlineCacheStats: { trackCount: 0, totalBytes: 0, totalMb: 0, cachePath: '' },
+    streamCacheStats: {
+      totalBytes: 0,
+      totalMb: 0,
+      maxBytes: 250 * 1024 * 1024,
+      maxMb: 250,
+      entryCount: 0,
+      completeCount: 0,
+      prefixCount: 0,
+      cachePath: ''
+    },
+    lastPerf: null,
     downloading: new Set(),
     fallbacks: {},
     settings: {
@@ -1994,11 +2339,12 @@ export const useStore = create<State>((set, get) => {
     youtubePlaylists: [],
     social: socialManager.getState(),
     cloudSync: cloudSync.getState(),
+    cloudSyncStatus: cloudSync.getStatus(),
     friendsOpen: false,
     authModalOpen: false,
     unlockModalOpen: false,
     discordStatus: { enabled: true, connected: false },
-    updateStatus: { state: 'idle', currentVersion: '3.1.0' },
+    updateStatus: { state: 'idle', currentVersion: '3.2.1' },
     updateDismissed: false,
     jam: jamManager.getState(),
     jamOpen: false,
@@ -2031,32 +2377,54 @@ export const useStore = create<State>((set, get) => {
       save('audioEffects', nextFx)
       set({ audioEffects: nextFx })
 
-      const queue = handoff.queue?.length ? handoff.queue : [handoff.track]
+      const hydratedMain = hydrateCompactTrack(handoff.track)
+      if (!hydratedMain) return
+      const hydratedQueue = (handoff.queue ?? [])
+        .map((ct) => hydrateCompactTrack(ct))
+        .filter((t): t is Track => Boolean(t))
+      const queue = hydratedQueue.length ? hydratedQueue : [hydratedMain]
       const startIndex = Math.max(0, Math.min(handoff.queueIndex ?? 0, queue.length - 1))
-      const deltaSec = handoff.playing
-        ? Math.max(0, Math.min(120, (Date.now() - Number(handoff.updatedAtMs || Date.now())) / 1000))
-        : 0
-      const rawTarget = Math.max(0, Number(handoff.positionSec || 0) + deltaSec)
-      const maxSec = handoff.track.duration > 5 ? handoff.track.duration - 2 : rawTarget
-      const targetSec = Math.min(rawTarget, maxSec)
+      const targetMs = computeCompensatedHandoffPositionMs(handoff)
+      const targetSec = targetMs / 1000
 
-      await playAt(queue, startIndex, false)
+      playAt(queue, startIndex, false)
       if (targetSec > 1) {
-        const applyTargetSeek = (): void => {
-          const el = getActiveAudio()
-          if (Number.isFinite(el.duration) && el.duration > 2) {
-            el.currentTime = Math.min(targetSec, Math.max(0, el.duration - 1))
-            set({ progress: el.currentTime })
-          }
-        }
+        const expectedSeq = playSeq
+        let applied = false
+        let fallbackTimer: ReturnType<typeof setTimeout> | undefined
         const el = getActiveAudio()
-        if (el.readyState >= 1) {
-          applyTargetSeek()
-        } else {
-          el.addEventListener('loadedmetadata', applyTargetSeek, { once: true })
-          setTimeout(applyTargetSeek, 1200)
+        const applyTargetSeek = (): void => {
+          if (applied || playSeq !== expectedSeq) return
+          const curEl = getActiveAudio()
+          if (!Number.isFinite(curEl.duration) || curEl.duration <= 2) return
+          applied = true
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer)
+            fallbackTimer = undefined
+          }
+          curEl.removeEventListener('loadedmetadata', applyTargetSeek)
+          curEl.currentTime = Math.min(targetSec, Math.max(0, curEl.duration - 1))
+          set({ progress: curEl.currentTime })
         }
+        el.addEventListener('loadedmetadata', applyTargetSeek, { once: true })
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = undefined
+          applyTargetSeek()
+          el.removeEventListener('loadedmetadata', applyTargetSeek)
+        }, 1200)
       }
+      // Overwrite prefs["handoff"] with this desktop device so re-sync never resurrects the claimed card
+      socialManager.publishHandoffState(
+        {
+          track: queue[startIndex] ?? hydratedMain,
+          queue,
+          queueIndex: startIndex,
+          positionMs: Math.round(targetSec * 1000),
+          isPlaying: true,
+          effectPreset: preset || 'normal'
+        },
+        { reason: 'play', forcePersist: true }
+      )
       get().notify(`Продолжаем с ${handoff.deviceName}: ${handoff.track.artist} — ${handoff.track.title}`)
     },
 
@@ -2579,6 +2947,41 @@ export const useStore = create<State>((set, get) => {
       get().notify('Офлайн-кэш полностью очищен')
     },
 
+    refreshStreamCacheStats: async () => {
+      try {
+        const streamCacheStats = await window.api.getStreamCacheStats()
+        set({ streamCacheStats })
+      } catch {
+        /* ignore */
+      }
+    },
+
+    clearStreamCache: async () => {
+      const streamCacheStats = await window.api.clearStreamCache()
+      prefetchManager.cancelStale()
+      set({ streamCacheStats })
+      get().notify('Кэш потоков очищен')
+    },
+
+    refreshListeningHistory: async (search) => {
+      try {
+        const [hist, stats] = await Promise.all([
+          window.api.historyGet({ limit: 500, ...(search ? { search } : {}) }),
+          window.api.historyStats()
+        ])
+        set({ listeningHistory: hist, listeningStats: stats })
+      } catch {
+        /* preserve existing snapshot on transient IPC failure */
+      }
+    },
+
+    clearListeningHistory: async () => {
+      await window.api.historyClear()
+      const stats = await window.api.historyStats().catch(() => null)
+      set({ listeningHistory: [], listeningStats: stats })
+      get().notify('История прослушиваний очищена')
+    },
+
     setAmbient: (ambient) => {
       set({ ambient })
       syncMiniPlayer(true)
@@ -2651,7 +3054,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const spotify = await window.api.spotifyLogin()
         set({ spotify })
-        void socialManager.pushIntegrationToCloud('spotify')
+        void cloudSync.pushIntegration('spotify')
         void get().refreshPlaylists()
         get().notify(`Вход в Spotify выполнен: ${spotify.profile?.name ?? 'OK'}`)
         // Refresh liked flags after initial background Spotify likes sync finishes
@@ -2667,7 +3070,7 @@ export const useStore = create<State>((set, get) => {
 
     logoutSpotify: async () => {
       await window.api.spotifyLogout()
-      void socialManager.removeIntegrationFromCloud('spotify')
+      void cloudSync.removeIntegration('spotify')
       set({ spotify: { connected: false }, spotifyPlaylists: [] })
       get().notify('Вы вышли из Spotify')
     },
@@ -2681,6 +3084,7 @@ export const useStore = create<State>((set, get) => {
         set({ liked: new Set(f.liked), cached: new Set(f.cached) })
         await get().refreshPlaylists()
         socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
         get().notify(`Синхронизировано ${tracks.length} любимых треков из Spotify (учтено в «Моей волне»)`)
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Ошибка синхронизации Spotify')
@@ -2700,7 +3104,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const yandex = await window.api.yandexLogin()
         set({ yandex })
-        void socialManager.pushIntegrationToCloud('yandex')
+        void cloudSync.pushIntegration('yandex')
         void get().refreshPlaylists()
         get().notify(`Яндекс Музыка подключена: ${yandex.profile?.name ?? 'OK'}`)
         // Refresh liked flags after initial background sync finishes
@@ -2716,7 +3120,7 @@ export const useStore = create<State>((set, get) => {
 
     logoutYandex: async () => {
       await window.api.yandexLogout()
-      void socialManager.removeIntegrationFromCloud('yandex')
+      void cloudSync.removeIntegration('yandex')
       set({ yandex: { connected: false }, yandexPlaylists: [] })
       get().notify('Вы вышли из Яндекс Музыки')
     },
@@ -2730,6 +3134,7 @@ export const useStore = create<State>((set, get) => {
         set({ liked: new Set(f.liked), cached: new Set(f.cached) })
         await get().refreshPlaylists()
         socialManager.scheduleTasteSync()
+        cloudSync.markLikesBatchChanged()
         get().notify(`Синхронизировано ${tracks.length} любимых треков из Яндекса`)
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Ошибка синхронизации Яндекс Музыки')
@@ -2780,7 +3185,6 @@ export const useStore = create<State>((set, get) => {
     logoutSoundCloud: async () => {
       await window.api.soundcloudLogout()
       void cloudSync.removeIntegration('soundcloud')
-      void socialManager.removeIntegrationFromCloud('soundcloud')
       set({ soundcloud: { connected: false }, soundcloudPlaylists: [] })
       get().notify('Вы вышли из SoundCloud (активен гостевой режим)')
     },
@@ -2868,7 +3272,6 @@ export const useStore = create<State>((set, get) => {
     logoutYouTubeMusic: async () => {
       await window.api.youtubeLogout()
       void cloudSync.removeIntegration('youtube')
-      void socialManager.removeIntegrationFromCloud('youtube')
       set({ youtube: { connected: false }, youtubePlaylists: [] })
       get().notify('Вы вышли из YouTube Music')
     },
@@ -2956,8 +3359,9 @@ export const useStore = create<State>((set, get) => {
       const ok = await cloudSync.syncNow()
       if (ok) {
         get().notify('Облачные данные синхронизированы')
-      } else if (cloudSync.getState().status === 'offline') {
-        get().notify('Нет подключения к сети — синхронизация выполнится автоматически при появлении интернета')
+      } else {
+        const st = cloudSync.getStatus()
+        get().notify(st.errorMessage || 'Ошибка синхронизации — попробуйте ещё раз')
       }
       return ok
     },
@@ -3009,8 +3413,12 @@ export const useStore = create<State>((set, get) => {
           waveBlacklist,
           offlineTracks,
           offlineCacheStats,
+          streamCacheStats,
+          streamProxyInfo,
           recentRadios,
-          followedArtistsResult
+          followedArtistsResult,
+          initialHistoryResult,
+          initialHistoryStats
         ] = await Promise.all([
           window.api.flags(),
           window.api.localPlaylists(),
@@ -3024,18 +3432,38 @@ export const useStore = create<State>((set, get) => {
           window.api.listWaveBlacklist(),
           window.api.listOfflineTracks(),
           window.api.getOfflineCacheStats(),
+          window.api.getStreamCacheStats().catch(() => ({
+            totalBytes: 0,
+            totalMb: 0,
+            maxBytes: 250 * 1024 * 1024,
+            maxMb: 250,
+            entryCount: 0,
+            completeCount: 0,
+            prefixCount: 0,
+            cachePath: ''
+          })),
+          window.api.getStreamProxyInfo().catch(() => ({ baseUrl: '', token: '' })),
           window.api.listRecentRadios(6).catch(() => [] as TrackRadioStation[]),
           window.api
             .listFollowedArtists()
             .then((list) => ({ ok: true as const, list }))
-            .catch(() => ({ ok: false as const, list: [] as FollowedArtist[] }))
+            .catch(() => ({ ok: false as const, list: [] as FollowedArtist[] })),
+          window.api
+            .historyGet({ limit: 500 })
+            .then((list) => ({ ok: true as const, list }))
+            .catch(() => ({ ok: false as const, list: [] as ListeningHistoryEntry[] })),
+          window.api.historyStats().catch(() => null)
         ])
+        if (streamProxyInfo?.baseUrl) {
+          setStreamProxyConfig(streamProxyInfo.baseUrl, streamProxyInfo.token)
+        }
         set((st) => ({
           liked: new Set(f.liked),
           cached: new Set(f.cached),
           offlineKeys: new Set(f.offlineKeys),
           offlineTracks,
           offlineCacheStats,
+          streamCacheStats,
           localPlaylists,
           spotify,
           yandex,
@@ -3046,9 +3474,11 @@ export const useStore = create<State>((set, get) => {
           updateStatus,
           waveBlacklist,
           recentRadios,
-          // Never overwrite already-loaded followedArtists with [] on transient IPC failure
+          // Never overwrite already-loaded followedArtists or listeningHistory with [] on transient IPC failure
           followedArtists: followedArtistsResult.ok ? followedArtistsResult.list : st.followedArtists,
-          followedArtistsLoaded: true
+          followedArtistsLoaded: true,
+          listeningHistory: initialHistoryResult.ok ? initialHistoryResult.list : st.listeningHistory,
+          listeningStats: initialHistoryStats ?? st.listeningStats
         }))
 
         // Restore daylistState from persisted Daylist playlist on startup
@@ -3119,6 +3549,14 @@ export const useStore = create<State>((set, get) => {
         if (ipcListenersBound) return
         ipcListenersBound = true
         ipcUnsubs.push(
+          window.api.onPerfResolve((ev) => {
+            if (activePerf && !activePerf.finalized && (ev.playSeq === activePerf.seq || ev.trackId === activePerf.trackId)) {
+              activePerf.resolveMs = ev.resolveMs
+              activePerf.provider = ev.provider
+              activePerf.prefetchedBytes = ev.prefetchedBytes
+              activePerf.resolved = true
+            }
+          }),
           window.api.onMiniOpen((miniOpen) => {
             set({ miniOpen })
             if (miniOpen) syncMiniPlayer(true)
@@ -3251,7 +3689,18 @@ export const useStore = create<State>((set, get) => {
             }))
           }),
           window.api.onSpotifyAuth((s) => {
+            const prevExp = get().spotify.expiresAt
             set({ spotify: s })
+            // Immediately sync refreshed Spotify OAuth tokens up to Wave Cloud + nudge other devices
+            if (
+              s.connected &&
+              s.expiresAt &&
+              prevExp &&
+              s.expiresAt !== prevExp &&
+              !cloudSync.isApplyingRemoteIntegrations()
+            ) {
+              void cloudSync.pushIntegration('spotify')
+            }
             void get().refreshPlaylists()
           }),
           window.api.onYandexAuth((s) => {
@@ -4673,7 +5122,7 @@ export const useStore = create<State>((set, get) => {
       const offset = active.nextOffset ?? active.topTracks.length
       const requestId = `artist-more:${seq}:${offset}`
 
-      set({ activeArtistLoadingMore: true })
+      set({ activeArtistLoadingMore: true, activeArtistLoadMoreFailed: false })
       try {
         const page = await window.api.getArtistTracksPage({
           artistId: active.artist.id > 0 ? active.artist.id : undefined,
@@ -4693,15 +5142,16 @@ export const useStore = create<State>((set, get) => {
           activeArtist: {
             ...latest,
             topTracks: merged,
-            hasMore: page.hasMore,
+            hasMore: appended.length > 0 && page.hasMore,
             nextOffset: page.nextOffset,
             totalTracks: Math.max(merged.length, page.total || merged.length)
           },
-          activeArtistLoadingMore: false
+          activeArtistLoadingMore: false,
+          activeArtistLoadMoreFailed: false
         })
       } catch {
         if (controller.signal.aborted || seq !== artistLoadSeq) return
-        set({ activeArtistLoadingMore: false })
+        set({ activeArtistLoadingMore: false, activeArtistLoadMoreFailed: true })
       } finally {
         if (artistMoreAbort === controller) artistMoreAbort = null
       }
@@ -4742,6 +5192,7 @@ export const useStore = create<State>((set, get) => {
           ? await window.api.unfollowArtist(existing.id || existing.deezerId || artist.id)
           : await window.api.followArtist(artist)
         set({ followedArtists: next })
+        cloudSync.markFollowedArtistsChanged()
         get().notify(existing ? `Вы отписались от ${cleanName}` : `Вы подписались на ${cleanName}`)
       } catch {
         get().notify('Не удалось обновить подписку')
@@ -4755,6 +5206,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const next = await window.api.unfollowArtist(artistId)
         set({ followedArtists: next })
+        cloudSync.markFollowedArtistsChanged()
         get().notify(name ? `Вы отписались от ${name}` : 'Вы отписались от исполнителя')
       } catch {
         get().notify('Не удалось отписаться')
@@ -4924,8 +5376,8 @@ export const useStore = create<State>((set, get) => {
       if (!current) return
       ensureAudioCtx()
       const el = getActiveAudio()
-      if (playing) el.pause()
-      else void el.play()
+      if (playing) pauseAllDecks()
+      else void el.play().catch(() => undefined)
     },
 
     next: async (auto = false, useCrossfade = false) => {
@@ -4936,18 +5388,20 @@ export const useStore = create<State>((set, get) => {
         prefetchManager.cancelStale()
       }
       const skippedTrackId = s.current.id
-      const ev = await report(auto)
+      const ev = classifyAndDeferReport(auto)
       const el = getActiveAudio()
       if (auto && s.repeat === 'one') {
         const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.current.duration
+        flushListeningSession({ forceShortEnd: true })
         void window.api.record(s.current.id, dur, dur, 'replay')
         recorded = false
         crossfading = false
         momentEndingSeq = -1
+        startListeningSession(s.current, playSeq)
         const restartSec = s.momentMode === 'moments' && s.moments.length > 0 ? s.moments[0].startSec : 0
         el.currentTime = restartSec
         set({ progress: restartSec })
-        void el.play()
+        void el.play().catch(() => undefined)
         return
       }
       let { queue } = s
@@ -4960,13 +5414,28 @@ export const useStore = create<State>((set, get) => {
         i = s.index + 1
       }
       if (i >= queue.length && s.waveMode) {
-        await ensureWave()
+        const seqAtStart = playSeq
+        try {
+          if (s.activeDjSession) {
+            await ensureDjWave()
+          } else {
+            await ensureWave()
+          }
+        } catch {
+          crossfading = false
+          return
+        }
+        if (playSeq !== seqAtStart || !get().waveMode) {
+          crossfading = false
+          return
+        }
         queue = get().queue
       }
       if (i >= queue.length) {
         if (s.repeat === 'all' || (!auto && queue.length)) i = 0
         else {
-          el.pause()
+          crossfading = false
+          pauseAllDecks()
           set({ playing: false, progress: 0 })
           return
         }
@@ -4988,7 +5457,9 @@ export const useStore = create<State>((set, get) => {
         // Implicit Replay feedback (+4 artist, +2 genre) when restarting current track
         const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : s.current.duration
         if (el.currentTime > 3) {
+          flushListeningSession()
           void window.api.record(s.current.id, el.currentTime, dur, 'replay')
+          startListeningSession(s.current, playSeq)
         }
         recorded = false
         el.currentTime = 0
@@ -5194,7 +5665,9 @@ export const useStore = create<State>((set, get) => {
               }
             : {})
         })
-        cloudSync.markPlaylistsChanged(target?.cloudKey)
+        const deletedKey =
+          target?.cloudKey?.trim() || (target ? `pl_${target.createdAt}_${target.id}` : undefined)
+        cloudSync.markPlaylistsChanged(deletedKey)
         get().notify('Плейлист удалён')
       } catch (e) {
         get().notify(e instanceof Error ? e.message : 'Не удалось удалить плейлист')

@@ -7,6 +7,7 @@ import { getAgentStateSnapshot, subscribeAgentState } from './agent/agentBus'
 import { CustomBackground, JamPanel, LyricsView, PlayerBar, PlayingBars, Sidebar, TitleBar } from './components'
 import { CreateDjAlbumModal, DjAlbumView } from './DjAlbumView'
 import { ArtistView } from './ArtistView'
+import { HistoryStatsView } from './HistoryStatsView'
 import { NewYearTreeBackground, SnowfallOverlay } from './NewYearEffects'
 import { NewYearGreetingModal } from './NewYearEvent'
 import { DeletePlaylistModal, EditPlaylistModal } from './PlaylistModals'
@@ -14,6 +15,7 @@ import { RadioView } from './RadioView'
 import { FriendsDrawer, JamRequestsToast, ServiceUnlockModal, WaveAuthModal } from './socialUi'
 import { DownloadsView, HomeView, ImportView, LibraryView, LikedTracksView, SearchView, SettingsView, WaveView, DaylistView } from './views'
 import { getCustomBgUrl, useStore } from './store'
+import { computeCompensatedHandoffPositionMs } from './cloudSync'
 
 export default function App() {
   const view = useStore((s) => s.view)
@@ -34,6 +36,19 @@ export default function App() {
   const remoteHandoff = useStore((s) => s.social.remoteHandoff)
   const acceptRemoteHandoff = useStore((s) => s.acceptRemoteHandoff)
   const dismissRemoteHandoff = useStore((s) => s.dismissRemoteHandoff)
+  const [handoffNowMs, setHandoffNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!remoteHandoff) return
+    setHandoffNowMs(Date.now())
+    if (!remoteHandoff.isPlaying) return
+    const timer = setInterval(() => setHandoffNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [remoteHandoff])
+
+  const handoffPosSec = remoteHandoff
+    ? Math.floor(computeCompensatedHandoffPositionMs(remoteHandoff, handoffNowMs) / 1000)
+    : 0
   const blacklistDislikedArtist = useStore((s) => s.blacklistDislikedArtist)
   const undoDislikeTrack = useStore((s) => s.undoDislikeTrack)
   const dismissDislikePrompt = useStore((s) => s.dismissDislikePrompt)
@@ -122,14 +137,25 @@ export default function App() {
   useEffect(() => {
     void useStore.getState().init()
     const onKey = (e: KeyboardEvent): void => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
       const target = e.target
       if (
-        e.code === 'Space' &&
-        !(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target instanceof HTMLButtonElement
       ) {
-        e.preventDefault()
-        useStore.getState().toggle()
+        return
       }
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"], [role="textbox"], [role="button"], [role="switch"]')))
+      ) {
+        return
+      }
+      e.preventDefault()
+      useStore.getState().toggle()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -212,6 +238,7 @@ export default function App() {
                 {view === 'search' && <SearchView />}
                 {view === 'library' && <LibraryView />}
                 {view === 'liked' && <LikedTracksView />}
+                {view === 'history' && <HistoryStatsView />}
                 {view === 'downloads' && <DownloadsView />}
                 {view === 'wave' && <WaveView />}
                 {view === 'radio' && <RadioView />}
@@ -413,8 +440,9 @@ export default function App() {
                     : `Продолжить с ${remoteHandoff.deviceName}`}
                 </span>
                 <span className="text-zinc-400">
-                  · {Math.floor(Math.max(0, remoteHandoff.positionSec) / 60)}:
-                  {String(Math.floor(Math.max(0, remoteHandoff.positionSec) % 60)).padStart(2, '0')}
+                  · {Math.floor(Math.max(0, handoffPosSec) / 60)}:
+                  {String(Math.floor(Math.max(0, handoffPosSec) % 60)).padStart(2, '0')}
+                  {!remoteHandoff.isPlaying ? ' · Пауза' : ''}
                 </span>
               </div>
               <div className="text-xs sm:text-sm text-white/95 truncate max-w-[260px] sm:max-w-[320px]">

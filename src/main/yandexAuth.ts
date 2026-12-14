@@ -1,6 +1,6 @@
 import { app, BrowserWindow, safeStorage, session } from 'electron'
 import { createHash } from 'crypto'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
@@ -35,6 +35,7 @@ interface StoredYandexAuth {
   accessToken: string
   uid: number
   profile: YandexProfile
+  updatedAt?: number
 }
 
 let auth: StoredYandexAuth | null = null
@@ -79,9 +80,10 @@ export function invalidateYandexUrl(id: string): void {
 }
 
 function saveAuth(next: StoredYandexAuth | null): void {
-  auth = next
+  const stamped = next ? { ...next, updatedAt: next.updatedAt && next.updatedAt > 0 ? next.updatedAt : Date.now() } : null
+  auth = stamped
   const fp = tokenFilePath()
-  if (!next) {
+  if (!stamped) {
     if (existsSync(fp)) {
       try {
         unlinkSync(fp)
@@ -92,7 +94,7 @@ function saveAuth(next: StoredYandexAuth | null): void {
     emitStatus()
     return
   }
-  const raw = JSON.stringify(next)
+  const raw = JSON.stringify(stamped)
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const enc = safeStorage.encryptString(raw)
@@ -245,16 +247,18 @@ export function getStoredYandexCredentials(): CloudIntegrationRecord | null {
     refreshToken: null,
     providerUserId: String(auth.uid),
     providerUsername: auth.profile.name || auth.profile.login,
-    expiresAt: null
+    expiresAt: null,
+    updatedAt: auth.updatedAt ?? null
   }
 }
 
 export async function restoreYandexCredentials(rec: CloudIntegrationRecord): Promise<YandexStatus> {
   const token = rec.accessToken?.trim()
   if (!token) return getYandexStatus()
+  const restoredUpdatedAt = rec.updatedAt && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? Math.round(rec.updatedAt) : Date.now()
   try {
     const { uid, profile } = await fetchAccount(token)
-    saveAuth({ accessToken: token, uid, profile })
+    saveAuth({ accessToken: token, uid, profile, updatedAt: restoredUpdatedAt })
   } catch {
     const uid = Number(rec.providerUserId || 0)
     if (uid > 0) {
@@ -265,7 +269,8 @@ export async function restoreYandexCredentials(rec: CloudIntegrationRecord): Pro
           uid,
           login: rec.providerUsername || '',
           name: rec.providerUsername || `User ${uid}`
-        }
+        },
+        updatedAt: restoredUpdatedAt
       })
     }
   }
@@ -274,7 +279,12 @@ export async function restoreYandexCredentials(rec: CloudIntegrationRecord): Pro
 
 function extractTokenFromUrl(urlStr: string): string | null {
   const m = urlStr.match(/(?:[#?&])access_token=([^&]+)/i)
-  return m?.[1] ? decodeURIComponent(m[1]) : null
+  if (!m?.[1]) return null
+  try {
+    return decodeURIComponent(m[1])
+  } catch {
+    return m[1]
+  }
 }
 
 export async function loginYandex(parent: BrowserWindow | null): Promise<YandexStatus> {
@@ -344,7 +354,11 @@ export async function loginYandex(parent: BrowserWindow | null): Promise<YandexS
       if (!settled) done(() => reject(new Error('Окно входа Яндекс ID закрыто')))
     })
 
-    void win.loadURL(YM_OAUTH_URL)
+    win.loadURL(YM_OAUTH_URL).catch((err) => {
+      if (!settled) {
+        done(() => reject(new Error(`Не удалось открыть страницу входа Яндекс ID: ${err instanceof Error ? err.message : String(err)}`)))
+      }
+    })
   })
 
   const { uid, profile } = await fetchAccount(token)
@@ -640,13 +654,20 @@ async function cacheTrackCover(t: Track): Promise<string> {
     const dest = resolveSafeChildPath(coversDir(), name)
     if (!dest) return t.cover
     if (!existsSync(dest)) {
-      const r = await ymSession().fetch(t.cover)
+      const r = await ymSession().fetch(t.cover, { signal: AbortSignal.timeout(15_000) })
       if (r.ok && r.body) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        await pipeline(Readable.fromWeb(r.body as any), createWriteStream(dest))
-        if (!hasValidImageMagicBytes(dest, false)) {
+        const tmpDest = `${dest}.${Date.now()}.tmp`
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await pipeline(Readable.fromWeb(r.body as any), createWriteStream(tmpDest))
+          if (!hasValidImageMagicBytes(tmpDest, false)) {
+            if (existsSync(tmpDest)) unlinkSync(tmpDest)
+            return t.cover
+          }
+          renameSync(tmpDest, dest)
+        } catch {
           try {
-            if (existsSync(dest)) unlinkSync(dest)
+            if (existsSync(tmpDest)) unlinkSync(tmpDest)
           } catch {
             /* ignore */
           }
@@ -674,10 +695,21 @@ export async function downloadYandexTrackToFile(
   const ext = url.includes('/get-aac/') ? 'm4a' : 'mp3'
   const dest = resolveSafeChildPath(destDir, `${sanitizeFileBase(safeBase, 'ym_track')}.${ext}`)
   if (!dest) return null
-  const r = await ymSession().fetch(url)
+  const r = await ymSession().fetch(url, { signal: AbortSignal.timeout(60_000) })
   if (!r.ok || !r.body) return null
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await pipeline(Readable.fromWeb(r.body as any), createWriteStream(dest))
+  const tmpDest = `${dest}.${Date.now()}.tmp`
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await pipeline(Readable.fromWeb(r.body as any), createWriteStream(tmpDest))
+    renameSync(tmpDest, dest)
+  } catch (err) {
+    try {
+      if (existsSync(tmpDest)) unlinkSync(tmpDest)
+    } catch {
+      /* ignore */
+    }
+    throw err
+  }
   return existsSync(dest) ? dest : null
 }
 
@@ -774,29 +806,44 @@ export async function createYandexPlaylistWithTracks(
 ): Promise<TransferResult> {
   if (!auth) throw new Error('Сначала войдите в Яндекс Музыку')
   const total = tracks.length
-  const found: { id: string; albumId?: number }[] = []
+  const orderedFound: ({ id: string; albumId?: number } | null)[] = new Array(total).fill(null)
   let done = 0
+  let matchedCount = 0
   onProgress({ target: 'yandex', title, done: 0, total, matched: 0 })
 
   let cursor = 0
   const workers = Array.from({ length: Math.min(4, total) }, async () => {
     while (cursor < total) {
-      const t = tracks[cursor++]
+      const idx = cursor++
+      const t = tracks[idx]
       try {
         if (t.source === 'yandex') {
-          found.push({ id: t.ref, albumId: t.albumId })
+          orderedFound[idx] = { id: t.ref, albumId: t.albumId }
+          matchedCount++
         } else {
           const hit = await searchYandexTrack(t.artist, t.title)
-          if (hit) found.push(hit)
+          if (hit) {
+            orderedFound[idx] = hit
+            matchedCount++
+          }
         }
       } catch {
         /* skip */
       }
       done++
-      onProgress({ target: 'yandex', title, done, total, matched: found.length })
+      onProgress({ target: 'yandex', title, done, total, matched: matchedCount })
     }
   })
   await Promise.all(workers)
+
+  const found: { id: string; albumId?: number }[] = []
+  const seenFound = new Set<string>()
+  for (const item of orderedFound) {
+    if (item && !seenFound.has(item.id)) {
+      seenFound.add(item.id)
+      found.push(item)
+    }
+  }
 
   const created = await ymJson(`/users/${auth.uid}/playlists/create`, auth.accessToken, {
     method: 'POST',

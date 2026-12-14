@@ -101,6 +101,7 @@ interface StoredTokens {
   expiresAt: number
   scope: string
   profile?: SpotifyProfile
+  updatedAt?: number
 }
 
 let tokens: StoredTokens | null = null
@@ -118,9 +119,10 @@ function base64Url(buf: Buffer): string {
 }
 
 function saveTokens(next: StoredTokens | null): void {
-  tokens = next
+  const stamped = next ? { ...next, updatedAt: next.updatedAt && next.updatedAt > 0 ? next.updatedAt : Date.now() } : null
+  tokens = stamped
   const fp = tokenFilePath()
-  if (!next) {
+  if (!stamped) {
     if (existsSync(fp)) {
       try {
         unlinkSync(fp)
@@ -131,7 +133,7 @@ function saveTokens(next: StoredTokens | null): void {
     emitStatus()
     return
   }
-  const raw = JSON.stringify(next)
+  const raw = JSON.stringify(stamped)
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const enc = safeStorage.encryptString(raw)
@@ -217,14 +219,15 @@ async function fetchProfile(accessToken: string): Promise<SpotifyProfile | undef
 }
 
 export async function refreshAccessToken(): Promise<string | null> {
-  if (!tokens?.refreshToken) return null
+  const snapshot = tokens
+  if (!snapshot?.refreshToken) return null
   if (refreshInFlight) return refreshInFlight
 
   refreshInFlight = (async () => {
     try {
       const body = new URLSearchParams({
         grant_type: 'refresh_token',
-        refresh_token: tokens!.refreshToken,
+        refresh_token: snapshot.refreshToken,
         client_id: SPOTIFY_CLIENT_ID
       })
       const r = await fetch('https://accounts.spotify.com/api/token', {
@@ -233,28 +236,50 @@ export async function refreshAccessToken(): Promise<string | null> {
         body: body.toString(),
         signal: AbortSignal.timeout(15000)
       })
+      if (!tokens || tokens.refreshToken !== snapshot.refreshToken) {
+        return null
+      }
       if (!r.ok) {
         if (r.status === 400 || r.status === 401) {
           // Refresh token revoked or invalid
           saveTokens(null)
+        } else if (r.status === 429 || r.status >= 500) {
+          clearTimeout(refreshTimer)
+          refreshTimer = setTimeout(() => void refreshAccessToken(), 60_000)
         }
         return null
       }
       const data = (await r.json()) as any
+      const accessToken = typeof data?.access_token === 'string' ? data.access_token.trim() : ''
+      if (!accessToken) {
+        clearTimeout(refreshTimer)
+        refreshTimer = setTimeout(() => void refreshAccessToken(), 60_000)
+        return null
+      }
+      const resolvedProfile = snapshot.profile ?? (await fetchProfile(accessToken))
+      if (!tokens || tokens.refreshToken !== snapshot.refreshToken) {
+        return null
+      }
       const next: StoredTokens = {
-        accessToken: String(data.access_token),
-        refreshToken: String(data.refresh_token || tokens!.refreshToken),
-        expiresAt: Date.now() + Number(data.expires_in || 3600) * 1000,
-        scope: String(data.scope || tokens!.scope || SPOTIFY_SCOPES),
-        profile: tokens!.profile ?? (await fetchProfile(String(data.access_token)))
+        accessToken,
+        refreshToken:
+          typeof data.refresh_token === 'string' && data.refresh_token.trim()
+            ? data.refresh_token.trim()
+            : snapshot.refreshToken,
+        expiresAt: Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000,
+        scope: String(data.scope || snapshot.scope || SPOTIFY_SCOPES),
+        profile: resolvedProfile,
+        updatedAt: Date.now()
       }
       saveTokens(next)
       scheduleRefresh()
       return next.accessToken
     } catch {
-      // Retry in 60s on transient network error
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => void refreshAccessToken(), 60_000)
+      // Retry in 60s on transient network error (only if still logged in)
+      if (tokens) {
+        clearTimeout(refreshTimer)
+        refreshTimer = setTimeout(() => void refreshAccessToken(), 60_000)
+      }
       return null
     } finally {
       refreshInFlight = null
@@ -312,7 +337,8 @@ export function getStoredSpotifyCredentials(): CloudIntegrationRecord | null {
     refreshToken: tokens.refreshToken || null,
     providerUserId: tokens.profile?.id ?? null,
     providerUsername: tokens.profile?.name ?? null,
-    expiresAt: tokens.expiresAt
+    expiresAt: tokens.expiresAt,
+    updatedAt: tokens.updatedAt ?? null
   }
 }
 
@@ -321,6 +347,7 @@ export async function restoreSpotifyCredentials(rec: CloudIntegrationRecord): Pr
   const refreshToken = (rec.refreshToken || '').trim()
   if (!accessToken && !refreshToken) return getSpotifyStatus()
   const expiresAt = Number(rec.expiresAt || 0) || Date.now() + 30 * 60 * 1000
+  const restoredUpdatedAt = rec.updatedAt && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? Math.round(rec.updatedAt) : Date.now()
   saveTokens({
     accessToken: accessToken || '',
     refreshToken,
@@ -328,14 +355,15 @@ export async function restoreSpotifyCredentials(rec: CloudIntegrationRecord): Pr
     scope: SPOTIFY_SCOPES,
     profile: rec.providerUsername
       ? { id: rec.providerUserId || '', name: rec.providerUsername }
-      : undefined
+      : undefined,
+    updatedAt: restoredUpdatedAt
   })
   if (refreshToken && Date.now() >= expiresAt - REFRESH_BUFFER_MS) {
     await refreshAccessToken()
   } else if (tokens?.accessToken) {
     scheduleRefresh()
     const profile = await fetchProfile(tokens.accessToken)
-    if (profile && tokens) saveTokens({ ...tokens, profile })
+    if (profile && tokens) saveTokens({ ...tokens, profile, updatedAt: tokens.updatedAt })
   }
   return getSpotifyStatus()
 }
@@ -398,7 +426,14 @@ export async function loginSpotify(): Promise<SpotifyStatus> {
     }
 
     const server = http.createServer((req, res) => {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1:8888')
+      let reqUrl: URL
+      try {
+        reqUrl = new URL(req.url || '/', 'http://127.0.0.1:8888')
+      } catch {
+        res.writeHead(400)
+        res.end('Bad Request')
+        return
+      }
       if (reqUrl.pathname !== '/callback') {
         res.writeHead(404)
         res.end('Not Found')
@@ -471,9 +506,12 @@ export async function loginSpotify(): Promise<SpotifyStatus> {
   }
 
   const data = (await tokenRes.json()) as any
-  const accessToken = String(data.access_token)
-  const refreshToken = String(data.refresh_token || '')
-  const expiresAt = Date.now() + Number(data.expires_in || 3600) * 1000
+  const accessToken = typeof data?.access_token === 'string' ? data.access_token.trim() : ''
+  if (!accessToken) {
+    throw new Error('Spotify вернул некорректный ответ без access_token')
+  }
+  const refreshToken = typeof data.refresh_token === 'string' ? data.refresh_token.trim() : ''
+  const expiresAt = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000
   const profile = await fetchProfile(accessToken)
 
   saveTokens({
@@ -1101,26 +1139,39 @@ export async function createSpotifyPlaylistWithTracks(
   onProgress: (p: TransferProgress) => void
 ): Promise<TransferResult> {
   const total = tracks.length
-  const uris: string[] = []
+  const orderedUris: (string | null)[] = new Array(total).fill(null)
   let done = 0
+  let matchedCount = 0
   onProgress({ target: 'spotify', title, done: 0, total, matched: 0 })
 
   let cursor = 0
   const workers = Array.from({ length: Math.min(4, total) }, async () => {
     while (cursor < total) {
-      const t = tracks[cursor++]
+      const idx = cursor++
+      const t = tracks[idx]
       try {
         const spId =
           t.spotifyId || (t.source === 'spotify' ? t.ref : await searchSpotifyTrackId(t.artist, t.title))
-        if (spId) uris.push(`spotify:track:${spId}`)
+        if (spId) {
+          orderedUris[idx] = `spotify:track:${spId}`
+          matchedCount++
+        }
       } catch {
         /* skip */
       }
       done++
-      onProgress({ target: 'spotify', title, done, total, matched: uris.length })
+      onProgress({ target: 'spotify', title, done, total, matched: matchedCount })
     }
   })
   await Promise.all(workers)
+  const uris: string[] = []
+  const seenUris = new Set<string>()
+  for (const u of orderedUris) {
+    if (u && !seenUris.has(u)) {
+      seenUris.add(u)
+      uris.push(u)
+    }
+  }
 
   // Feb 2026 Spotify Web API: POST /v1/me/playlists replaces /v1/users/{id}/playlists
   const createRes = await spotifyFetch(

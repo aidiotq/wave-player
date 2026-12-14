@@ -28,6 +28,63 @@ export interface LibraryStats {
   historyCount: number
 }
 
+export interface ListeningHistoryEntry {
+  id: number
+  trackId: string
+  title: string
+  artist: string
+  album: string
+  duration: number
+  cover: string
+  source: Track['source']
+  track: Track
+  playedAt: number
+  listenedSec: number
+}
+
+export interface ArtistStatItem {
+  artist: string
+  playCount: number
+  totalSec: number
+  coverUrl: string
+}
+
+export interface TrackStatItem {
+  track: Track
+  playCount: number
+  totalSec: number
+}
+
+export interface SourceStatItem {
+  source: Track['source']
+  playCount: number
+  fraction: number
+}
+
+export interface ListeningStatsSummary {
+  totalSecToday: number
+  totalSecWeek: number
+  totalSecAllTime: number
+  totalPlays: number
+  topArtists: ArtistStatItem[]
+  topTracks: TrackStatItem[]
+  sourceDistribution: SourceStatItem[]
+  mainVibeLabel: string
+  peakTimeLabel: string
+}
+
+export interface HistoryRecordInput {
+  track: Track
+  listenedSec: number
+  playedAt?: number
+  updateRowId?: number
+}
+
+export interface HistoryGetOptions {
+  limit?: number
+  search?: string
+}
+
 export interface PlaylistInfo {
   id: number
   title: string
@@ -204,6 +261,43 @@ export interface OfflineCacheStats {
   totalBytes: number
   totalMb: number
   cachePath: string
+}
+
+export interface StreamCacheStats {
+  totalBytes: number
+  totalMb: number
+  maxBytes: number
+  maxMb: number
+  entryCount: number
+  completeCount: number
+  prefixCount: number
+  cachePath: string
+}
+
+export type WavePerfProvider = 'CACHE' | 'YANDEX' | 'INNERTUBE' | 'SOUNDCLOUD' | 'PIPED' | 'YTDLP'
+
+export interface WavePerfResolveEvent {
+  trackId: string
+  playSeq: number
+  resolveMs: number
+  provider: WavePerfProvider
+  prefetchedBytes: boolean
+}
+
+export interface WavePerfMetrics {
+  trackId: string
+  provider: WavePerfProvider
+  prefetchedBytes: boolean
+  resolveMs: number
+  bufferMs: number
+  totalMs: number
+  formatted: string
+  timestamp: number
+}
+
+export interface StreamProxyInfo {
+  baseUrl: string
+  token: string
 }
 
 export interface CustomBgMiniState {
@@ -698,6 +792,7 @@ export interface CloudIntegrationRecord {
   providerUserId?: string | null
   providerUsername?: string | null
   expiresAt?: number | null
+  updatedAt?: number | null
 }
 
 export interface CloudBookmarkInput {
@@ -901,6 +996,11 @@ export interface Api {
   ): Promise<import('./agent/types').AgentTtsSynthesizeResult>
   djRecordPlayed(track: { artist: string; title: string }): Promise<void>
   prefetch(t: Track): Promise<boolean>
+  cancelPrefetch(): Promise<void>
+  getStreamProxyInfo(): Promise<StreamProxyInfo>
+  getStreamCacheStats(): Promise<StreamCacheStats>
+  clearStreamCache(): Promise<StreamCacheStats>
+  reportStreamError(trackId: string, forceOriginal?: boolean): Promise<void>
   moodMix(mood: MoodKind): Promise<Track[]>
   download(t: Track): Promise<boolean>
   downloadPlaylist(tracks: Track[], title: string, quality: AudioQuality): Promise<OfflineDownloadProgress>
@@ -917,6 +1017,11 @@ export interface Api {
   clearCustomBg(): Promise<{ ok: boolean }>
   scanFolder(): Promise<{ added: number } | null>
   history(limit: number): Promise<Track[]>
+  historyRecord(input: HistoryRecordInput): Promise<{ id: number } | null>
+  historyRecordFlush(input: HistoryRecordInput): void
+  historyGet(opts?: HistoryGetOptions): Promise<ListeningHistoryEntry[]>
+  historyStats(): Promise<ListeningStatsSummary>
+  historyClear(): Promise<{ ok: boolean }>
   prefs(): Promise<Pref[]>
   tasteSummary(): Promise<UserTasteSummary>
   resetPrefs(): Promise<void>
@@ -976,8 +1081,11 @@ export interface Api {
   mergeCloudMoments(items: CloudMomentInput[]): Promise<void>
   listLikedTracks(): Promise<Track[]>
   mergeCloudLikes(tracks: Track[]): Promise<string[]>
+  unlikeTracksByIds(ids: string[]): Promise<string[]>
   exportPlaylistsForCloud(): Promise<CloudPlaylistPayload[]>
   mergeCloudPlaylists(items: CloudPlaylistPayload[]): Promise<LocalPlaylist[]>
+  deleteLocalPlaylistsByCloudKeys(keys: string[]): Promise<LocalPlaylist[]>
+  mergeCloudFollowedArtists(items: FollowedArtist[]): Promise<FollowedArtist[]>
   exportTasteProfile(): Promise<CloudTasteProfilePayload>
   mergeCloudTasteProfile(profile: CloudTasteProfilePayload): Promise<void>
   authStorageGet(key: string): Promise<string | null>
@@ -1065,6 +1173,7 @@ export interface Api {
   onTransferProgress(cb: (p: TransferProgress) => void): () => void
   onDownloadProgress(cb: (p: OfflineDownloadProgress) => void): () => void
   onFallback(cb: (e: FallbackEvent) => void): () => void
+  onPerfResolve(cb: (e: WavePerfResolveEvent) => void): () => void
   onSpotifyAuth(cb: (s: SpotifyStatus) => void): () => void
   onYandexAuth(cb: (s: YandexStatus) => void): () => void
   onSoundCloudAuth(cb: (s: SoundCloudStatus) => void): () => void

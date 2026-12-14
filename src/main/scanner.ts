@@ -41,12 +41,16 @@ export async function scanFolder(dir: string, onProgress: (n: number) => void): 
       const hash = createHash('md5').update(file).digest('hex')
       let cover = ''
       const pic = md.common.picture?.[0]
-      if (pic) {
-        const ext = pic.format.includes('png') ? 'png' : 'jpg'
-        const name = `${hash}.${ext}`
-        const full = join(coversDir(), name)
-        if (!existsSync(full)) writeFileSync(full, pic.data)
-        cover = `wave://cover/${name}`
+      if (pic && pic.data?.length) {
+        try {
+          const ext = String(pic.format || '').toLowerCase().includes('png') ? 'png' : 'jpg'
+          const name = `${hash}.${ext}`
+          const full = join(coversDir(), name)
+          if (!existsSync(full)) writeFileSync(full, pic.data)
+          cover = `wave://cover/${name}`
+        } catch {
+          cover = ''
+        }
       }
       const fileAddedAt =
         st && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0
